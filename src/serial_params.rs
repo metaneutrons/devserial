@@ -31,10 +31,14 @@ pub enum LineEnding {
     None,
     /// Unix.
     Lf,
-    /// The usual choice for serial consoles, and the default here.
-    #[default]
+    /// Some line-oriented protocols (AT commands, many text APIs).
     CrLf,
-    /// Classic Mac and some bootloaders.
+    /// What a terminal sends for Enter, and the default here.
+    ///
+    /// A login prompt reads the LF of a CRLF as a second Enter: `RouterOS`,
+    /// getty and several bootloaders took it as an empty password and
+    /// refused every login typed with the old CRLF default.
+    #[default]
     Cr,
 }
 
@@ -65,10 +69,10 @@ impl LineEnding {
     #[must_use]
     pub const fn next(self) -> Self {
         match self {
+            Self::Cr => Self::CrLf,
             Self::CrLf => Self::Lf,
-            Self::Lf => Self::Cr,
-            Self::Cr => Self::None,
-            Self::None => Self::CrLf,
+            Self::Lf => Self::None,
+            Self::None => Self::Cr,
         }
     }
 }

@@ -1527,7 +1527,7 @@ impl PortMonitorState {
             input: String::new(),
             filter: String::new(),
             filter_active: false,
-            line_ending: LineEnding::CrLf,
+            line_ending: LineEnding::default(),
             show_timestamps: true,
             hex_view: false,
             focus_filter: false,
@@ -4470,9 +4470,9 @@ impl PortMonitorState {
                 .selected_text(self.line_ending.label())
                 .width(55.0)
                 .show_ui(ui, |ui| {
+                    ui.selectable_value(&mut self.line_ending, LineEnding::Cr, "CR");
                     ui.selectable_value(&mut self.line_ending, LineEnding::CrLf, "CRLF");
                     ui.selectable_value(&mut self.line_ending, LineEnding::Lf, "LF");
-                    ui.selectable_value(&mut self.line_ending, LineEnding::Cr, "CR");
                     ui.selectable_value(&mut self.line_ending, LineEnding::None, "None");
                 });
 

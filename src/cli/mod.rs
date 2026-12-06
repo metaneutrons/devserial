@@ -122,6 +122,11 @@ pub struct Cli {
     #[arg(long, global = true)]
     pub socket: Option<PathBuf>,
 
+    /// Use the daemon of another machine over SSH: `host`, `user@host` or
+    /// `ssh://[user@]host[:port]`. Also read from `DEVSERIAL_REMOTE`
+    #[arg(long, global = true, value_name = "DEST", conflicts_with = "socket")]
+    pub remote: Option<String>,
+
     #[command(subcommand)]
     pub command: Option<Command>,
 }
@@ -492,6 +497,10 @@ pub enum Command {
     /// Display version, author, license and repository info
     About,
 
+    /// Internal: answer one request from `--remote` on another machine
+    #[command(hide = true)]
+    IpcBridge,
+
     /// Internal: monitor subprocess (used by the MCP tool `serial_monitor_open`)
     #[command(hide = true)]
     #[cfg(feature = "monitor")]
@@ -522,6 +531,55 @@ pub fn run() -> Result<(), CliError> {
 /// Whether the command starts something that runs for a while: a window, the
 /// terminal monitor, the daemon or the MCP server. Those keep the agent skill
 /// up to date (#124); a one-shot command does not.
+/// The commands that need the local machine itself, named for the refusal
+/// under `--remote`: running or restarting a daemon starts this binary here,
+/// and the windows read capture files from this machine's disk.
+/// The daemon of another machine this command goes to, if any.
+///
+/// An explicit socket names a local daemon, so it outranks the variable. A
+/// command that only works on this machine is refused rather than run here.
+fn remote_target(cli: &Cli) -> Result<Option<crate::remote::RemoteTarget>, CliError> {
+    if cli.socket.is_some() {
+        return Ok(None);
+    }
+    let remote = crate::remote::RemoteTarget::from_flag_or_env(cli.remote.as_deref())
+        .map_err(CliError::Message)?;
+    if let Some(target) = &remote
+        && let Some(what) = local_only(cli.command.as_ref())
+    {
+        return Err(CliError::Message(format!(
+            "{what} works only on this machine, not with --remote ({}). \
+             Run it on that machine, or unset DEVSERIAL_REMOTE.",
+            target.describe()
+        )));
+    }
+    Ok(remote)
+}
+
+const fn local_only(command: Option<&Command>) -> Option<&'static str> {
+    match command {
+        Some(Command::Daemon {
+            status,
+            stop,
+            set_idle_timeout,
+            restart,
+            ..
+        }) if *restart || (!*status && !*stop && set_idle_timeout.is_none()) => Some(if *restart {
+            "`daemon --restart`"
+        } else {
+            "running a daemon"
+        }),
+        #[cfg(feature = "monitor")]
+        Some(Command::Gui) => Some("the window"),
+        #[cfg(feature = "monitor")]
+        Some(Command::Monitor { .. }) => Some("the monitor window"),
+        #[cfg(feature = "tui")]
+        Some(Command::Tui { .. }) => Some("the terminal monitor"),
+        None => None,
+        _ => None,
+    }
+}
+
 const fn runs_for_a_while(command: Option<&Command>) -> bool {
     match command {
         None | Some(Command::Mcp) => true,
@@ -540,6 +598,7 @@ const fn runs_for_a_while(command: Option<&Command>) -> bool {
     }
 }
 
+#[allow(clippy::too_many_lines)] // one arm per command, each of them short
 fn dispatch(cli: Cli) -> Result<(), CliError> {
     let config_path = cli.config.clone();
     if runs_for_a_while(cli.command.as_ref()) {
@@ -552,6 +611,12 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         crate::config::load_config(Some(path))?;
     }
 
+    // The far end of `--remote` always uses the daemon of its own machine.
+    if matches!(cli.command, Some(Command::IpcBridge)) {
+        return handlers::ipc_bridge(cli.socket, config_path);
+    }
+    let remote = remote_target(&cli)?;
+
     match cli.command {
         None | Some(Command::Mcp) => {
             // Without a command the transport decides: a pipe means an MCP
@@ -563,7 +628,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             if windowed && !matches!(cli.command, Some(Command::Mcp)) {
                 return interactive_default();
             }
-            mcp::run_mcp(cli.socket, config_path.as_deref())
+            mcp::run_mcp(cli.socket, remote, config_path.as_deref())
         }
 
         Some(Command::Daemon {
@@ -583,7 +648,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
                 set_idle_timeout.map(handlers::DaemonAction::SetIdle)
             };
             if let Some(action) = action {
-                let session = handlers::Session::new(cli.socket, config_path)?;
+                let session = handlers::Session::new(cli.socket, config_path)?.with_remote(remote);
                 handlers::daemon_control(&session, action)
             } else {
                 daemon::run_daemon(
@@ -602,7 +667,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             bind,
             token_file,
         }) => {
-            let session = handlers::Session::new(cli.socket, config_path)?;
+            let session = handlers::Session::new(cli.socket, config_path)?.with_remote(remote);
             handlers::rest_control(&session, enable, disable, bind, port, token_file.as_deref())
         }
 
@@ -652,7 +717,7 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         }
 
         Some(command) => {
-            let session = handlers::Session::new(cli.socket, config_path)?;
+            let session = handlers::Session::new(cli.socket, config_path)?.with_remote(remote);
             handlers::run_remote(&session, command, crate::color::terminal_enabled())
         }
     }

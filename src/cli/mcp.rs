@@ -17,7 +17,11 @@ use crate::state::StateDb;
 ///
 /// # Errors
 /// Returns an error on initialization or serving failure.
-pub fn run_mcp(socket: Option<PathBuf>, config_path: Option<&Path>) -> Result<(), CliError> {
+pub fn run_mcp(
+    socket: Option<PathBuf>,
+    remote: Option<crate::remote::RemoteTarget>,
+    config_path: Option<&Path>,
+) -> Result<(), CliError> {
     let startup = bootstrap::start(config_path, "mcp")?;
     let config = Arc::clone(&startup.config);
 
@@ -27,7 +31,8 @@ pub fn run_mcp(socket: Option<PathBuf>, config_path: Option<&Path>) -> Result<()
         // The daemon is the sole serial-port owner. MCP is another client of
         // that daemon, not a second reader competing for the same hardware.
         let client = IpcClient::new(socket.unwrap_or_else(paths::default_socket_path))
-            .with_config_path(config_path.map(Path::to_path_buf));
+            .with_config_path(config_path.map(Path::to_path_buf))
+            .with_remote(remote);
         client.ensure_daemon().await?;
         // Held for the whole MCP session (#114): an AI tool keeps its MCP
         // server running for as long as its own session lasts, and the daemon

@@ -290,7 +290,7 @@ devserial tui /dev/ttyUSB0 --baud 115200
 | `Ctrl+H` | Switch between text and hex dump |
 | `Ctrl+P` / `Ctrl+N` | Previous and next line of the send history |
 | `↑` `↓` `PgUp` `PgDn` `End` | Scroll, `End` returns to auto-follow |
-| `Enter` | Send the typed line with the selected line ending |
+| `Enter` | Send the typed line with the selected line ending (CR by default, what a terminal sends; a login prompt reads the LF of CRLF as a second Enter) |
 | `Esc` | Leave the current mode |
 | `Ctrl+C`, or `q` on an empty input line | Exit, asking about the daemon unless the quit setting says otherwise |
 
@@ -737,6 +737,54 @@ The plan for the rest is
 [`docs/plans/rest-interface.md`](docs/plans/rest-interface.md).
 
 ---
+
+## A device on another machine
+
+The daemon owns the ports of the machine it runs on. For a device plugged
+into another computer, the CLI and the MCP server can use that computer's
+daemon over SSH:
+
+```bash
+devserial --remote buildbox list                    # a Host alias from ~/.ssh/config
+devserial --remote ssh://ci@10.0.0.7:2222 read /dev/ttyUSB0
+export DEVSERIAL_REMOTE=buildbox                    # the same for every command
+```
+
+Every request runs `ssh <host> devserial ipc-bridge` on the other machine,
+which hands it to the daemon there and starts that daemon when needed. SSH
+does the authentication and the encryption; there is no listener and no
+token to set up. devserial shares one SSH connection between requests (a
+control socket `~/.ssh/devserial-%C`, closed two minutes after the last
+request), so only the first request pays for the login.
+
+- devserial has to be installed on the other machine. When it is not on the
+  `PATH` of a non-interactive SSH session (Homebrew on macOS often is not),
+  name it with `DEVSERIAL_REMOTE_PROGRAM=/opt/homebrew/bin/devserial`.
+- SSH runs with `BatchMode=yes`, so the key has to be in the agent or
+  unencrypted. A password prompt would hang an MCP server that has no
+  terminal to show it on.
+- In remote mode devserial never starts a daemon on the local machine. A
+  connection that fails is an error naming the host, not a quiet switch to
+  the local ports.
+- File paths (firmware, exports, transfers) are paths on the other machine.
+- The windows, the terminal monitor and `daemon` without `--status`,
+  `--stop` or `--set-idle-timeout` work on the local machine only and are
+  refused with `--remote`. `--socket` names a local daemon and overrides
+  `DEVSERIAL_REMOTE`.
+
+For an MCP client, pass the variables in the server entry:
+
+```json
+{
+  "mcpServers": {
+    "serial-buildbox": {
+      "command": "devserial",
+      "args": ["mcp"],
+      "env": { "DEVSERIAL_REMOTE": "buildbox" }
+    }
+  }
+}
+```
 
 ## MCP server
 
