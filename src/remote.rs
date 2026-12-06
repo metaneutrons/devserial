@@ -27,6 +27,7 @@ pub const ENV_REMOTE: &str = "DEVSERIAL_REMOTE";
 pub const ENV_REMOTE_PROGRAM: &str = "DEVSERIAL_REMOTE_PROGRAM";
 
 /// How long an idle shared SSH connection stays open after the last request.
+#[cfg(unix)]
 const CONTROL_PERSIST: Duration = Duration::from_secs(120);
 
 /// Largest response the bridge passes on, matching the daemon's own limit.
