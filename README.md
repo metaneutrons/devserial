@@ -290,7 +290,7 @@ devserial tui /dev/ttyUSB0 --baud 115200
 | `Ctrl+H` | Switch between text and hex dump |
 | `Ctrl+P` / `Ctrl+N` | Previous and next line of the send history |
 | `↑` `↓` `PgUp` `PgDn` `End` | Scroll, `End` returns to auto-follow |
-| `Enter` | Send the typed line with the selected line ending |
+| `Enter` | Send the typed line with the selected line ending (CR by default, what a terminal sends; a login prompt reads the LF of CRLF as a second Enter) |
 | `Esc` | Leave the current mode |
 | `Ctrl+C`, or `q` on an empty input line | Exit, asking about the daemon unless the quit setting says otherwise |
 

@@ -3271,7 +3271,7 @@ mod tests {
     fn the_line_ending_cycles_through_all_four() {
         use crate::serial_params::LineEnding;
         let mut ending = LineEnding::default();
-        assert_eq!(ending, LineEnding::CrLf, "a serial console wants CRLF");
+        assert_eq!(ending, LineEnding::Cr, "Enter on a terminal is CR");
         let mut seen = vec![ending];
         for _ in 0..3 {
             ending = ending.next();
@@ -3280,13 +3280,13 @@ mod tests {
         assert_eq!(
             seen,
             [
+                LineEnding::Cr,
                 LineEnding::CrLf,
                 LineEnding::Lf,
-                LineEnding::Cr,
                 LineEnding::None
             ]
         );
-        assert_eq!(ending.next(), LineEnding::CrLf, "and round again");
+        assert_eq!(ending.next(), LineEnding::Cr, "and round again");
     }
 
     #[test]
