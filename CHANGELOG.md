@@ -4,6 +4,20 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.19](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.18...devserial-v0.2.19) (2026-12-06)
+
+
+### Features
+
+* **esp:** read the flash into a file ([#181](https://github.com/metaneutrons/devserial/issues/181)) ([6b2eb87](https://github.com/metaneutrons/devserial/commit/6b2eb87f11b1dbb8965c91b993cdb54331dba9c8))
+* **remote:** reach the daemon of another machine over SSH ([9cf7049](https://github.com/metaneutrons/devserial/commit/9cf704969bb3af46be5e2d55ee9b194c342bb325))
+
+
+### Bug Fixes
+
+* **deps:** update rmcp and rusqlite for two advisories ([#182](https://github.com/metaneutrons/devserial/issues/182)) ([f6e5451](https://github.com/metaneutrons/devserial/commit/f6e54513cd8ac6887c50cda4192b9dbe380e5049))
+* **line-ending:** send CR for Enter by default ([9cf7049](https://github.com/metaneutrons/devserial/commit/9cf704969bb3af46be5e2d55ee9b194c342bb325))
+
 ## [0.2.18](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.17...devserial-v0.2.18) (2026-11-07)
 
 
