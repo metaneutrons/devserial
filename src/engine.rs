@@ -99,7 +99,7 @@ impl From<tokio::task::JoinError> for EngineError {
 /// Captures and configuration are quick, while a modem transfer or ESP flash
 /// can legitimately take minutes. A forwarded MCP call must not gain the
 /// default 30-second CLI timeout merely because it uses IPC.
-fn remote_timeout(payload: &RequestPayload) -> std::time::Duration {
+pub(crate) fn remote_timeout(payload: &RequestPayload) -> std::time::Duration {
     const LONG: std::time::Duration = std::time::Duration::from_hours(1);
     match payload {
         RequestPayload::ReadLines { window, .. } => {

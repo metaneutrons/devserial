@@ -20,6 +20,23 @@ use crate::protocol::{
     LinesPage, ReadWindow, RequestPayload, ResponsePayload, SearchMode, SearchOutcome,
 };
 
+/// Answer one request that arrived over `ssh` from `--remote` (the hidden
+/// `ipc-bridge` command), using this machine's daemon.
+///
+/// # Errors
+/// Returns an error if the runtime cannot be created or the request cannot
+/// be read or answered.
+pub fn ipc_bridge(socket: Option<PathBuf>, config: Option<PathBuf>) -> Result<(), CliError> {
+    let endpoint = socket.unwrap_or_else(paths::default_socket_path);
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let client = IpcClient::new(endpoint).with_config_path(config);
+    runtime
+        .block_on(crate::remote::run_bridge(client))
+        .map_err(CliError::Message)
+}
+
 /// Polling interval while following a port.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(50);
 /// Lines requested per poll while following.
@@ -45,6 +62,19 @@ impl Session {
             client: IpcClient::new(endpoint).with_config_path(config),
             runtime,
         })
+    }
+
+    /// Send this session's requests to the daemon of another machine.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Option<crate::remote::RemoteTarget>) -> Self {
+        self.client = self.client.with_remote(remote);
+        self
+    }
+
+    /// Where this session's requests go, for messages.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        self.client.describe()
     }
 
     /// The endpoint this session talks to.
@@ -429,9 +459,11 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
         }
 
         // Handled before reaching this router.
-        Command::Mcp | Command::Daemon { .. } | Command::About | Command::Skill { .. } => {
-            Err(CliError::msg("command is not a remote operation"))
-        }
+        Command::Mcp
+        | Command::Daemon { .. }
+        | Command::About
+        | Command::Skill { .. }
+        | Command::IpcBridge => Err(CliError::msg("command is not a remote operation")),
 
         // Handled before reaching this router: it decides for itself whether
         // to start a daemon, which this router always does.
@@ -772,8 +804,16 @@ fn print_lifecycle(state: &crate::protocol::LifecycleState) {
 }
 
 fn list(session: &Session, json: bool) -> Result<(), CliError> {
-    // Hardware enumeration must work even without a daemon.
-    let hardware = crate::engine::hardware_ports();
+    // Hardware enumeration must work even without a daemon. A remote daemon
+    // is the only one that can see the other machine's hardware, though.
+    let hardware = if session.client.remote().is_some() {
+        match session.request(RequestPayload::ListHardware)? {
+            ResponsePayload::HardwarePorts(ports) => ports,
+            other => return Err(unexpected(&other)),
+        }
+    } else {
+        crate::engine::hardware_ports()
+    };
     let managed = match session.request_existing(RequestPayload::ListPorts) {
         Ok(ResponsePayload::PortList(ports)) => Some(ports),
         Ok(other) => return Err(unexpected(&other)),

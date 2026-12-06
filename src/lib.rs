@@ -31,6 +31,7 @@ pub mod platform;
 pub mod port_manager;
 pub mod protocol;
 pub mod reader;
+pub mod remote;
 #[cfg(feature = "rest")]
 pub mod rest;
 pub mod serial_params;

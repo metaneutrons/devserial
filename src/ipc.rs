@@ -68,6 +68,10 @@ pub enum IpcError {
     Spawn(String),
     #[error("the daemon is not available on this platform: {0}")]
     Unsupported(String),
+    /// The remote daemon could not be asked. Not a connect error:
+    /// a request may have reached the other machine, so it is never repeated.
+    #[error("{0}")]
+    Ssh(String),
 }
 
 /// How long a stopping daemon goes on answering the requests it already has.
@@ -382,6 +386,7 @@ pub struct IpcClient {
     next_id: Arc<AtomicU64>,
     timeout: Duration,
     config_path: Option<PathBuf>,
+    remote: Option<Arc<crate::remote::RemoteTarget>>,
 }
 
 impl IpcClient {
@@ -393,7 +398,31 @@ impl IpcClient {
             next_id: Arc::new(AtomicU64::new(1)),
             timeout: DEFAULT_REQUEST_TIMEOUT,
             config_path: None,
+            remote: None,
         }
+    }
+
+    /// Talk to the daemon on another machine through `ssh` instead of the
+    /// local endpoint. `None` keeps the local daemon.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Option<crate::remote::RemoteTarget>) -> Self {
+        self.remote = remote.map(Arc::new);
+        self
+    }
+
+    /// The remote machine this client talks to, if any.
+    #[must_use]
+    pub fn remote(&self) -> Option<&crate::remote::RemoteTarget> {
+        self.remote.as_deref()
+    }
+
+    /// Where requests go, for messages: the socket or `ssh host`.
+    #[must_use]
+    pub fn describe(&self) -> String {
+        self.remote.as_ref().map_or_else(
+            || transport::describe(&self.endpoint),
+            |remote| remote.describe(),
+        )
     }
 
     /// Set the response timeout.
@@ -436,6 +465,17 @@ impl IpcClient {
     }
 
     async fn exchange(&self, payload: RequestPayload) -> Result<ResponsePayload, IpcError> {
+        if let Some(remote) = &self.remote {
+            let id = self.next_id.fetch_add(1, Ordering::SeqCst);
+            let frame = remote
+                .exchange(&RpcRequest { id, payload })
+                .await
+                .map_err(IpcError::Ssh)?;
+            let text = String::from_utf8_lossy(&frame);
+            let response: RpcResponse = serde_json::from_str(text.trim())
+                .map_err(|e| IpcError::Protocol(format!("{e} (raw: {text:?})")))?;
+            return response.result.map_err(IpcError::Remote);
+        }
         let stream =
             transport::connect(&self.endpoint)
                 .await
@@ -498,6 +538,11 @@ impl IpcClient {
         &self,
         payload: RequestPayload,
     ) -> Result<ResponsePayload, IpcError> {
+        // The bridge on the other machine starts that daemon itself, so a
+        // remote request needs no separate start step and no retry.
+        if self.remote.is_some() {
+            return self.send(payload).await;
+        }
         self.send_after(payload, || self.ensure_daemon()).await
     }
 
@@ -529,6 +574,16 @@ impl IpcClient {
     /// Returns an error if the daemon cannot be spawned or does not become
     /// reachable in time.
     pub async fn ensure_daemon(&self) -> Result<(), IpcError> {
+        // Never a local daemon in remote mode: a Ping through the bridge
+        // starts the remote one, and a failure names the host.
+        if self.remote.is_some() {
+            return match self.send(RequestPayload::Ping).await? {
+                ResponsePayload::Pong => Ok(()),
+                other => Err(IpcError::Protocol(format!(
+                    "unexpected answer to ping: {other:?}"
+                ))),
+            };
+        }
         if self.is_alive().await {
             return Ok(());
         }
