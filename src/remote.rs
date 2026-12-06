@@ -15,6 +15,7 @@
 //! connection is an error that names the host, not a quiet switch to the local
 //! ports, which would send commands meant for one device to another.
 
+#[cfg(unix)]
 use std::time::Duration;
 
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
