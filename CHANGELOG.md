@@ -4,6 +4,13 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.20](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.19...devserial-v0.2.20) (2026-12-09)
+
+
+### Bug Fixes
+
+* **deps:** update serde and serde_json to unblock cargo deny ([#195](https://github.com/metaneutrons/devserial/issues/195)) ([4e8d5b3](https://github.com/metaneutrons/devserial/commit/4e8d5b3899ff9fcbcfb1a9b5b8bda5ec32dfc4a3))
+
 ## [0.2.19](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.18...devserial-v0.2.19) (2026-12-06)
 
 
