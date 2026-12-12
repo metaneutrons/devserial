@@ -607,6 +607,34 @@ pub enum RequestPayload {
     SetIdleTimeout { seconds: u64 },
     /// The daemon's idle period, its source, and what holds it.
     GetLifecycle,
+    /// The screen of the terminal the daemon keeps for a port.
+    TermScreen {
+        port: String,
+        #[serde(default)]
+        view: crate::terminal::TermView,
+    },
+    /// Type into the terminal of a port: text and named keys, in order.
+    ///
+    /// The sender takes the keyboard if nobody holds it, and is refused
+    /// while someone else does, unless `take` is set. Empty input with
+    /// `take` only takes the keyboard.
+    TermKeys {
+        port: String,
+        client: crate::terminal::TermClient,
+        input: Vec<crate::terminal::TermInput>,
+        #[serde(default)]
+        take: bool,
+    },
+    /// Wait until the screen shows a pattern, the device has gone quiet, or
+    /// both.
+    TermWait {
+        port: String,
+        until: crate::terminal::TermWaitFor,
+    },
+    /// Give up the keyboard of a terminal, if this client holds it.
+    TermRelease { port: String, client: String },
+    /// Change the size of a terminal until the port is closed.
+    TermResize { port: String, rows: u16, cols: u16 },
     /// Request graceful daemon shutdown.
     Shutdown,
 }
@@ -632,7 +660,12 @@ impl RequestPayload {
             | Self::Export { port, .. }
             | Self::Clear { port, .. }
             | Self::DeleteLines { port, .. }
-            | Self::GetStats { port } => Some(port),
+            | Self::GetStats { port }
+            | Self::TermScreen { port, .. }
+            | Self::TermKeys { port, .. }
+            | Self::TermWait { port, .. }
+            | Self::TermRelease { port, .. }
+            | Self::TermResize { port, .. } => Some(port),
             #[cfg(feature = "esp")]
             Self::EspFlash { port, .. }
             | Self::EspInfo { port, .. }
@@ -735,6 +768,28 @@ pub enum ResponsePayload {
     Lifecycle(LifecycleState),
     /// The daemon's build (#115).
     Identity(crate::identity::BuildIdentity),
+    /// The screen of a terminal.
+    Terminal(crate::terminal::TermScreen),
+    /// Input went to the terminal.
+    TermKeysSent {
+        bytes_written: usize,
+        /// The generation of the screen when the input left; wait for a
+        /// change after it to see the answer.
+        generation: u64,
+        /// Who holds the keyboard now.
+        keyboard: Option<crate::terminal::KeyboardHolder>,
+    },
+    /// The end of a wait on a terminal.
+    TermWaited {
+        /// Whether the condition held, rather than the time running out.
+        matched: bool,
+        /// The text the pattern matched.
+        matched_text: Option<String>,
+        /// The screen at the end of the wait.
+        screen: crate::terminal::TermScreen,
+    },
+    /// Whether the client held the keyboard it gave up.
+    TermReleased { released: bool },
     /// Daemon shutdown initiated.
     ShutdownAck,
 }
@@ -876,6 +931,30 @@ mod tests {
             EspResetBefore::Auto.previous(),
             EspResetBefore::NoResetNoSync
         );
+    }
+
+    #[test]
+    fn terminal_requests_read_with_their_defaults() {
+        let screen: RequestPayload = serde_json::from_value(serde_json::json!({
+            "action": "TermScreen",
+            "params": { "port": "/dev/x" }
+        }))
+        .unwrap();
+        assert_eq!(screen.port(), Some("/dev/x"));
+        let keys: RequestPayload = serde_json::from_value(serde_json::json!({
+            "action": "TermKeys",
+            "params": {
+                "port": "/dev/x",
+                "client": { "id": "mcp-1", "kind": "mcp" },
+                "input": ["admin", { "key": "Enter" }]
+            }
+        }))
+        .unwrap();
+        let RequestPayload::TermKeys { take, input, .. } = keys else {
+            panic!("not keys");
+        };
+        assert!(!take);
+        assert_eq!(input.len(), 2);
     }
 
     #[test]

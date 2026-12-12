@@ -71,6 +71,8 @@ pub enum EngineError {
     Ipc(#[from] crate::ipc::IpcError),
     #[error("{0}")]
     Tool(String),
+    #[error(transparent)]
+    Keyboard(#[from] crate::terminal::KeyboardBusy),
     #[error("internal task failed: {0}")]
     Task(String),
 }
@@ -110,6 +112,14 @@ pub(crate) fn remote_timeout(payload: &RequestPayload) -> std::time::Duration {
             duration_ms.unwrap_or(DEFAULT_BREAK_MS).min(60 * 60 * 1000),
         )
         .saturating_add(crate::ipc::DEFAULT_REQUEST_TIMEOUT),
+        RequestPayload::TermScreen { view, .. } => std::time::Duration::from_millis(
+            view.wait_ms.unwrap_or(0).min(crate::terminal::MAX_WAIT_MS),
+        )
+        .saturating_add(crate::ipc::DEFAULT_REQUEST_TIMEOUT),
+        RequestPayload::TermWait { until, .. } => {
+            std::time::Duration::from_millis(until.timeout_ms.min(crate::terminal::MAX_WAIT_MS))
+                .saturating_add(crate::ipc::DEFAULT_REQUEST_TIMEOUT)
+        }
         RequestPayload::SendFile { .. }
         | RequestPayload::ReceiveFile { .. }
         | RequestPayload::ExecuteMacro { .. } => LONG,
@@ -310,6 +320,27 @@ impl CommandEngine {
             } => self.clear(&port, archive_current.unwrap_or(false)).await,
             payload @ RequestPayload::DeleteLines { .. } => self.execute_delete(payload).await,
             RequestPayload::GetStats { port } => self.stats(&port).await,
+            RequestPayload::TermScreen { port, view } => self.term_screen(&port, view).await,
+            RequestPayload::TermKeys {
+                port,
+                client,
+                input,
+                take,
+            } => self.term_keys(&port, &client, &input, take).await,
+            RequestPayload::TermWait { port, until } => self.term_wait(&port, &until).await,
+            RequestPayload::TermRelease { port, client } => {
+                let terminal = self.port_manager.get_terminal(&port).await?;
+                Ok(ResponsePayload::TermReleased {
+                    released: terminal.release(&client),
+                })
+            }
+            RequestPayload::TermResize { port, rows, cols } => {
+                let terminal = self.port_manager.get_terminal(&port).await?;
+                terminal.resize(rows, cols).map_err(EngineError::Invalid)?;
+                Ok(ResponsePayload::Terminal(
+                    terminal.snapshot(&crate::terminal::TermView::default()),
+                ))
+            }
             #[cfg(feature = "esp")]
             payload @ (RequestPayload::EspFlash { .. }
             | RequestPayload::EspInfo { .. }
@@ -688,6 +719,11 @@ impl CommandEngine {
                 Ok(count)
             })
             .await?;
+        // The raw log went with the capture, and the screen is drawn from
+        // the same bytes: what the person deleted should not stay on it.
+        if let Ok(terminal) = self.port_manager.get_terminal(port).await {
+            terminal.reset();
+        }
 
         Ok(ResponsePayload::ClearSuccess {
             lines_cleared,
@@ -804,6 +840,101 @@ impl CommandEngine {
         }
 
         Ok(ResponsePayload::WriteSuccess { bytes_written })
+    }
+
+    /// The screen of a port's terminal, once it differs from the generation
+    /// the caller has, if it named one.
+    async fn term_screen(
+        &self,
+        port: &str,
+        view: crate::terminal::TermView,
+    ) -> Result<ResponsePayload, EngineError> {
+        let terminal = self.port_manager.get_terminal(port).await?;
+        if let Some(seen) = view.after_generation {
+            let wait = std::time::Duration::from_millis(
+                view.wait_ms.unwrap_or(0).min(crate::terminal::MAX_WAIT_MS),
+            );
+            let mut changes = terminal.subscribe();
+            // A generation the caller has not seen is new, whether it is
+            // larger or, after a daemon restart, smaller.
+            let _ = tokio::time::timeout(wait, changes.wait_for(|now| *now != seen)).await;
+        }
+        Ok(ResponsePayload::Terminal(terminal.snapshot(&view)))
+    }
+
+    async fn term_keys(
+        &self,
+        port: &str,
+        client: &crate::terminal::TermClient,
+        input: &[crate::terminal::TermInput],
+        take: bool,
+    ) -> Result<ResponsePayload, EngineError> {
+        let terminal = self.port_manager.get_terminal(port).await?;
+        let bytes = crate::terminal::encode_input(input, terminal.application_cursor())
+            .map_err(EngineError::Invalid)?;
+        terminal.claim(client, take)?;
+        // Taken before the bytes leave, so a wait for "changed after this"
+        // includes the echo.
+        let generation = terminal.generation();
+        let bytes_written = bytes.len();
+        if !bytes.is_empty() {
+            self.port_manager.write(port, bytes).await?;
+        }
+        Ok(ResponsePayload::TermKeysSent {
+            bytes_written,
+            generation,
+            keyboard: terminal.keyboard(),
+        })
+    }
+
+    async fn term_wait(
+        &self,
+        port: &str,
+        until: &crate::terminal::TermWaitFor,
+    ) -> Result<ResponsePayload, EngineError> {
+        let terminal = self.port_manager.get_terminal(port).await?;
+        let pattern = until
+            .pattern
+            .as_deref()
+            .map(regex::Regex::new)
+            .transpose()?;
+        let deadline = tokio::time::Instant::now()
+            + std::time::Duration::from_millis(until.timeout_ms.min(crate::terminal::MAX_WAIT_MS));
+        let mut changes = terminal.subscribe();
+        loop {
+            changes.borrow_and_update();
+            let screen = terminal.snapshot(&crate::terminal::TermView::default());
+            if let Some(matched_text) = crate::terminal::matches(&screen, pattern.as_ref(), until) {
+                return Ok(ResponsePayload::TermWaited {
+                    matched: true,
+                    matched_text,
+                    screen,
+                });
+            }
+            // Quiet is reached by time passing, not by a change, so the
+            // wait also wakes when it would be reached.
+            let quiet_in = until.quiet_ms.zip(screen.quiet_ms).map(|(want, have)| {
+                std::time::Duration::from_millis(want.saturating_sub(have).max(1))
+            });
+            let wake = quiet_in.map_or(deadline, |d| deadline.min(tokio::time::Instant::now() + d));
+            tokio::select! {
+                alive = changes.changed() => {
+                    if alive.is_err() {
+                        return Err(PortManagerError::NotOpen(port.to_string()).into());
+                    }
+                }
+                () = tokio::time::sleep_until(wake) => {}
+            }
+            if tokio::time::Instant::now() >= deadline {
+                let screen = terminal.snapshot(&crate::terminal::TermView::default());
+                let matched_text = crate::terminal::matches(&screen, pattern.as_ref(), until);
+                return Ok(ResponsePayload::TermWaited {
+                    matched: matched_text.is_some(),
+                    matched_text: matched_text.flatten(),
+                    screen,
+                });
+            }
+        }
     }
 
     async fn send_break(
@@ -2492,5 +2623,281 @@ mod tests {
             with_note(Err("failed".into()), "port closed"),
             Err("failed\n\nport closed".to_string())
         );
+    }
+
+    /// A mock port whose transmit line the test can read.
+    async fn open_writable(
+        engine: &CommandEngine,
+        name: &str,
+        storage: Arc<Mutex<SqliteStorage>>,
+    ) -> crate::testutil::mock_serial::MockSerialControl {
+        let (mock, ctrl) = mock_serial(4096);
+        engine
+            .port_manager()
+            .open_with_writer(
+                name.into(),
+                mock,
+                ctrl.writer(),
+                PortConfig::default(),
+                storage,
+            )
+            .await
+            .unwrap();
+        ctrl
+    }
+
+    fn memory_storage() -> Arc<Mutex<SqliteStorage>> {
+        Arc::new(Mutex::new(SqliteStorage::open_memory().unwrap()))
+    }
+
+    fn client(id: &str, kind: crate::terminal::TermClientKind) -> crate::terminal::TermClient {
+        crate::terminal::TermClient {
+            id: id.into(),
+            kind,
+        }
+    }
+
+    #[tokio::test]
+    async fn keys_reach_the_device_and_the_keyboard_has_one_holder() {
+        use crate::terminal::{TermClientKind, TermInput};
+        let (engine, _dir) = make_test_engine();
+        let ctrl = open_writable(&engine, "term_keys", memory_storage()).await;
+        let agent = client("mcp-1", TermClientKind::Mcp);
+        let person = client("tui-1", TermClientKind::Tui);
+        let keys = |who: &crate::terminal::TermClient, input: Vec<TermInput>, take: bool| {
+            engine.execute(RequestPayload::TermKeys {
+                port: "term_keys".into(),
+                client: who.clone(),
+                input,
+                take,
+            })
+        };
+
+        let ResponsePayload::TermKeysSent {
+            bytes_written,
+            keyboard,
+            ..
+        } = keys(
+            &agent,
+            serde_json::from_str(r#"["admin", {"key": "Enter"}, {"key": "Ctrl+C"}]"#).unwrap(),
+            false,
+        )
+        .await
+        .unwrap()
+        else {
+            panic!("expected TermKeysSent");
+        };
+        assert_eq!(bytes_written, 7);
+        assert_eq!(keyboard.unwrap().client, agent);
+        assert_eq!(ctrl.drain_written().await, b"admin\r\x03");
+
+        // The person is refused while the agent holds it, and nothing is sent.
+        let refused = keys(&person, vec![TermInput::Text("x".into())], false)
+            .await
+            .unwrap_err();
+        assert!(
+            refused.to_string().contains("held by the MCP agent"),
+            "{refused}"
+        );
+        assert_eq!(ctrl.drain_written().await, b"");
+
+        // Taking over is explicit, and the agent is then the one refused.
+        keys(&person, vec![TermInput::Text("y".into())], true)
+            .await
+            .unwrap();
+        assert!(keys(&agent, vec![], false).await.is_err());
+        let ResponsePayload::TermReleased { released } = engine
+            .execute(RequestPayload::TermRelease {
+                port: "term_keys".into(),
+                client: "tui-1".into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected TermReleased");
+        };
+        assert!(released);
+        keys(&agent, vec![TermInput::Text("z".into())], false)
+            .await
+            .unwrap();
+        assert_eq!(ctrl.drain_written().await, b"yz");
+    }
+
+    #[tokio::test]
+    async fn the_daemon_answers_a_cursor_position_query_on_the_port() {
+        let (engine, _dir) = make_test_engine();
+        let ctrl = open_writable(&engine, "term_cpr", memory_storage()).await;
+        ctrl.feed_data(b"\x1b[999;999H\x1b[6n").await;
+        let mut written = Vec::new();
+        for _ in 0..50 {
+            tokio::time::sleep(std::time::Duration::from_millis(20)).await;
+            written.extend(ctrl.drain_written().await);
+            if !written.is_empty() {
+                break;
+            }
+        }
+        assert_eq!(written, b"\x1b[24;80R");
+    }
+
+    #[tokio::test]
+    async fn a_wait_ends_when_the_prompt_appears_on_the_cursor_line() {
+        use crate::terminal::{TermView, TermWaitFor};
+        let (engine, _dir) = make_test_engine();
+        let ctrl = open_writable(&engine, "term_wait", memory_storage()).await;
+        ctrl.feed_data(b"[admin@router] > ").await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        let ResponsePayload::Terminal(before) = engine
+            .execute(RequestPayload::TermScreen {
+                port: "term_wait".into(),
+                view: TermView::default(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Terminal");
+        };
+
+        let device = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            ctrl.feed_data(b"/system resource print\r\n").await;
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            ctrl.feed_data(b"uptime: 3d\r\n[admin@router] > ").await;
+            ctrl
+        });
+        let started = std::time::Instant::now();
+        let ResponsePayload::TermWaited {
+            matched,
+            matched_text,
+            screen,
+        } = engine
+            .execute(RequestPayload::TermWait {
+                port: "term_wait".into(),
+                until: TermWaitFor {
+                    pattern: Some(r"\] > ?$".into()),
+                    cursor_line: true,
+                    after_generation: Some(before.generation),
+                    timeout_ms: 5000,
+                    ..TermWaitFor::default()
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected TermWaited");
+        };
+        assert!(matched);
+        assert_eq!(matched_text.as_deref(), Some("] >"));
+        assert!(screen.text().contains("uptime: 3d"));
+        assert!(started.elapsed() < std::time::Duration::from_secs(3));
+
+        // Quiet is reached by time alone.
+        let ResponsePayload::TermWaited { matched, .. } = engine
+            .execute(RequestPayload::TermWait {
+                port: "term_wait".into(),
+                until: TermWaitFor {
+                    quiet_ms: Some(200),
+                    timeout_ms: 3000,
+                    ..TermWaitFor::default()
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected TermWaited");
+        };
+        assert!(matched);
+        // And a pattern that never shows runs into the timeout.
+        let ResponsePayload::TermWaited { matched, .. } = engine
+            .execute(RequestPayload::TermWait {
+                port: "term_wait".into(),
+                until: TermWaitFor {
+                    pattern: Some("never".into()),
+                    timeout_ms: 100,
+                    ..TermWaitFor::default()
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected TermWaited");
+        };
+        assert!(!matched);
+        drop(device.await);
+    }
+
+    #[tokio::test]
+    async fn a_snapshot_can_wait_for_the_next_change() {
+        use crate::terminal::TermView;
+        let (engine, _dir) = make_test_engine();
+        let ctrl = open_writable(&engine, "term_poll", memory_storage()).await;
+        let screen = |view: TermView| {
+            engine.execute(RequestPayload::TermScreen {
+                port: "term_poll".into(),
+                view,
+            })
+        };
+        let ResponsePayload::Terminal(first) = screen(TermView::default()).await.unwrap() else {
+            panic!("expected Terminal");
+        };
+        let device = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+            ctrl.feed_data(b"\x1b[32mgreen").await;
+            ctrl
+        });
+        let ResponsePayload::Terminal(next) = screen(TermView {
+            styles: true,
+            after_generation: Some(first.generation),
+            wait_ms: Some(5000),
+            ..TermView::default()
+        })
+        .await
+        .unwrap() else {
+            panic!("expected Terminal");
+        };
+        assert_ne!(next.generation, first.generation);
+        assert_eq!(next.lines[0], "green");
+        assert_eq!(
+            next.styles.unwrap()[0][0].style.fg,
+            Some(crate::terminal::TermColor::Index(2))
+        );
+        drop(device.await);
+    }
+
+    #[tokio::test]
+    async fn the_screen_is_rebuilt_from_the_raw_log_when_the_port_opens_again() {
+        use crate::terminal::TermView;
+        let (engine, dir) = make_test_engine();
+        let path = dir.path().join("rebuild.db");
+        let storage = Arc::new(Mutex::new(SqliteStorage::open(&path).unwrap()));
+        let ctrl = open_writable(&engine, "term_rebuild", storage).await;
+        ctrl.feed_data(b"noise\r\n\x1b[2J\x1b[3;5HMENU\x1b[6n")
+            .await;
+        tokio::time::sleep(std::time::Duration::from_millis(300)).await;
+        assert_eq!(ctrl.drain_written().await, b"\x1b[3;9R");
+        engine
+            .execute(RequestPayload::ClosePort {
+                name: "term_rebuild".into(),
+            })
+            .await
+            .unwrap();
+
+        // As after a daemon restart: a new terminal, the same database.
+        let storage = Arc::new(Mutex::new(SqliteStorage::open(&path).unwrap()));
+        let ctrl = open_writable(&engine, "term_rebuild", storage).await;
+        let ResponsePayload::Terminal(screen) = engine
+            .execute(RequestPayload::TermScreen {
+                port: "term_rebuild".into(),
+                view: TermView::default(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Terminal");
+        };
+        assert_eq!(screen.lines[2], "    MENU");
+        assert_eq!((screen.cursor.row, screen.cursor.col), (2, 8));
+        // The old question is not answered a second time.
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        assert_eq!(ctrl.drain_written().await, b"");
     }
 }
