@@ -66,20 +66,35 @@ pub fn create(dir: &Path, valid: Duration) -> Result<String, String> {
 /// other token, including one used a moment ago.
 #[must_use]
 pub fn consume(dir: &Path, token: &str) -> bool {
+    redeem(dir, token).is_some()
+}
+
+/// [`consume`], returning when the invitation would have expired, so that
+/// [`give_back`] can restore it if what it was spent on fails.
+#[must_use]
+pub fn redeem(dir: &Path, token: &str) -> Option<u64> {
     if !super::link::is_token(token) {
-        return false;
+        return None;
     }
     let path = token_path(&dir.join(PENDING_DIR), token);
-    let Ok(text) = std::fs::read_to_string(&path) else {
-        return false;
-    };
+    let text = std::fs::read_to_string(&path).ok()?;
     // Whoever removes the file holds the token; a second client loses here.
-    if std::fs::remove_file(&path).is_err() {
-        return false;
-    }
+    std::fs::remove_file(&path).ok()?;
     text.trim()
         .parse::<u64>()
-        .is_ok_and(|expires| expires > now_secs())
+        .ok()
+        .filter(|expires| *expires > now_secs())
+}
+
+/// Put an invitation back that [`redeem`] took, with its old expiry.
+pub fn give_back(dir: &Path, token: &str, expires: u64) {
+    if !super::link::is_token(token) {
+        return;
+    }
+    let path = token_path(&dir.join(PENDING_DIR), token);
+    if let Err(e) = std::fs::write(&path, expires.to_string()) {
+        tracing::warn!(error = %e, "could not restore an invitation");
+    }
 }
 
 /// The file standing for a token: its SHA-256, so the directory listing does
@@ -123,6 +138,16 @@ fn hex(bytes: &[u8]) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_invitation_given_back_works_again() {
+        let dir = tempfile::tempdir().expect("dir");
+        let token = create(dir.path(), DEFAULT_VALIDITY).expect("create");
+        let expires = redeem(dir.path(), &token).expect("redeem");
+        assert!(redeem(dir.path(), &token).is_none());
+        give_back(dir.path(), &token, expires);
+        assert!(consume(dir.path(), &token));
+    }
 
     #[test]
     fn a_token_works_once() {

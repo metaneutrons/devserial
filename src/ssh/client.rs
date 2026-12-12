@@ -83,7 +83,17 @@ fn home_ssh_dir() -> Option<PathBuf> {
     Some(PathBuf::from(home).join(".ssh"))
 }
 
-type Connected = Arc<Handle<HostCheck>>;
+/// Channels a client opens on one connection at once, below the server's
+/// limit of 32. A request beyond it waits for a channel to finish.
+const MAX_CHANNELS: usize = 24;
+
+/// A shared connection and the channels it may still open.
+pub struct Link {
+    handle: Handle<HostCheck>,
+    channels: tokio::sync::Semaphore,
+}
+
+type Connected = Arc<Link>;
 
 /// The shared connections, by client state, host and port: two identities in
 /// one process never share a login.
@@ -126,6 +136,36 @@ pub async fn exchange_with(
     line: &[u8],
     options: &ClientOptions,
 ) -> Result<Vec<u8>, String> {
+    // The shared connections are driven by a runtime of their own. The
+    // library runs a connection's session on the runtime that connected it,
+    // and the callers' runtimes differ: a lease is renewed from a thread
+    // whose runtime runs only for a moment each minute, and a connection
+    // made there would leave every later request waiting.
+    let (target, line, options) = (target.clone(), line.to_vec(), options.clone());
+    ssh_runtime()
+        .spawn(async move { exchange_on_ssh_runtime(&target, &line, &options).await })
+        .await
+        .map_err(|e| format!("the SSH client stopped: {e}"))?
+}
+
+/// The runtime the client's connections live on.
+fn ssh_runtime() -> &'static tokio::runtime::Runtime {
+    static RUNTIME: OnceLock<tokio::runtime::Runtime> = OnceLock::new();
+    RUNTIME.get_or_init(|| {
+        tokio::runtime::Builder::new_multi_thread()
+            .worker_threads(2)
+            .thread_name("devserial-ssh")
+            .enable_all()
+            .build()
+            .expect("a runtime for the SSH client")
+    })
+}
+
+async fn exchange_on_ssh_runtime(
+    target: &RemoteTarget,
+    line: &[u8],
+    options: &ClientOptions,
+) -> Result<Vec<u8>, String> {
     let name = key_of(target, options);
     if let Some(handle) = cached(&name) {
         match request(&handle, line).await {
@@ -155,7 +195,10 @@ pub async fn exchange_with(
         // Made by the request this one waited for.
         handle
     } else {
-        let handle = Arc::new(connect(target, options).await?);
+        let handle = Arc::new(Link {
+            handle: connect(target, options).await?,
+            channels: tokio::sync::Semaphore::new(MAX_CHANNELS),
+        });
         connections()
             .lock()
             .unwrap_or_else(PoisonError::into_inner)
@@ -175,7 +218,7 @@ fn cached(name: &str) -> Option<Connected> {
         .lock()
         .unwrap_or_else(PoisonError::into_inner)
         .get(name)
-        .filter(|handle| !handle.is_closed())
+        .filter(|link| !link.handle.is_closed())
         .cloned()
 }
 
@@ -210,11 +253,22 @@ enum Failure {
 }
 
 /// One request on its own channel of a connection.
-async fn request(handle: &Handle<HostCheck>, line: &[u8]) -> Result<Vec<u8>, Failure> {
-    let mut channel = handle
-        .channel_open_session()
+async fn request(shared: &Link, line: &[u8]) -> Result<Vec<u8>, Failure> {
+    let _channel_place = shared
+        .channels
+        .acquire()
         .await
         .map_err(|e| Failure::NoChannel(e.to_string()))?;
+    let mut channel = match shared.handle.channel_open_session().await {
+        Ok(channel) => channel,
+        // The server is there and said no: a new connection would not help.
+        Err(russh::Error::ChannelOpenFailure(reason)) => {
+            return Err(Failure::Answer(format!(
+                "the daemon's SSH server refused a channel: {reason:?}"
+            )));
+        }
+        Err(e) => return Err(Failure::NoChannel(e.to_string())),
+    };
     let failed = |e: russh::Error| Failure::Answer(e.to_string());
     channel
         .exec(true, "devserial ipc-bridge")

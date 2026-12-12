@@ -95,19 +95,54 @@ fn load_or_create_file(path: &Path, comment: &str) -> Result<PrivateKey, String>
     let text = key
         .to_openssh(LineEnding::LF)
         .map_err(|e| format!("cannot encode a new key: {e}"))?;
-    if let Some(parent) = path.parent() {
-        crate::paths::create_private_dir(parent)
-            .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    if install_private(path, text.as_bytes())? {
+        Ok(key)
+    } else {
+        // Another process was first; its key is the one.
+        read_private(path)?
+            .ok_or_else(|| format!("{} vanished while it was created", path.display()))
     }
-    match create_private_file(path) {
-        Ok(mut file) => {
-            file.write_all(text.as_bytes())
-                .and_then(|()| file.sync_all())
-                .map_err(|e| format!("cannot write {}: {e}", path.display()))?;
-            Ok(key)
-        }
-        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => read_private(path)?
-            .ok_or_else(|| format!("{} vanished while it was created", path.display())),
+}
+
+/// Put `contents` at `path` as an owner-only file, unless a file is there
+/// already. Returns whether it was put there.
+///
+/// The contents are written and synced under a name of their own first and
+/// then linked into place, which either succeeds whole or finds the file of
+/// whoever was first. A reader never sees a half-written key, and a crash
+/// leaves at most a stray staging file, not an empty key that would stop the
+/// server for good.
+fn install_private(path: &Path, contents: &[u8]) -> Result<bool, String> {
+    static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+    let parent = path.parent().unwrap_or_else(|| Path::new("."));
+    crate::paths::create_private_dir(parent)
+        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    // An empty key file is what a crash between create and write left with
+    // earlier versions; it holds no key and is replaced.
+    if std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0) {
+        let _ = std::fs::remove_file(path);
+    }
+    let name = path
+        .file_name()
+        .map_or_else(|| "key".into(), |name| name.to_string_lossy().into_owned());
+    let staging = parent.join(format!(
+        ".{name}.{}.{}.new",
+        std::process::id(),
+        STAGED.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
+    let written = create_private_file(&staging).and_then(|mut file| {
+        file.write_all(contents)?;
+        file.sync_all()
+    });
+    if let Err(e) = written {
+        let _ = std::fs::remove_file(&staging);
+        return Err(format!("cannot write {}: {e}", staging.display()));
+    }
+    let linked = std::fs::hard_link(&staging, path);
+    let _ = std::fs::remove_file(&staging);
+    match linked {
+        Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(format!("cannot create {}: {e}", path.display())),
     }
 }
@@ -115,6 +150,9 @@ fn load_or_create_file(path: &Path, comment: &str) -> Result<PrivateKey, String>
 /// A private key from a file, `None` when there is no file.
 fn read_private(path: &Path) -> Result<Option<PrivateKey>, String> {
     match std::fs::read_to_string(path) {
+        // What a crash between create and write left with earlier versions:
+        // no key, to be replaced by a new one.
+        Ok(text) if text.is_empty() => Ok(None),
         Ok(text) => PrivateKey::from_openssh(text.as_bytes())
             .map(Some)
             .map_err(|e| format!("{} is not an OpenSSH private key: {e}", path.display())),
@@ -319,9 +357,15 @@ fn allowed_lines(dir: &Path) -> Result<Vec<String>, String> {
 /// revoked key back in. Readers need no lock: the file is replaced in one
 /// step.
 fn lock_allowed(dir: &Path) -> Result<std::fs::File, String> {
+    lock_file(dir, ALLOWED_LOCK_FILE)
+}
+
+/// Hold an exclusive lock on the file `name` in `dir` until the returned
+/// file is dropped. It works across processes.
+fn lock_file(dir: &Path, name: &str) -> Result<std::fs::File, String> {
     crate::paths::create_private_dir(dir)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
-    let path = dir.join(ALLOWED_LOCK_FILE);
+    let path = dir.join(name);
     let mut options = std::fs::OpenOptions::new();
     options.write(true).create(true).truncate(false);
     #[cfg(unix)]
@@ -416,6 +460,9 @@ static INTERACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBoo
 pub fn set_interactive() {
     INTERACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
 }
+
+/// Lock held while the client key is made or moved.
+const CLIENT_LOCK_FILE: &str = "client_ed25519_key.lock";
 
 /// File beside the key file that says the identity lives in the store.
 const STORE_MARKER_FILE: &str = "client_ed25519_key.in-store.pub";
@@ -590,6 +637,13 @@ impl ClientKeyStore {
         if let Some(key) = self.load()? {
             return Ok(key);
         }
+        // Two surfaces that start at once would each make a key, and the
+        // store, unlike the file, keeps whichever came last. The second one
+        // to get the lock finds the first one's key.
+        let _lock = lock_file(&self.dir, CLIENT_LOCK_FILE)?;
+        if let Some(key) = self.load()? {
+            return Ok(key);
+        }
         let comment = client_comment();
         if self.keychain == Keychain::Use {
             let key = generate(&comment)?;
@@ -618,6 +672,7 @@ impl ClientKeyStore {
     /// Returns a readable reason when there is no key in the store, this
     /// surface may not read it, or the file cannot be written.
     pub fn move_to_file(&self) -> Result<PrivateKey, String> {
+        let _lock = lock_file(&self.dir, CLIENT_LOCK_FILE)?;
         if let Some(key) = read_private(&self.file())? {
             return Ok(key);
         }
@@ -633,13 +688,11 @@ impl ClientKeyStore {
         let text = key
             .to_openssh(LineEnding::LF)
             .map_err(|e| format!("cannot encode the key: {e}"))?;
-        crate::paths::create_private_dir(&self.dir)
-            .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
-        let mut file = create_private_file(&self.file())
-            .map_err(|e| format!("cannot create {}: {e}", self.file().display()))?;
-        file.write_all(text.as_bytes())
-            .and_then(|()| file.sync_all())
-            .map_err(|e| format!("cannot write {}: {e}", self.file().display()))?;
+        if !install_private(&self.file(), text.as_bytes())? {
+            // Somebody made a key file meanwhile, and the file wins.
+            return read_private(&self.file())?
+                .ok_or_else(|| format!("{} vanished", self.file().display()));
+        }
         let _ = std::fs::remove_file(self.marker());
         Ok(key)
     }
@@ -855,6 +908,74 @@ mod tests {
         assert_eq!(moved.public_key().key_data(), made.public_key().key_data());
         let after = cli.load().expect("load").expect("a key");
         assert_eq!(after.public_key().key_data(), made.public_key().key_data());
+    }
+
+    #[test]
+    fn processes_that_make_a_key_at_once_end_with_one() {
+        let dir = tempfile::tempdir().expect("dir");
+        // All workers start before any is joined, hence the collect.
+        #[allow(clippy::needless_collect)]
+        let made: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..12)
+                .map(|_| scope.spawn(|| host_key(dir.path()).expect("key")))
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|w| {
+                    w.join()
+                        .expect("join")
+                        .public_key()
+                        .to_bytes()
+                        .expect("bytes")
+                })
+                .collect()
+        });
+        assert!(
+            made.windows(2).all(|pair| pair[0] == pair[1]),
+            "two keys were made"
+        );
+        // An empty file, as a crash left it before, is replaced.
+        let empty = tempfile::tempdir().expect("dir");
+        std::fs::write(empty.path().join(HOST_KEY_FILE), b"").expect("write");
+        host_key(empty.path()).expect("replaced");
+    }
+
+    #[test]
+    fn surfaces_that_make_a_keychain_key_at_once_end_with_one() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (first, memory) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Use);
+        // All workers start before any is joined, hence the collect.
+        #[allow(clippy::needless_collect)]
+        let made: Vec<Vec<u8>> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..8)
+                .map(|_| {
+                    let store = ClientKeyStore {
+                        backend: Backend::Memory(std::sync::Arc::clone(&memory)),
+                        ..first.clone()
+                    };
+                    scope.spawn(move || store.load_or_create().expect("key"))
+                })
+                .collect::<Vec<_>>();
+            workers
+                .into_iter()
+                .map(|w| {
+                    w.join()
+                        .expect("join")
+                        .public_key()
+                        .to_bytes()
+                        .expect("bytes")
+                })
+                .collect()
+        });
+        assert!(
+            made.windows(2).all(|pair| pair[0] == pair[1]),
+            "two keys were made"
+        );
+        assert_eq!(
+            public(&first).to_bytes().expect("bytes"),
+            made[0],
+            "the marker names another key than the store"
+        );
     }
 
     #[test]

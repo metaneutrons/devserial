@@ -37,7 +37,7 @@ use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{invite, keys};
+use super::{invite, keys, policy};
 use crate::ipc::IpcClient;
 
 /// The user name a client presents with a pairing token: `pair-<token>`.
@@ -50,7 +50,11 @@ const MAX_CONNECTIONS: usize = 16;
 const MAX_CHANNELS: usize = 32;
 
 /// How long a connection may take to log in before it is dropped.
-const LOGIN_DEADLINE: Duration = Duration::from_secs(30);
+const LOGIN_DEADLINE: Duration = if cfg!(test) {
+    Duration::from_secs(2)
+} else {
+    Duration::from_secs(30)
+};
 
 /// How long an idle connection is kept.
 const IDLE: Duration = Duration::from_mins(10);
@@ -61,6 +65,8 @@ pub struct Shared {
     pub dir: PathBuf,
     /// The daemon the requests go to.
     pub client: IpcClient,
+    /// The one directory file requests may name files in, see [`policy`].
+    pub files: PathBuf,
 }
 
 /// The library's configuration for this server.
@@ -141,16 +147,26 @@ async fn connection(
         channels: Arc::new(Semaphore::new(MAX_CHANNELS)),
         opened: HashMap::new(),
     };
-    let session = match russh::server::start_stream(config, stream, handler).await {
-        Ok((_handle, session)) => session,
-        Err(e) => {
-            tracing::debug!(%peer, error = %e, "SSH handshake failed");
+    // The deadline runs from the accept: the version exchange counts, or a
+    // peer that connects and says nothing would keep its place until the
+    // idle timeout.
+    let deadline = tokio::time::sleep(LOGIN_DEADLINE);
+    tokio::pin!(deadline);
+    let starting = russh::server::start_stream(config, stream, handler);
+    let session = tokio::select! {
+        started = starting => match started {
+            Ok((_handle, session)) => session,
+            Err(e) => {
+                tracing::debug!(%peer, error = %e, "SSH handshake failed");
+                return;
+            }
+        },
+        () = &mut deadline => {
+            tracing::info!(%peer, "dropped a connection that did not start SSH in time");
             return;
         }
     };
     tokio::pin!(session);
-    let deadline = tokio::time::sleep(LOGIN_DEADLINE);
-    tokio::pin!(deadline);
     let ended = tokio::select! {
         ended = &mut session => Some(ended),
         () = &mut deadline => None,
@@ -191,14 +207,14 @@ impl Connection {
         let Some(token) = user.strip_prefix(PAIR_USER_PREFIX) else {
             return false;
         };
-        if !invite::consume(&self.shared.dir, token) {
+        let Some(expires) = invite::redeem(&self.shared.dir, token) else {
             tracing::warn!(
                 peer = %self.peer,
                 key = %keys::fingerprint(key),
                 "refused a pairing: the invitation is unknown, used or expired"
             );
             return false;
-        }
+        };
         let mut paired = key.clone();
         paired.set_comment(format!(
             "paired {} from {}",
@@ -215,7 +231,9 @@ impl Connection {
                 true
             }
             Err(e) => {
+                // Nothing was paired, so the invitation still stands.
                 tracing::warn!(error = %e, "could not record a paired key");
+                invite::give_back(&self.shared.dir, token, expires);
                 false
             }
         }
@@ -385,7 +403,38 @@ async fn serve_channel(mut channel: Channel<Msg>, shared: &Shared) {
         let _ = channel.close().await;
         return;
     };
-    let status = match crate::remote::answer(&shared.client, &line[..end], false).await {
+    let status = match held_to_policy(&line[..end], &shared.files) {
+        Err(refusal) => {
+            let _ = channel.data_bytes(refusal).await;
+            0
+        }
+        Ok(request) => answer(&channel, shared, &request).await,
+    };
+    let _ = channel.exit_status(status).await;
+    let _ = channel.eof().await;
+    let _ = channel.close().await;
+}
+
+/// The request line after [`policy::confine`], or the answer that refuses it.
+fn held_to_policy(line: &[u8], files: &std::path::Path) -> Result<Vec<u8>, Vec<u8>> {
+    let refuse = |id, reason: String| {
+        let response = crate::protocol::RpcResponse {
+            id,
+            result: Err(reason),
+        };
+        let mut text = serde_json::to_vec(&response).unwrap_or_default();
+        text.push(b'\n');
+        text
+    };
+    let mut request: crate::protocol::RpcRequest = serde_json::from_slice(line)
+        .map_err(|e| refuse(0, format!("not a devserial request: {e}")))?;
+    policy::confine(&mut request.payload, files).map_err(|reason| refuse(request.id, reason))?;
+    serde_json::to_vec(&request).map_err(|e| refuse(request.id, e.to_string()))
+}
+
+/// Pass a request to the daemon and its answer back. Returns the exit status.
+async fn answer(channel: &Channel<Msg>, shared: &Shared, request: &[u8]) -> u32 {
+    match crate::remote::answer(&shared.client, request, false).await {
         Ok(answer) => {
             let _ = channel.data_bytes(answer).await;
             0
@@ -396,10 +445,7 @@ async fn serve_channel(mut channel: Channel<Msg>, shared: &Shared) {
                 .await;
             1
         }
-    };
-    let _ = channel.exit_status(status).await;
-    let _ = channel.eof().await;
-    let _ = channel.close().await;
+    }
 }
 
 /// Run the server process for the daemon at `socket`: the `ssh-server`
@@ -435,9 +481,13 @@ pub async fn run(socket: PathBuf, config: &crate::config::Config) -> Result<(), 
 
     let _lease =
         crate::ipc::LeaseKeeper::start(client.clone(), crate::protocol::LeaseKind::SshServer);
+    let files = config.global.data_dir.join(policy::FILES_DIR);
+    crate::paths::create_private_dir(&files)
+        .map_err(|e| format!("cannot create {}: {e}", files.display()))?;
     let shared = Arc::new(Shared {
         dir,
         client: client.clone(),
+        files,
     });
     serve(listener, host_key, shared, async move {
         tokio::select! {

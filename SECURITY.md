@@ -59,7 +59,9 @@ The daemon's own SSH server (`[ssh_server]`, feature `ssh`) is a way in, and
 in scope as a whole: a login without a key on the daemon's list or a valid
 invitation, an invitation that works twice or after it expired, a connection
 that reaches anything but the devserial bridge (a shell, a forwarded port, a
-file), a client that talks to a daemon whose host key it has not recorded and
+file), a request through it that reads or writes a file outside
+`<data_dir>/ssh-files` or starts the HTTP interface, a client that talks to a
+daemon whose host key it has not recorded and
 no link names, and a request from the network that brings down the daemon
 rather than only the SSH server's child process. Denial of service against
 that child process from an address that may connect is not in scope; it is

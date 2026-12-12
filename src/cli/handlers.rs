@@ -132,12 +132,37 @@ fn remote_allow(
     Ok(())
 }
 
+/// The host name a link names: the one given, or this machine's `.local`
+/// name.
+#[cfg(feature = "ssh")]
+fn link_host(host: Option<String>) -> Result<String, CliError> {
+    host.map_or_else(
+        || {
+            crate::discovery::local_host_label()
+                .map(|label| format!("{label}.local"))
+                .ok_or_else(|| {
+                    CliError::msg("this machine's name is unusable in a link; give --host")
+                })
+        },
+        Ok,
+    )
+}
+
 /// `devserial remote list`.
 #[cfg(feature = "ssh")]
 fn remote_list(dir: &std::path::Path, config: &crate::config::Config) -> Result<(), CliError> {
     use crate::ssh::keys;
     let host = keys::host_key(dir).map_err(CliError::Message)?;
-    println!("Host key: {}", keys::fingerprint(host.public_key()));
+    let fingerprint = keys::fingerprint(host.public_key());
+    println!("Host key: {fingerprint}");
+    // Without a token: for a machine whose key is allowed here already, to
+    // learn this host key from.
+    if let Ok(name) = link_host(None) {
+        println!(
+            "Link for a machine whose key is allowed: {}",
+            crate::ssh::link::link(&name, config.ssh_server.port, &fingerprint, None)
+        );
+    }
     if config.ssh_server.enabled {
         println!(
             "SSH server: on, {}:{}",
@@ -167,17 +192,15 @@ fn remote_invite(
     config: &crate::config::Config,
 ) -> Result<(), CliError> {
     use crate::ssh::{invite, keys};
-    if valid.0.is_zero() {
-        return Err(CliError::msg("an invitation has to be valid for some time"));
+    // A link is as good as a key while it is valid, so it is meant to be
+    // used soon, not kept.
+    const LONGEST: std::time::Duration = std::time::Duration::from_hours(24);
+    if valid.0.is_zero() || valid.0 > LONGEST {
+        return Err(CliError::msg(
+            "an invitation is valid for some time, at most 24h",
+        ));
     }
-    let host = match host {
-        Some(host) => host,
-        None => crate::discovery::local_host_label()
-            .map(|label| format!("{label}.local"))
-            .ok_or_else(|| {
-                CliError::msg("this machine's name is unusable in a link; give --host")
-            })?,
-    };
+    let host = link_host(host)?;
     let host_key = keys::host_key(dir).map_err(CliError::Message)?;
     let token = invite::create(dir, valid.0).map_err(CliError::Message)?;
     let fingerprint = keys::fingerprint(host_key.public_key());

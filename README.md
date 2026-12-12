@@ -924,7 +924,8 @@ From then on `--remote devserial://bench.local`, the window's *Daemon*
 field and `DEVSERIAL_REMOTE` all reach that daemon. The window also takes the
 link itself, pasted into the *Daemon* field. A key that is already set up
 needs no invitation; allow it on the machine with the devices and pair with
-a link that names only the host key:
+the link without a token that `remote list` prints, which names only the host
+key:
 
 ```bash
 devserial remote key                          # on the client: this machine's devserial key
@@ -972,6 +973,13 @@ would let anybody who can block a port decide which keys get checked.
   There are no passwords, no shell, no port forwarding and no file transfer:
   a connection can send devserial requests and nothing else. A stock client
   can do exactly that, `ssh -p 2222 host devserial ipc-bridge`.
+- **Which files a request reaches.** A key here is for the devices, not for
+  the machine's files. A request that names a file (firmware to flash, a
+  file to send, an export, a flash backup) names a plain file in
+  `<data_dir>/ssh-files` on the daemon's machine; an absolute path or one
+  with a separator is refused. Put firmware there to flash it this way.
+  Starting or stopping the HTTP interface is refused as well, since it would
+  open or close another way in.
 - **How a machine is trusted.** The client refuses a daemon whose host key it
   has not recorded, unless the key matches the fingerprint in a link. There
   is no accepting a key on first sight. A changed host key is refused with
@@ -1246,6 +1254,7 @@ Three environment variables override the defaults without a configuration file. 
 | IPC endpoint, Windows | `\\.\pipe\devserial` |
 | Window socket, so a second invocation opens a window in the running instance | `gui.sock` beside the IPC endpoint, `\\.\pipe\devserial-gui` on Windows |
 | SSH state: host key, allowed keys, pending invitations, `known_hosts`, the client key (except on Windows) | `<data_dir>/ssh/` |
+| Files that requests through the daemon's SSH server may name | `<data_dir>/ssh-files/` |
 
 The databases are ordinary SQLite files in WAL mode. Nothing stops you from querying them directly while devserial is running.
 

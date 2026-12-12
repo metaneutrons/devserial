@@ -27,6 +27,8 @@ pub mod invite;
 #[cfg(feature = "ssh")]
 pub mod keys;
 #[cfg(feature = "ssh")]
+pub mod policy;
+#[cfg(feature = "ssh")]
 pub mod server;
 
 /// The server and the client together, over a real TCP connection, against
@@ -101,7 +103,12 @@ mod tests {
             .await
             .expect("bind");
         let port = listener.local_addr().expect("addr").port();
-        let shared = Arc::new(server::Shared { dir: state, client });
+        let files = dir.path().join(super::policy::FILES_DIR);
+        let shared = Arc::new(server::Shared {
+            dir: state,
+            client,
+            files,
+        });
         let mut until = stop.subscribe();
         tokio::spawn(async move {
             let _ = server::serve(listener, host_key, shared, async move {
@@ -269,6 +276,106 @@ mod tests {
                 "the daemon answered a channel without the bridge"
             );
         }
+        let _ = bench.stop.send(());
+    }
+
+    /// Send a payload through the built-in server as a paired machine, and
+    /// return the daemon's (or the server's) answer.
+    async fn ask(
+        target: &RemoteTarget,
+        options: &ClientOptions,
+        payload: RequestPayload,
+    ) -> Result<ResponsePayload, String> {
+        let mut line = serde_json::to_vec(&RpcRequest { id: 9, payload }).expect("encode");
+        line.push(b'\n');
+        let answer = exchange_with(target, &line, options).await?;
+        let response: RpcResponse = serde_json::from_slice(&answer).expect("decode");
+        response.result
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_paired_key_reaches_files_only_in_their_directory() {
+        let bench = bench().await;
+        let clients = tempfile::tempdir().expect("dir");
+        let laptop = machine(&clients, "laptop");
+        ping(&bench.invitation(), &laptop).await.expect("paired");
+        let plain = bench.target(None);
+
+        let outside = clients.path().join("stolen.txt");
+        let refused = ask(
+            &plain,
+            &laptop,
+            RequestPayload::Export {
+                port: "/dev/ttyTEST".to_string(),
+                output_path: outside.display().to_string(),
+                file_format: None,
+                start_line: None,
+                end_line: None,
+            },
+        )
+        .await
+        .expect_err("an absolute path");
+        assert!(refused.contains("plain name"), "{refused}");
+        assert!(!outside.exists());
+        let _ = bench.stop.send(());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_peer_loses_its_place_at_the_login_deadline() {
+        use tokio::io::AsyncReadExt as _;
+        let bench = bench().await;
+        let mut silent = tokio::net::TcpStream::connect(("127.0.0.1", bench.port))
+            .await
+            .expect("connect");
+        // The server greets first; after that this peer says nothing.
+        let mut buf = [0u8; 256];
+        let closed = tokio::time::timeout(Duration::from_secs(6), async {
+            loop {
+                match silent.read(&mut buf).await {
+                    Ok(0) | Err(_) => return true,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await
+        .unwrap_or(false);
+        assert!(closed, "a peer that never started SSH kept its place");
+        let _ = bench.stop.send(());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_connection_made_on_a_parked_runtime_still_serves_others() {
+        let bench = bench().await;
+        let clients = tempfile::tempdir().expect("dir");
+        let laptop = machine(&clients, "laptop");
+        let invitation = bench.invitation();
+        // Pair from a runtime that is then left alone, as the lease thread's
+        // runtime is between renewals.
+        let (paired_tx, paired_rx) = std::sync::mpsc::channel();
+        let (release_tx, release_rx) = std::sync::mpsc::channel::<()>();
+        let (link, options) = (invitation.clone(), laptop.clone());
+        let parked = std::thread::spawn(move || {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .expect("runtime");
+            paired_tx
+                .send(runtime.block_on(ping(&link, &options)))
+                .expect("send");
+            let _ = release_rx.recv();
+            drop(runtime);
+        });
+        tokio::task::spawn_blocking(move || paired_rx.recv().expect("recv"))
+            .await
+            .expect("join")
+            .expect("paired");
+        let answered =
+            tokio::time::timeout(Duration::from_secs(5), ping(&bench.target(None), &laptop)).await;
+        let _ = release_tx.send(());
+        parked.join().expect("thread");
+        answered
+            .expect("a request waited on the parked runtime")
+            .expect("ping");
         let _ = bench.stop.send(());
     }
 
