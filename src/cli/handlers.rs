@@ -195,8 +195,22 @@ fn remote_pair(link: &str) -> Result<(), CliError> {
     let runtime = tokio::runtime::Builder::new_current_thread()
         .enable_all()
         .build()?;
-    let client = IpcClient::new(paths::default_socket_path()).with_remote(Some(target));
-    match runtime.block_on(client.send(RequestPayload::Ping))? {
+    let ping = |target: crate::remote::RemoteTarget| {
+        let client = IpcClient::new(paths::default_socket_path()).with_remote(Some(target));
+        runtime.block_on(client.send(RequestPayload::Ping))
+    };
+    // A machine that already gets in leaves the invitation unused, so it can
+    // still pair another one. The daemon would let it in without spending the
+    // token anyway; asking first is what makes the answer true.
+    let plain = crate::remote::RemoteTarget::parse(&spec, None).map_err(CliError::Message)?;
+    if matches!(ping(plain), Ok(ResponsePayload::Pong)) {
+        println!(
+            "Already paired; the link was not used and still works for another machine. \
+             Reach that daemon with --remote {spec}"
+        );
+        return Ok(());
+    }
+    match ping(target)? {
         ResponsePayload::Pong => {
             println!("Paired. Reach that daemon with --remote {spec}");
             Ok(())

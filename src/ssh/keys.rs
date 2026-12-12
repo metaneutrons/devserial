@@ -30,6 +30,8 @@ use russh::keys::{Algorithm, HashAlg, PrivateKey, PublicKey};
 const HOST_KEY_FILE: &str = "host_ed25519_key";
 /// File of the allowed client keys in the SSH state directory.
 const ALLOWED_FILE: &str = "authorized_keys";
+/// Lock held while the allowed keys are read, changed and written back.
+const ALLOWED_LOCK_FILE: &str = "authorized_keys.lock";
 /// File of the client key where no credential store is used.
 const CLIENT_KEY_FILE: &str = "client_ed25519_key";
 /// File of the daemons this client knows, by host and port.
@@ -233,6 +235,7 @@ pub fn is_allowed(dir: &Path, key: &PublicKey) -> bool {
 /// # Errors
 /// Returns a readable reason when the file cannot be read or written.
 pub fn allow(dir: &Path, keys: &[PublicKey]) -> Result<usize, String> {
+    let _lock = lock_allowed(dir)?;
     let mut current = allowed_lines(dir)?;
     let existing = allowed_keys(dir)?;
     let mut added = 0;
@@ -277,6 +280,7 @@ pub fn revoke(dir: &Path, what: &str) -> Result<usize, String> {
         })?;
         Box::new(move |key| same_key(key, &wanted))
     };
+    let _lock = lock_allowed(dir)?;
     let lines = allowed_lines(dir)?;
     let before = lines.len();
     let kept: Vec<String> = lines
@@ -300,13 +304,43 @@ fn allowed_lines(dir: &Path) -> Result<Vec<String>, String> {
     }
 }
 
-/// Replace the allowed-keys file in one step, so a daemon reading it never
-/// sees half a file.
-fn write_allowed(dir: &Path, lines: &[String]) -> Result<(), String> {
+/// Hold the lock on the allowed keys until the returned file is dropped.
+///
+/// `allow` and `revoke` read the file, change it and write it back, from the
+/// CLI and from the SSH server's process (pairing) alike. Without the lock
+/// one of two overlapping changes is lost, and a lost revocation would let a
+/// revoked key back in. Readers need no lock: the file is replaced in one
+/// step.
+fn lock_allowed(dir: &Path) -> Result<std::fs::File, String> {
     crate::paths::create_private_dir(dir)
         .map_err(|e| format!("cannot create {}: {e}", dir.display()))?;
+    let path = dir.join(ALLOWED_LOCK_FILE);
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create(true).truncate(false);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let file = options
+        .open(&path)
+        .map_err(|e| format!("cannot open {}: {e}", path.display()))?;
+    file.lock()
+        .map_err(|e| format!("cannot lock {}: {e}", path.display()))?;
+    Ok(file)
+}
+
+/// Replace the allowed-keys file in one step, so a daemon reading it never
+/// sees half a file. The caller holds [`lock_allowed`].
+fn write_allowed(dir: &Path, lines: &[String]) -> Result<(), String> {
+    static WRITES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let path = dir.join(ALLOWED_FILE);
-    let staging = dir.join(format!("{ALLOWED_FILE}.{}.new", std::process::id()));
+    // Unique per process and write, so no two writers ever share a file.
+    let staging = dir.join(format!(
+        "{ALLOWED_FILE}.{}.{}.new",
+        std::process::id(),
+        WRITES.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    ));
     let _ = std::fs::remove_file(&staging);
     let mut text = lines.join("\n");
     text.push('\n');
@@ -388,7 +422,14 @@ impl ClientKeyStore {
         if let Some(key) = self.load()? {
             return Ok(key);
         }
-        let comment = format!("devserial@{}", gethostname::gethostname().to_string_lossy());
+        // The short name only: the comment travels to every daemon that
+        // allows the key, and the domain says nothing those need.
+        let host = gethostname::gethostname().to_string_lossy().into_owned();
+        let short = host.split('.').next().unwrap_or_default();
+        let comment = format!(
+            "devserial@{}",
+            if short.is_empty() { "client" } else { short }
+        );
         if matches!(self, Self::System(_)) {
             let key = generate(&comment)?;
             let text = key
@@ -517,6 +558,29 @@ mod tests {
         assert_eq!(keys.len(), 1);
         assert!(parse_public_keys(&format!("{good}\nssh-ed25519 AAAAbroken")).is_err());
         assert!(parse_public_keys("").is_err());
+    }
+
+    #[test]
+    fn overlapping_changes_are_all_kept() {
+        let dir = tempfile::tempdir().expect("dir");
+        let revoked = key("revoked@bench");
+        allow(dir.path(), std::slice::from_ref(&revoked)).expect("allow");
+        let fingerprint = fingerprint(&revoked);
+        let added: Vec<PublicKey> = (0..16).map(|i| key(&format!("k{i}@bench"))).collect();
+        std::thread::scope(|scope| {
+            for key in &added {
+                let dir = dir.path();
+                scope.spawn(move || allow(dir, std::slice::from_ref(key)).expect("allow"));
+            }
+            let dir = dir.path();
+            scope.spawn(move || revoke(dir, &fingerprint).expect("revoke"));
+        });
+        let allowed = allowed_keys(dir.path()).expect("keys");
+        assert!(!is_allowed(dir.path(), &revoked), "a revoked key came back");
+        assert_eq!(allowed.len(), added.len());
+        for key in &added {
+            assert!(is_allowed(dir.path(), key));
+        }
     }
 
     #[test]
