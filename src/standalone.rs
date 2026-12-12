@@ -955,10 +955,15 @@ fn daemon_rest(client: &Arc<IpcClient>, runtime: &tokio::runtime::Handle) -> Res
     Arc::new(move |request: &RestRequest| {
         let payload = match request {
             RestRequest::Status => RequestPayload::RestStatus,
+            // The window and the terminal set no TLS paths. The daemon then
+            // uses the pair from its configuration file, which is where its
+            // refusal of a network bind without TLS points.
             RestRequest::Enable { bind, port, token } => RequestPayload::RestEnable {
                 bind: bind.clone(),
                 port: *port,
                 token: token.clone(),
+                tls_cert: None,
+                tls_key: None,
             },
             RestRequest::Disable => RequestPayload::RestDisable,
         };

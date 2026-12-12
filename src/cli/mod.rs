@@ -443,8 +443,8 @@ pub enum Command {
     /// Show or change the HTTP interface of the daemon
     ///
     /// Without a flag it reports the state. The interface is off unless asked
-    /// for, listens on 127.0.0.1:9600 by default, and needs a token only for a
-    /// bind that is not loopback.
+    /// for, listens on 127.0.0.1:9600 by default, and needs a token and TLS
+    /// only for a bind that is not loopback.
     #[cfg(feature = "rest")]
     Rest {
         /// Start listening
@@ -461,7 +461,7 @@ pub enum Command {
 
         /// Address to bind, overriding the configuration
         ///
-        /// Anything other than a loopback address needs a token.
+        /// Anything other than a loopback address needs a token and TLS.
         #[arg(long)]
         bind: Option<String>,
 
@@ -471,6 +471,17 @@ pub enum Command {
         /// shell history or in the process list of every other user.
         #[arg(long, value_name = "FILE")]
         token_file: Option<std::path::PathBuf>,
+
+        /// PEM file with the certificate chain, served over TLS for this run
+        ///
+        /// Required with --tls-key for a bind that is not loopback. The daemon
+        /// reads it, so the path is made absolute here.
+        #[arg(long, value_name = "FILE", requires = "tls_key")]
+        tls_cert: Option<std::path::PathBuf>,
+
+        /// PEM file with the private key belonging to --tls-cert
+        #[arg(long, value_name = "FILE", requires = "tls_cert")]
+        tls_key: Option<std::path::PathBuf>,
     },
 
     /// Show or change the agent skill that teaches AI tools to use devserial
@@ -762,9 +773,22 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             port,
             bind,
             token_file,
+            tls_cert,
+            tls_key,
         }) => {
             let session = handlers::Session::new(cli.socket, config_path)?.with_remote(remote);
-            handlers::rest_control(&session, enable, disable, bind, port, token_file.as_deref())
+            handlers::rest_control(
+                &session,
+                handlers::RestSwitch {
+                    enable,
+                    disable,
+                    bind,
+                    port,
+                    token_file,
+                    tls_cert,
+                    tls_key,
+                },
+            )
         }
 
         Some(Command::Skill {

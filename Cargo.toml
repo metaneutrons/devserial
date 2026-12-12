@@ -67,6 +67,8 @@ async-stream = { version = "0.3", optional = true }
 axum = { version = "0.8", optional = true, default-features = false, features = ["http1", "json", "tokio", "query"] }
 chrono = { version = "0.4", features = ["serde"] }
 futures-core = { version = "0.3", optional = true }
+hyper = { version = "1", optional = true, default-features = false, features = ["http1", "server"] }
+hyper-util = { version = "0.1", optional = true, default-features = false, features = ["tokio", "service"] }
 agent-skill-installer = "0.2.1"
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", optional = true }
@@ -93,6 +95,11 @@ keyring-core = { version = "1", optional = true }
 rand = { version = "0.10", optional = true, default-features = false, features = ["thread_rng"] }
 ring = { version = "0.17", optional = true }
 rmcp = { version = "3.1", features = ["server", "macros", "transport-io", "transport-async-rw"] }
+# TLS for the HTTP interface. `ring` rather than the default aws-lc-rs, which
+# needs cmake and NASM and would complicate the release builds on all three
+# platforms.
+rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
+rustls-pki-types = { version = "1.12", optional = true, features = ["std"] }
 rusqlite = { version = "0.43", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -103,6 +110,7 @@ serial2-tokio = "0.1"
 thiserror = "2"
 tower-http = { version = "0.7", optional = true, default-features = false, features = ["trace"] }
 tokio = { version = "1", features = ["full"] }
+tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
 toml = "1.1"
 toml_edit = "0.25"
 tracing = "0.1"
@@ -122,7 +130,17 @@ windows-native-keyring-store = { version = "1", optional = true, default-feature
 default = ["esp"]
 esp = ["dep:espflash", "dep:serialport"]
 monitor = ["eframe", "image"]
-rest = ["async-stream", "axum", "futures-core", "tower-http"]
+rest = [
+    "async-stream",
+    "axum",
+    "futures-core",
+    "hyper",
+    "hyper-util",
+    "rustls",
+    "rustls-pki-types",
+    "tokio-rustls",
+    "tower-http",
+]
 tui = ["ratatui", "crossterm"]
 ssh = ["dep:russh", "dep:keyring-core", "dep:rand", "dep:ring", "dep:apple-native-keyring-store", "dep:windows-native-keyring-store"]
 
@@ -149,6 +167,7 @@ testutil = []
 [dev-dependencies]
 assert_cmd = "2"
 predicates = "3"
+rcgen = "0.14"
 devserial = { path = ".", features = ["testutil"] }
 tempfile = "3"
 tokio-test = "0.4"

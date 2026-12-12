@@ -12,7 +12,8 @@
 //! Three things here are decisions rather than mechanics, and each is written
 //! down where it is made: the bind happens inside the request that asked for
 //! it, so the answer says what happened; a request to loopback needs no token
-//! while a bind to anything else refuses to start without one; and flashing,
+//! while a bind to anything else refuses to start without one and without TLS
+//! (see [`tls`] for why both); and flashing,
 //! the one operation too slow to answer inside a request, is handed to a job
 //! whose output is a stream.
 
@@ -26,6 +27,10 @@ use std::sync::Arc;
 
 use crate::config::RestConfig;
 use crate::protocol::RestState;
+
+mod tls;
+#[cfg(test)]
+pub(crate) use tls::testing;
 
 /// Every route the interface serves, as method and path.
 ///
@@ -115,6 +120,9 @@ struct Running {
 pub struct RestServer {
     state: RestState,
     token: Option<String>,
+    /// Certificate and key of the running listener, for telling a repeated
+    /// enable from a changed one.
+    tls_files: Option<(std::path::PathBuf, std::path::PathBuf)>,
     running: Option<Running>,
 }
 
@@ -128,6 +136,44 @@ fn token_required(config: &RestConfig) -> bool {
     config.token.is_some() || !config.binds_loopback()
 }
 
+/// Whether the configuration asks for TLS, for the state a surface shows.
+fn tls_configured(config: &RestConfig) -> bool {
+    matches!(config.tls_files(), Ok(Some(_)))
+}
+
+/// Why a bind that leaves the machine is refused, if it is.
+///
+/// One sentence for whatever is missing, so a person who has neither a token
+/// nor a certificate learns both at once rather than one per attempt. The
+/// configuration file is named beside the flags because the window and the
+/// terminal have no field for a certificate: the daemon takes it from there.
+fn network_bind_refusal(config: &RestConfig, tls: bool) -> Option<String> {
+    if config.binds_loopback() {
+        return None;
+    }
+    let tls_hint = "--tls-cert and --tls-key, or tls_cert and tls_key under [rest] in the \
+                    configuration file";
+    match (config.token.is_some(), tls) {
+        (true, true) => None,
+        (false, true) => Some(format!(
+            "binding {} exposes the device to the network, so it needs a token. \
+             Set one with --token-file, or bind 127.0.0.1.",
+            config.bind
+        )),
+        (true, false) => Some(format!(
+            "binding {} exposes the device to the network, so it needs TLS: over plain HTTP the \
+             token and the serial data cross the network readable. Set {tls_hint}, or bind \
+             127.0.0.1.",
+            config.bind
+        )),
+        (false, false) => Some(format!(
+            "binding {} exposes the device to the network, so it needs a token and TLS. Set the \
+             token with --token-file and the certificate with {tls_hint}, or bind 127.0.0.1.",
+            config.bind
+        )),
+    }
+}
+
 impl RestServer {
     /// A server that is not listening, described by the configuration.
     #[must_use]
@@ -139,8 +185,10 @@ impl RestServer {
                 port: config.port,
                 reason: None,
                 token_required: token_required(config),
+                tls: tls_configured(config),
             },
             token: config.token.clone(),
+            tls_files: None,
             running: None,
         }
     }
@@ -159,8 +207,9 @@ impl RestServer {
     /// hoping would report success for a listener that never came up.
     ///
     /// # Errors
-    /// Returns a readable reason if the address is not an address, if a
-    /// non-loopback bind carries no token, or if the bind itself fails.
+    /// Returns a readable reason if the address is not an address, if the
+    /// certificate or key cannot be used, if a non-loopback bind lacks a token
+    /// or TLS, or if the bind itself fails.
     pub fn enable(
         &mut self,
         config: &RestConfig,
@@ -168,14 +217,21 @@ impl RestServer {
     ) -> Result<RestState, String> {
         let addr = config.socket_addr()?;
 
+        // Loaded before anything binds, so a bad certificate is the answer to
+        // this request rather than the first client's problem.
+        let tls_files = config
+            .tls_files()?
+            .map(|(cert, key)| (cert.to_path_buf(), key.to_path_buf()));
+        let tls = tls_files
+            .as_ref()
+            .map(|(cert, key)| tls::load(cert, key))
+            .transpose()?;
+
         // The bind address is the whole security boundary once loopback needs
-        // no token, so a bind that leaves the machine has to be deliberate.
-        if !config.binds_loopback() && config.token.is_none() {
-            return Err(format!(
-                "binding {} exposes the device to the network, so it needs a token. \
-                 Set one with --token-file, or bind 127.0.0.1.",
-                config.bind
-            ));
+        // no token, so a bind that leaves the machine has to be deliberate,
+        // and has to carry its token somewhere nobody else can read it.
+        if let Some(refusal) = network_bind_refusal(config, tls.is_some()) {
+            return Err(refusal);
         }
 
         // A repeated enable with the same listener and credentials is already
@@ -185,6 +241,7 @@ impl RestServer {
             && self.state.port == config.port
             && self.state.bind.parse::<std::net::IpAddr>().ok() == Some(addr.ip())
             && self.token == config.token
+            && self.tls_files == tls_files
             && self
                 .running
                 .as_ref()
@@ -214,6 +271,7 @@ impl RestServer {
                         port: config.port,
                         reason: Some(reason.clone()),
                         token_required: token_required(config),
+                        tls: tls.is_some(),
                     };
                 }
                 return Err(reason);
@@ -250,19 +308,28 @@ impl RestServer {
             port: bound.port(),
             engine: engine.clone(),
             bound_addr: bound,
+            tls_leaf: tls.as_ref().map(|tls| Arc::clone(&tls.leaf)),
         });
-        let task = tokio::spawn(async move {
-            let served = axum::serve(listener, router)
-                .with_graceful_shutdown(async move {
-                    drop(shutdown_rx.await);
-                })
-                .await;
-            if let Err(e) = served {
-                tracing::warn!(error = %e, "the HTTP interface stopped");
-            }
-        });
+        let serves_tls = tls.is_some();
+        let shutdown_signal = async move {
+            drop(shutdown_rx.await);
+        };
+        // Plain HTTP stays on axum's own server, which is what loopback has
+        // always used; TLS needs the handshake in front of every connection.
+        let task = match tls {
+            Some(tls) => tokio::spawn(tls::serve(listener, tls.acceptor, router, shutdown_signal)),
+            None => tokio::spawn(async move {
+                let served = axum::serve(listener, router)
+                    .with_graceful_shutdown(shutdown_signal)
+                    .await;
+                if let Err(e) = served {
+                    tracing::warn!(error = %e, "the HTTP interface stopped");
+                }
+            }),
+        };
 
         self.token = token;
+        self.tls_files = tls_files;
         self.running = Some(Running { shutdown, task });
         self.state = RestState {
             listening: true,
@@ -270,6 +337,7 @@ impl RestServer {
             port: bound.port(),
             reason: None,
             token_required: token_required(config),
+            tls: serves_tls,
         };
         Ok(self.state.clone())
     }
@@ -307,6 +375,8 @@ struct Guards {
     port: u16,
     engine: crate::engine::CommandEngine,
     bound_addr: std::net::SocketAddr,
+    /// The certificate served, when the listener speaks TLS.
+    tls_leaf: Option<Arc<rustls::pki_types::CertificateDer<'static>>>,
 }
 
 /// What a handler reaches: the engine, and the jobs running on it.
@@ -320,22 +390,19 @@ struct Api {
     bound_addr: std::net::SocketAddr,
     bind_ip: std::net::IpAddr,
     token_configured: bool,
+    tls_leaf: Option<Arc<rustls::pki_types::CertificateDer<'static>>>,
     #[cfg(feature = "esp")]
     jobs: Jobs,
 }
 
 impl Api {
-    fn new(
-        engine: crate::engine::CommandEngine,
-        bound_addr: std::net::SocketAddr,
-        bind_ip: std::net::IpAddr,
-        token_configured: bool,
-    ) -> Self {
+    fn new(guards: &Guards) -> Self {
         Self {
-            engine,
-            bound_addr,
-            bind_ip,
-            token_configured,
+            engine: guards.engine.clone(),
+            bound_addr: guards.bound_addr,
+            bind_ip: guards.bind_ip,
+            token_configured: guards.token.is_some(),
+            tls_leaf: guards.tls_leaf.clone(),
             #[cfg(feature = "esp")]
             jobs: Jobs::default(),
         }
@@ -409,12 +476,7 @@ fn router(guards: &Guards) -> axum::Router {
         .route("/v1/jobs/{job}/stream", get(job_stream));
 
     let guarded = guarded
-        .with_state(Api::new(
-            guards.engine.clone(),
-            guards.bound_addr,
-            guards.bind_ip,
-            guards.token.is_some(),
-        ))
+        .with_state(Api::new(guards))
         .layer(axum::middleware::from_fn_with_state(
             Arc::new(guards.clone()),
             require_token,
@@ -1509,11 +1571,23 @@ async fn openapi(
     let host = headers
         .get(axum::http::header::HOST)
         .and_then(|value| value.to_str().ok());
+    let scheme = if api.tls_leaf.is_some() {
+        "https"
+    } else {
+        "http"
+    };
     let server_url = host
-        .filter(|host| host_matches_listener(host, api.bind_ip, api.bound_addr.port()))
+        .filter(|host| {
+            host_matches_listener(
+                host,
+                api.bind_ip,
+                api.bound_addr.port(),
+                api.tls_leaf.as_deref(),
+            )
+        })
         .map_or_else(
-            || format!("http://{}", api.bound_addr),
-            |host| format!("http://{host}"),
+            || format!("{scheme}://{}", api.bound_addr),
+            |host| format!("{scheme}://{host}"),
         );
     axum::Json(openapi_document(&server_url, api.token_configured))
 }
@@ -2318,7 +2392,12 @@ async fn require_local_host(
         .and_then(|value| value.to_str().ok())
         .unwrap_or_default();
 
-    if host_matches_listener(host, guards.bind_ip, guards.port) {
+    if host_matches_listener(
+        host,
+        guards.bind_ip,
+        guards.port,
+        guards.tls_leaf.as_deref(),
+    ) {
         return next.run(request).await;
     }
 
@@ -2345,8 +2424,16 @@ fn host_is_local(host: &str, port: u16) -> bool {
 /// A loopback listener keeps the strict local-name allowlist that prevents
 /// DNS rebinding. A non-loopback listener accepts its concrete address; a
 /// wildcard listener accepts only IP-literal destinations of its address
-/// family, never an arbitrary DNS name.
-fn host_matches_listener(host: &str, bind_ip: std::net::IpAddr, port: u16) -> bool {
+/// family. Over TLS a non-loopback listener also accepts any name its
+/// certificate is valid for, because a client that reached it under another
+/// name has already refused the certificate; an arbitrary DNS name is still
+/// refused.
+fn host_matches_listener(
+    host: &str,
+    bind_ip: std::net::IpAddr,
+    port: u16,
+    tls_leaf: Option<&rustls::pki_types::CertificateDer<'_>>,
+) -> bool {
     if bind_ip.is_loopback() {
         return host_is_local(host, port);
     }
@@ -2358,6 +2445,9 @@ fn host_matches_listener(host: &str, bind_ip: std::net::IpAddr, port: u16) -> bo
         return false;
     }
     if bind_ip.is_unspecified() && host_is_local(host, port) {
+        return true;
+    }
+    if tls_leaf.is_some_and(|leaf| tls::covers(leaf, name)) {
         return true;
     }
     let Ok(host_ip) = name.parse::<std::net::IpAddr>() else {
@@ -2438,7 +2528,60 @@ mod tests {
             bind: bind.to_string(),
             port,
             token: None,
+            tls_cert: None,
+            tls_key: None,
         }
+    }
+
+    /// The same, serving the certificate in `pair`.
+    fn tls_config(bind: &str, port: u16, pair: &testing::Pair) -> RestConfig {
+        RestConfig {
+            tls_cert: Some(pair.cert.clone()),
+            tls_key: Some(pair.key.clone()),
+            ..config(bind, port)
+        }
+    }
+
+    /// One HTTPS request, spoken by hand over a TLS client that trusts only
+    /// the test certificate, and asks for it as `localhost`.
+    async fn https(
+        addr: std::net::SocketAddr,
+        trusted: &rustls::pki_types::CertificateDer<'static>,
+        path: &str,
+        token: Option<&str>,
+        host: &str,
+    ) -> String {
+        use tokio::io::{AsyncReadExt as _, AsyncWriteExt as _};
+
+        let mut roots = rustls::RootCertStore::empty();
+        roots
+            .add(trusted.clone())
+            .expect("trusting the test certificate");
+        let client = rustls::ClientConfig::builder_with_provider(tls::provider())
+            .with_safe_default_protocol_versions()
+            .expect("protocol versions")
+            .with_root_certificates(roots)
+            .with_no_client_auth();
+        let connector = tokio_rustls::TlsConnector::from(Arc::new(client));
+        let tcp = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let name = rustls::pki_types::ServerName::try_from("localhost").expect("a name");
+        let mut stream = connector.connect(name, tcp).await.expect("TLS handshake");
+
+        let auth = token.map_or_else(String::new, |t| format!("Authorization: Bearer {t}\r\n"));
+        let request =
+            format!("GET {path} HTTP/1.1\r\nHost: {host}\r\n{auth}Connection: close\r\n\r\n");
+        stream.write_all(request.as_bytes()).await.expect("write");
+        let mut response = Vec::new();
+        // A server that closes without close_notify is an error to rustls,
+        // but what arrived before it is the answer.
+        drop(
+            tokio::time::timeout(
+                std::time::Duration::from_secs(5),
+                stream.read_to_end(&mut response),
+            )
+            .await,
+        );
+        String::from_utf8_lossy(&response).into_owned()
     }
 
     /// The three failures a person can act on are told apart.
@@ -2485,12 +2628,199 @@ mod tests {
     // Needs a runtime: building an engine spawns the port manager's task.
     #[tokio::test]
     async fn a_non_loopback_bind_without_a_token_is_refused() {
-        let mut server = RestServer::new(&config("0.0.0.0", 0));
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pair = testing::pair(dir.path(), "server");
+        let wanted = tls_config("0.0.0.0", 0, &pair);
+        let mut server = RestServer::new(&wanted);
         let refused = server
-            .enable(&config("0.0.0.0", 0), &test_engine().0)
+            .enable(&wanted, &test_engine().0)
             .expect_err("0.0.0.0 without a token has to be refused");
         assert!(refused.contains("token"), "{refused}");
+        assert!(refused.contains("--token-file"), "{refused}");
         assert!(!server.state().listening);
+    }
+
+    /// A bind that leaves the machine refuses to start without TLS, token or
+    /// not, and the refusal says where a certificate is set, including the
+    /// configuration file the window and the terminal rely on.
+    #[tokio::test]
+    async fn a_non_loopback_bind_without_tls_is_refused() {
+        let engine = test_engine().0;
+        let mut with_token = config("0.0.0.0", 0);
+        with_token.token = Some("lan-secret".to_owned());
+        let mut server = RestServer::new(&with_token);
+        let refused = server
+            .enable(&with_token, &engine)
+            .expect_err("a token over plain HTTP has to be refused");
+        assert!(refused.contains("TLS"), "{refused}");
+        assert!(
+            refused.contains("--tls-cert") && refused.contains("--tls-key"),
+            "{refused}"
+        );
+        assert!(refused.contains("[rest]"), "{refused}");
+        assert!(refused.contains("127.0.0.1"), "{refused}");
+        assert!(!server.state().listening);
+
+        let refused = server
+            .enable(&config("0.0.0.0", 0), &engine)
+            .expect_err("neither token nor TLS has to be refused");
+        assert!(refused.contains("a token and TLS"), "{refused}");
+    }
+
+    /// Half a pair, a relative path, an unreadable file and a key that belongs
+    /// to another certificate are all refused before anything binds, each
+    /// with a sentence that names the file.
+    #[tokio::test]
+    async fn an_unusable_certificate_is_refused_with_a_reason() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let first = testing::pair(dir.path(), "first");
+        let second = testing::pair(dir.path(), "second");
+        let engine = test_engine().0;
+        let mut server = RestServer::new(&config("127.0.0.1", 0));
+
+        let mut half = config("127.0.0.1", 0);
+        half.tls_cert = Some(first.cert.clone());
+        let refused = server.enable(&half, &engine).expect_err("a cert alone");
+        assert!(refused.contains("tls_key is not"), "{refused}");
+        assert!(refused.contains("--tls-key"), "{refused}");
+
+        let mut half = config("127.0.0.1", 0);
+        half.tls_key = Some(first.key.clone());
+        let refused = server.enable(&half, &engine).expect_err("a key alone");
+        assert!(refused.contains("tls_cert is not"), "{refused}");
+
+        let mut mismatched = tls_config("127.0.0.1", 0, &first);
+        mismatched.tls_key = Some(second.key);
+        let refused = server
+            .enable(&mismatched, &engine)
+            .expect_err("a key from another certificate");
+        assert!(refused.contains("does not fit"), "{refused}");
+        assert!(refused.contains("second.key"), "{refused}");
+
+        let mut relative = tls_config("127.0.0.1", 0, &first);
+        relative.tls_cert = Some("server.crt".into());
+        let refused = server
+            .enable(&relative, &engine)
+            .expect_err("a relative path");
+        assert!(refused.contains("not an absolute path"), "{refused}");
+
+        let mut missing = tls_config("127.0.0.1", 0, &first);
+        missing.tls_cert = Some(dir.path().join("absent.crt"));
+        let refused = server
+            .enable(&missing, &engine)
+            .expect_err("a missing file");
+        assert!(refused.contains("absent.crt"), "{refused}");
+
+        let mut swapped = tls_config("127.0.0.1", 0, &first);
+        swapped.tls_cert = Some(first.key);
+        let refused = server
+            .enable(&swapped, &engine)
+            .expect_err("a key as certificate");
+        assert!(refused.contains("first.key"), "{refused}");
+
+        assert!(!server.state().listening, "nothing was bound on the way");
+    }
+
+    /// A network bind with a token and TLS starts and serves HTTPS: health
+    /// answers without the token, a guarded route with it and not without
+    /// it, and plain HTTP to the same port gets no HTTP answer at all.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_network_bind_with_token_and_tls_serves_https() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pair = testing::pair(dir.path(), "server");
+        let mut wanted = tls_config("0.0.0.0", 0, &pair);
+        wanted.token = Some("lan-secret".to_owned());
+        let (engine, _data) = test_engine();
+        let mut server = RestServer::new(&wanted);
+        let state = server.enable(&wanted, &engine).expect("token and TLS");
+        assert!(state.listening && state.tls && state.token_required);
+        assert!(
+            state.url().starts_with("https://0.0.0.0:"),
+            "{}",
+            state.url()
+        );
+
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", state.port)
+            .parse()
+            .expect("loopback address for the wildcard listener");
+        let host = addr.to_string();
+
+        let health = https(addr, &pair.der, "/v1/health", None, &host).await;
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+
+        let refused = https(addr, &pair.der, "/v1/version", None, &host).await;
+        assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
+
+        let allowed = https(addr, &pair.der, "/v1/ports", Some("lan-secret"), &host).await;
+        assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
+
+        let plain = tokio::task::spawn_blocking(move || get(addr, "/v1/health", None))
+            .await
+            .expect("the plain request");
+        assert!(
+            !plain.starts_with("HTTP/"),
+            "plain HTTP was answered: {plain}"
+        );
+
+        // A repeated enable is the same listener, certificate included.
+        wanted.port = state.port;
+        let again = server.enable(&wanted, &engine).expect("idempotent");
+        assert_eq!(again.port, state.port);
+        assert!(
+            https(addr, &pair.der, "/v1/health", None, &host)
+                .await
+                .starts_with("HTTP/1.1 200")
+        );
+    }
+
+    /// A client that opens a connection and never speaks holds up only itself:
+    /// the handshake runs per connection, so the next client is served.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_silent_client_does_not_block_the_next_one() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pair = testing::pair(dir.path(), "server");
+        let wanted = tls_config("127.0.0.1", 0, &pair);
+        let (engine, _data) = test_engine();
+        let mut server = RestServer::new(&wanted);
+        let state = server.enable(&wanted, &engine).expect("loopback with TLS");
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", state.port).parse().unwrap();
+
+        let _silent = tokio::net::TcpStream::connect(addr).await.expect("connect");
+        let health = https(addr, &pair.der, "/v1/health", None, &addr.to_string()).await;
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
+    }
+
+    /// Loopback may use TLS too, and then reports and describes itself as
+    /// HTTPS; without a token none is required, as on plain loopback.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn loopback_may_serve_tls() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pair = testing::pair(dir.path(), "server");
+        let wanted = tls_config("127.0.0.1", 0, &pair);
+        let (engine, _data) = test_engine();
+        let mut server = RestServer::new(&wanted);
+        assert!(
+            server.state().tls,
+            "a configured pair shows before the start"
+        );
+        let state = server.enable(&wanted, &engine).expect("loopback with TLS");
+        assert!(state.tls && !state.token_required);
+        assert_eq!(state.url(), format!("https://127.0.0.1:{}/v1", state.port));
+
+        let addr: std::net::SocketAddr = format!("127.0.0.1:{}", state.port).parse().unwrap();
+        let openapi = https(addr, &pair.der, "/v1/openapi.json", None, &addr.to_string()).await;
+        assert!(openapi.starts_with("HTTP/1.1 200"), "{openapi}");
+        assert_eq!(
+            body_of(&openapi)["servers"][0]["url"],
+            format!("https://{addr}")
+        );
+
+        // Loopback without TLS is what it always was.
+        let (_plain, plain_addr, _plain_engine, _plain_dir) = listening(None);
+        let health = tokio::task::spawn_blocking(move || get(plain_addr, "/v1/health", None))
+            .await
+            .expect("the plain request");
+        assert!(health.starts_with("HTTP/1.1 200"), "{health}");
     }
 
     /// An address that is not an address is reported before anything binds.
@@ -2761,6 +3091,8 @@ mod tests {
                 bind: None,
                 port: None,
                 token: None,
+                tls_cert: None,
+                tls_key: None,
             },
             R::RestDisable,
             R::RenewLease {
@@ -2869,12 +3201,14 @@ mod tests {
         assert!(host_matches_listener(
             "192.168.1.9:9600",
             "192.168.1.9".parse().unwrap(),
-            9600
+            9600,
+            None
         ));
         assert!(host_matches_listener(
             "192.168.1.12:9600",
             "0.0.0.0".parse().unwrap(),
-            9600
+            9600,
+            None
         ));
 
         // A rebound name, the attack this guard exists for.
@@ -2883,18 +3217,69 @@ mod tests {
         assert!(!host_matches_listener(
             "192.168.1.9:9600",
             "127.0.0.1".parse().unwrap(),
-            9600
+            9600,
+            None
         ));
         assert!(!host_matches_listener(
             "attacker.example:9600",
             "0.0.0.0".parse().unwrap(),
-            9600
+            9600,
+            None
         ));
         // The right name on the wrong port is not this listener.
         assert!(!host_is_local("127.0.0.1:9601", 9600));
         // No port means the scheme default, which is never ours.
         assert!(!host_is_local("127.0.0.1", 9600));
         assert!(!host_is_local("", 9600));
+    }
+
+    /// Over TLS, a name the certificate covers passes on a network bind, and
+    /// a name it does not cover is refused as before. Loopback is unchanged.
+    #[test]
+    fn a_tls_listener_accepts_the_names_its_certificate_covers() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pair = testing::pair(dir.path(), "server");
+        let leaf = Some(&pair.der);
+        let any: std::net::IpAddr = "0.0.0.0".parse().unwrap();
+        let concrete: std::net::IpAddr = "192.0.2.10".parse().unwrap();
+
+        assert!(host_matches_listener(
+            "devserial.example:9600",
+            any,
+            9600,
+            leaf
+        ));
+        assert!(host_matches_listener(
+            "devserial.example:9600",
+            concrete,
+            9600,
+            leaf
+        ));
+        assert!(!host_matches_listener(
+            "devserial.example:9601",
+            any,
+            9600,
+            leaf
+        ));
+        assert!(!host_matches_listener(
+            "attacker.example:9600",
+            any,
+            9600,
+            leaf
+        ));
+        assert!(!host_matches_listener(
+            "devserial.example:9600",
+            any,
+            9600,
+            None
+        ));
+        // Loopback keeps its own allowlist, certificate or not.
+        assert!(!host_matches_listener(
+            "devserial.example:9600",
+            "127.0.0.1".parse().unwrap(),
+            9600,
+            leaf
+        ));
     }
 
     /// One HTTP request, spoken by hand.
@@ -3060,42 +3445,45 @@ mod tests {
         assert!(absent.starts_with("HTTP/1.1 404"), "{absent}");
     }
 
-    /// A non-loopback listener accepts an IP Host header when the token is valid.
+    /// A non-loopback listener accepts an IP Host header when the token is
+    /// valid, and over TLS a name its certificate covers.
     #[tokio::test(flavor = "multi_thread")]
     async fn a_token_protected_wildcard_listener_accepts_its_lan_host() {
-        let mut config = config("0.0.0.0", 0);
+        let dir = tempfile::tempdir().expect("temp dir");
+        let pair = testing::pair(dir.path(), "server");
+        let mut config = tls_config("0.0.0.0", 0, &pair);
         config.token = Some("lan-secret".to_owned());
         let (engine, _dir) = test_engine();
         let mut server = RestServer::new(&config);
         let state = server
             .enable(&config, &engine)
-            .expect("wildcard bind with token");
+            .expect("wildcard bind with token and TLS");
         let addr: std::net::SocketAddr = format!("127.0.0.1:{}", state.port)
             .parse()
             .expect("loopback address for the wildcard listener");
-        let lan_host = format!("192.168.1.44:{}", state.port);
+        let lan_host = format!("192.0.2.44:{}", state.port);
 
-        let allowed = send(
+        let allowed = https(
             addr,
-            "GET",
+            &pair.der,
             "/v1/version",
             Some("lan-secret"),
-            None,
-            Some(&lan_host),
-        );
+            &lan_host,
+        )
+        .await;
         assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
 
-        let openapi = send(
+        let openapi = https(
             addr,
-            "GET",
+            &pair.der,
             "/v1/openapi.json",
             Some("lan-secret"),
-            None,
-            Some(&lan_host),
-        );
+            &lan_host,
+        )
+        .await;
         assert!(openapi.starts_with("HTTP/1.1 200"), "{openapi}");
         let document = body_of(&openapi);
-        assert_eq!(document["servers"][0]["url"], format!("http://{lan_host}"));
+        assert_eq!(document["servers"][0]["url"], format!("https://{lan_host}"));
         assert_eq!(
             document["paths"]["/v1/ports"]["get"]["security"][0]["token"],
             serde_json::json!([])
@@ -3106,15 +3494,20 @@ mod tests {
             "bearer"
         );
 
-        // A DNS name is still refused on a wildcard bind, even with a token.
-        let rebound = send(
+        // The name on the certificate is this listener.
+        let named = format!("devserial.example:{}", state.port);
+        let by_name = https(addr, &pair.der, "/v1/version", Some("lan-secret"), &named).await;
+        assert!(by_name.starts_with("HTTP/1.1 200"), "{by_name}");
+
+        // Any other DNS name is still refused on a wildcard bind, even with a token.
+        let rebound = https(
             addr,
-            "GET",
+            &pair.der,
             "/v1/version",
             Some("lan-secret"),
-            None,
-            Some(&format!("attacker.example:{}", state.port)),
-        );
+            &format!("attacker.example:{}", state.port),
+        )
+        .await;
         assert!(rebound.starts_with("HTTP/1.1 421"), "{rebound}");
     }
 

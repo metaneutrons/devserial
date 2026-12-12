@@ -227,6 +227,14 @@ pub struct RestConfig {
     /// Set here only to pin a token across machines; otherwise it is left
     /// unset and loopback needs none.
     pub token: Option<String>,
+    /// PEM file with the server certificate, followed by any intermediates.
+    ///
+    /// Required, together with `tls_key`, for a bind that is not loopback: a
+    /// bearer token sent over plain HTTP is a password anyone on the path can
+    /// read and replay. Optional on loopback.
+    pub tls_cert: Option<PathBuf>,
+    /// PEM file with the private key belonging to `tls_cert`.
+    pub tls_key: Option<PathBuf>,
 }
 
 impl Default for RestConfig {
@@ -236,6 +244,8 @@ impl Default for RestConfig {
             bind: DEFAULT_REST_BIND.to_string(),
             port: DEFAULT_REST_PORT,
             token: None,
+            tls_cert: None,
+            tls_key: None,
         }
     }
 }
@@ -263,6 +273,31 @@ impl RestConfig {
             .parse()
             .map_err(|_| format!("'{}' is not an IP address", self.bind))?;
         Ok(std::net::SocketAddr::new(ip, self.port))
+    }
+
+    /// The certificate and key files, if TLS is configured.
+    ///
+    /// Both or neither. One without the other is a mistake rather than a
+    /// choice, and serving plain HTTP because half the pair was missing would
+    /// hide it.
+    ///
+    /// # Errors
+    /// Returns an error naming the missing half when only one is set.
+    pub fn tls_files(&self) -> Result<Option<(&Path, &Path)>, String> {
+        match (self.tls_cert.as_deref(), self.tls_key.as_deref()) {
+            (Some(cert), Some(key)) => Ok(Some((cert, key))),
+            (None, None) => Ok(None),
+            (Some(_), None) => Err(
+                "tls_cert is set but tls_key is not. TLS needs both the certificate and its \
+                 private key (--tls-cert and --tls-key, or tls_cert and tls_key under [rest])."
+                    .to_string(),
+            ),
+            (None, Some(_)) => Err(
+                "tls_key is set but tls_cert is not. TLS needs both the certificate and its \
+                 private key (--tls-cert and --tls-key, or tls_cert and tls_key under [rest])."
+                    .to_string(),
+            ),
+        }
     }
 }
 

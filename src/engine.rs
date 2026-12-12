@@ -1153,7 +1153,13 @@ impl CommandEngine {
     fn execute_rest(&self, payload: RequestPayload) -> Result<ResponsePayload, EngineError> {
         match payload {
             RequestPayload::RestStatus => Ok(ResponsePayload::RestState(self.rest_state())),
-            RequestPayload::RestEnable { bind, port, token } => self.rest_enable(bind, port, token),
+            RequestPayload::RestEnable {
+                bind,
+                port,
+                token,
+                tls_cert,
+                tls_key,
+            } => self.rest_enable(bind, port, token, tls_cert, tls_key),
             RequestPayload::RestDisable => Ok(ResponsePayload::RestState(self.rest_disable())),
             other => Err(EngineError::Internal(format!(
                 "{other:?} is not a switch request"
@@ -1187,12 +1193,20 @@ impl CommandEngine {
     /// than a state with a reason, because the caller asked for something and
     /// did not get it; the reason is also kept, so a surface polling the state
     /// afterwards still shows why.
+    ///
+    /// TLS paths in the request replace the configured pair as a pair: a
+    /// request naming one of them is checked as it stands rather than
+    /// completed from the file, so the refusal names what the caller sent. A
+    /// request naming neither, which is what the window and the terminal
+    /// send, falls back to the configuration file.
     #[cfg(feature = "rest")]
     fn rest_enable(
         &self,
         bind: Option<String>,
         port: Option<u16>,
         token: Option<String>,
+        tls_cert: Option<std::path::PathBuf>,
+        tls_key: Option<std::path::PathBuf>,
     ) -> Result<ResponsePayload, EngineError> {
         let mut config = self.config.rest.clone();
         if let Some(bind) = bind {
@@ -1203,6 +1217,10 @@ impl CommandEngine {
         }
         if token.is_some() {
             config.token = token;
+        }
+        if tls_cert.is_some() || tls_key.is_some() {
+            config.tls_cert = tls_cert;
+            config.tls_key = tls_key;
         }
 
         let mut server = self
@@ -1650,6 +1668,8 @@ mod tests {
             bind: bind.to_string(),
             port,
             token: None,
+            tls_cert: None,
+            tls_key: None,
         }
     }
 
@@ -2463,6 +2483,8 @@ mod tests {
                 bind: None,
                 port: None,
                 token: None,
+                tls_cert: None,
+                tls_key: None,
             })
             .await
             .expect_err("a port another listener holds cannot be bound");
@@ -2500,6 +2522,8 @@ mod tests {
                 bind: None,
                 port: None,
                 token: None,
+                tls_cert: None,
+                tls_key: None,
             })
             .await
             .expect_err("443 needs privileges");
@@ -2521,6 +2545,8 @@ mod tests {
                 bind: None,
                 port: None,
                 token: None,
+                tls_cert: None,
+                tls_key: None,
             })
             .await
             .expect_err("TEST-NET-1 is not an address of this machine");
@@ -2539,6 +2565,8 @@ mod tests {
                 bind: None,
                 port: None,
                 token: None,
+                tls_cert: None,
+                tls_key: None,
             })
             .await
             .expect("binding an ephemeral port on loopback")
@@ -2603,6 +2631,8 @@ mod tests {
                 bind: None,
                 port: Some(port),
                 token: None,
+                tls_cert: None,
+                tls_key: None,
             })
             .await
             .expect("the override binds")
@@ -2610,6 +2640,48 @@ mod tests {
             panic!("expected a state");
         };
         assert_eq!(state.port, port, "the override was ignored");
+    }
+
+    /// A request without TLS paths, which is what the window and the terminal
+    /// send, uses the pair from the configuration file; a request with half a
+    /// pair is refused rather than completed from the file.
+    #[cfg(feature = "rest")]
+    #[tokio::test]
+    async fn tls_paths_come_from_the_request_or_else_the_configuration() {
+        let certs = tempfile::tempdir().unwrap();
+        let pair = crate::rest::testing::pair(certs.path(), "server");
+        let mut rest = rest_config("0.0.0.0", 0, false);
+        rest.tls_cert = Some(pair.cert.clone());
+        rest.tls_key = Some(pair.key.clone());
+        let (engine, _dir) = engine_with_rest(rest);
+
+        let half = engine
+            .execute(RequestPayload::RestEnable {
+                bind: None,
+                port: None,
+                token: Some("lan-secret".to_string()),
+                tls_cert: Some(pair.cert.clone()),
+                tls_key: None,
+            })
+            .await
+            .expect_err("half a pair is refused");
+        assert!(half.to_string().contains("tls_key"), "{half}");
+
+        let ResponsePayload::RestState(state) = engine
+            .execute(RequestPayload::RestEnable {
+                bind: None,
+                port: None,
+                token: Some("lan-secret".to_string()),
+                tls_cert: None,
+                tls_key: None,
+            })
+            .await
+            .expect("the configured pair serves the network bind")
+        else {
+            panic!("expected a state");
+        };
+        assert!(state.listening && state.tls, "{state:?}");
+        assert!(state.url().starts_with("https://"), "{}", state.url());
     }
 
     #[cfg(feature = "esp")]
