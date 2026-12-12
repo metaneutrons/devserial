@@ -3,6 +3,7 @@
 
 fn main() {
     build_identity();
+    main_thread_stack();
 
     #[cfg(target_os = "macos")]
     {
@@ -24,6 +25,31 @@ fn main() {
         res.set("OriginalFilename", "devserial.exe");
         if let Err(e) = res.compile() {
             eprintln!("Warning: failed to compile Windows resource: {e}");
+        }
+    }
+}
+
+/// Give the main thread of the Windows binary the 8 MiB it has on Linux and
+/// macOS, instead of the 1 MiB Windows reserves by default.
+///
+/// The command line is built by clap's derive, which builds every option of
+/// every subcommand in one function. Unoptimised MSVC code gives each of the
+/// builder's temporaries its own stack slot, and with about 150 options that
+/// one frame is some 860 KiB. It fits when `main` parses the command line,
+/// but not when the agent skill builds the same tree again further down to
+/// write its command reference: `devserial skill` overflowed the stack. An
+/// optimised build reuses the slots and needs about 110 KiB there, so a
+/// release fits either way. The size is the stack the other platforms give
+/// the same code, so a debug build behaves the same on all of them.
+fn main_thread_stack() {
+    const STACK: u32 = 8 * 1024 * 1024;
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    let env = std::env::var("CARGO_CFG_TARGET_ENV").unwrap_or_default();
+    if os == "windows" {
+        if env == "msvc" {
+            println!("cargo:rustc-link-arg-bins=/STACK:{STACK}");
+        } else {
+            println!("cargo:rustc-link-arg-bins=-Wl,--stack,{STACK}");
         }
     }
 }
