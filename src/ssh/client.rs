@@ -506,10 +506,9 @@ async fn offer_agent(handle: &mut Handle<HostCheck>, offered: &mut usize) -> boo
             r"\\.\pipe\openssh-ssh-agent",
         )
         .await
+            && offer_agent_keys(handle, agent, offered).await
         {
-            if offer_agent_keys(handle, agent, offered).await {
-                return true;
-            }
+            return true;
         }
         if let Ok(agent) = russh::keys::agent::client::AgentClient::connect_pageant().await {
             return offer_agent_keys(handle, agent, offered).await;
