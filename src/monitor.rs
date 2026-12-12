@@ -4309,14 +4309,25 @@ impl PortMonitorState {
                             egui::Label::new(egui::RichText::new(hex).monospace()).selectable(true),
                         )
                     } else {
-                        ui.add(
-                            egui::Label::new(colorize_label(
+                        let label = if color_enabled
+                            && self.control_codes
+                            && crate::control::is_styled(&line.payload)
+                        {
+                            // The device coloured the line itself; its colours
+                            // win over the guess from what the line says.
+                            egui::WidgetText::from(sgr_job(
+                                &crate::control::segments(&line.payload),
+                                ui.visuals(),
+                                &text_style.resolve(ui.style()),
+                            ))
+                        } else {
+                            egui::WidgetText::from(colorize_label(
                                 &self.shown_payload(&line.payload),
                                 color_enabled,
                                 ui.visuals().dark_mode,
                             ))
-                            .selectable(true),
-                        )
+                        };
+                        ui.add(egui::Label::new(label).selectable(true))
                     };
 
                     resp.context_menu(|ui| {
@@ -5318,6 +5329,65 @@ fn colorize_label(text: &str, enabled: bool, dark_mode: bool) -> egui::RichText 
     } else {
         rich
     }
+}
+
+/// A line coloured by the device, laid out as egui draws it.
+///
+/// Bold has no monospace face of its own here, so it is drawn the way
+/// terminals traditionally do: in the strong text colour, and with the bright
+/// variant of the eight basic colours.
+fn sgr_job(
+    segments: &[crate::control::Segment],
+    visuals: &egui::Visuals,
+    font_id: &egui::FontId,
+) -> egui::text::LayoutJob {
+    use crate::control::Color;
+
+    let to_color = |c: Color| {
+        let (r, g, b) = c.rgb();
+        egui::Color32::from_rgb(r, g, b)
+    };
+    let mut job = egui::text::LayoutJob::default();
+    for segment in segments {
+        let style = segment.style;
+        let fg = match style.fg {
+            Some(Color::Indexed(i)) if style.bold && i < 8 => to_color(Color::Indexed(i + 8)),
+            Some(c) => to_color(c),
+            None if style.bold => visuals.strong_text_color(),
+            None => visuals.text_color(),
+        };
+        let bg = style.bg.map_or(egui::Color32::TRANSPARENT, to_color);
+        let (mut fg, bg) = if style.reverse {
+            let back = if bg == egui::Color32::TRANSPARENT {
+                visuals.panel_fill
+            } else {
+                bg
+            };
+            (back, fg)
+        } else {
+            (fg, bg)
+        };
+        if style.dim {
+            fg = fg.gamma_multiply(0.6);
+        }
+        job.append(
+            &segment.text,
+            0.0,
+            egui::TextFormat {
+                font_id: font_id.clone(),
+                color: fg,
+                background: bg,
+                italics: style.italic,
+                underline: if style.underline {
+                    egui::Stroke::new(1.0, fg)
+                } else {
+                    egui::Stroke::NONE
+                },
+                ..egui::TextFormat::default()
+            },
+        );
+    }
+    job
 }
 
 const fn tone_color(tone: Tone, dark_mode: bool) -> egui::Color32 {

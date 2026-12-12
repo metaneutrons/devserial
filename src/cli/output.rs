@@ -65,12 +65,15 @@ fn format_line(line: &StoredLine, style: LineStyle) -> String {
 }
 
 fn format_text(timestamp_ns: i64, payload: &str, style: LineStyle) -> String {
-    let text = if style.raw {
-        std::borrow::Cow::Borrowed(payload)
+    let body = if style.raw {
+        payload.to_string()
+    } else if style.color && crate::control::is_styled(payload) {
+        // The device's own colours, without its cursor moves.
+        crate::control::colored(payload).into_owned()
     } else {
-        crate::control::interpret(payload)
+        let text = crate::control::interpret(payload);
+        color::ansi(&text, color::classify(&text), style.color)
     };
-    let body = color::ansi(&text, color::classify(&text), style.color);
     if style.timestamps {
         let ts = crate::export::format_time_of_day(timestamp_ns);
         format!(
@@ -238,6 +241,24 @@ mod tests {
             ..plain
         };
         assert!(format_line(&line, colored).contains("\x1b[31m"));
+    }
+
+    #[test]
+    fn a_coloured_terminal_gets_the_device_colours_without_cursor_moves() {
+        let line = StoredLine {
+            id: 1,
+            timestamp_ns: 0,
+            payload: "\x1b[H\x1b[1;31mE (12) boot\x1b[0m".into(),
+        };
+        let colored = LineStyle {
+            color: true,
+            ..LineStyle::default()
+        };
+        assert_eq!(
+            format_line(&line, colored),
+            "\x1b[0;1;38;5;1mE (12) boot\x1b[0m"
+        );
+        assert_eq!(format_line(&line, LineStyle::default()), "E (12) boot");
     }
 
     #[test]

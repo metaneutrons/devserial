@@ -2461,12 +2461,7 @@ fn render(frame: &mut Frame, state: &AppState) {
                     },
                 ));
             }
-            let style = if state.color_enabled {
-                tone_color(tone).map_or_else(Style::default, |color| Style::default().fg(color))
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(body, style));
+            spans.extend(body_spans(state, payload, body, tone));
             let marked =
                 state.input_mode != InputMode::Normal && line.id.is_some() && line.id == state.mark;
             if marked {
@@ -2721,6 +2716,59 @@ fn payload_text(payload: &str, hex_view: bool, control_codes: bool) -> String {
         // would act on the TUI's own screen.
         crate::control::visible(payload).into_owned()
     }
+}
+
+/// The payload of one line as spans: in the device's own colours when it
+/// sent any and they are shown, otherwise in the colour of what it says.
+fn body_spans(state: &AppState, payload: &str, body: String, tone: Tone) -> Vec<Span<'static>> {
+    if state.color_enabled
+        && state.control_codes
+        && !state.hex_view
+        && crate::control::is_styled(payload)
+    {
+        // The device coloured the line itself; its colours win over the
+        // guess from what the line says.
+        return crate::control::segments(payload)
+            .into_iter()
+            .map(|segment| Span::styled(segment.text, sgr_style(segment.style)))
+            .collect();
+    }
+    let style = if state.color_enabled {
+        tone_color(tone).map_or_else(Style::default, |color| Style::default().fg(color))
+    } else {
+        Style::default()
+    };
+    vec![Span::styled(body, style)]
+}
+
+/// A device's SGR style as the terminal draws it.
+///
+/// Indexed colours stay indexed, so the user's terminal shows them in its own
+/// palette, as it would show the device directly.
+fn sgr_style(style: crate::control::Style) -> Style {
+    let color = |c: crate::control::Color| match c {
+        crate::control::Color::Indexed(i) => Color::Indexed(i),
+        crate::control::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    };
+    let mut out = Style::default();
+    if let Some(fg) = style.fg {
+        out = out.fg(color(fg));
+    }
+    if let Some(bg) = style.bg {
+        out = out.bg(color(bg));
+    }
+    for (on, modifier) in [
+        (style.bold, Modifier::BOLD),
+        (style.dim, Modifier::DIM),
+        (style.italic, Modifier::ITALIC),
+        (style.underline, Modifier::UNDERLINED),
+        (style.reverse, Modifier::REVERSED),
+    ] {
+        if on {
+            out = out.add_modifier(modifier);
+        }
+    }
+    out
 }
 
 const fn tone_color(tone: Tone) -> Option<Color> {
