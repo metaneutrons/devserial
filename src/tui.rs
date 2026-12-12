@@ -109,6 +109,8 @@ pub struct TuiContext {
     pub skill_offer: Option<crate::agent_skill::Offer>,
     /// Set when the daemon is another build than this TUI (#115).
     pub build_warning: Option<String>,
+    /// The terminal view of the port, kept by the daemon.
+    pub terminal: Option<Arc<crate::term_link::TermLink>>,
 }
 
 /// Run the TUI monitor.
@@ -159,6 +161,8 @@ enum InputMode {
     ClearCapture,
     /// A line is marked, so the lines above or below it can be deleted.
     Lines,
+    /// The terminal view: every key goes to the device, as in picocom.
+    Terminal,
     /// Asking before the lines on one side of the marked line are deleted.
     DeleteLines,
 }
@@ -297,6 +301,10 @@ struct AppState {
     skill_offer: Option<crate::agent_skill::Offer>,
     /// Set when the daemon is another build than this TUI (#115).
     build_warning: Option<String>,
+    /// The terminal view of the port, kept by the daemon.
+    terminal: Option<Arc<crate::term_link::TermLink>>,
+    /// Ctrl+] was pressed in the terminal view; the next key is a command.
+    term_prefix: bool,
 }
 
 /// Which field of the HTTP screen takes the keys.
@@ -763,6 +771,62 @@ impl AppState {
         }
     }
 
+    /// Switch to the terminal view, where every key goes to the device.
+    fn enter_terminal(&mut self) {
+        let Some(link) = &self.terminal else {
+            self.set_status("This session has no terminal view");
+            return;
+        };
+        link.set_active(true);
+        self.term_prefix = false;
+        self.input_mode = InputMode::Terminal;
+        self.set_status("Terminal view: Ctrl+] then q goes back");
+    }
+
+    /// Back to the line view. The keyboard is let go.
+    fn leave_terminal(&mut self) {
+        if let Some(link) = &self.terminal {
+            link.set_active(false);
+        }
+        self.term_prefix = false;
+        self.input_mode = InputMode::Normal;
+        self.set_status("Line view");
+    }
+
+    /// A key pressed in the terminal view.
+    fn terminal_key(&mut self, key: event::KeyEvent) {
+        let Some(link) = self.terminal.clone() else {
+            self.leave_terminal();
+            return;
+        };
+        if self.term_prefix {
+            self.term_prefix = false;
+            match key.code {
+                KeyCode::Char('t') => {
+                    link.take();
+                    self.set_status("Keyboard taken over");
+                }
+                KeyCode::Char('r') => {
+                    link.release();
+                    self.set_status("Keyboard let go");
+                }
+                // Twice sends the key itself, for a program that wants it.
+                _ if is_escape_key(key) => {
+                    link.send(vec![crate::terminal::TermInput::Text("\u{1d}".to_string())]);
+                }
+                _ => self.leave_terminal(),
+            }
+            return;
+        }
+        if is_escape_key(key) {
+            self.term_prefix = true;
+            return;
+        }
+        if let Some(input) = term_input(key) {
+            link.send(vec![input]);
+        }
+    }
+
     /// The user asked to quit. Returns whether to leave now, or `false` when
     /// the question about the daemon is shown first (#114).
     fn request_quit(&mut self) -> bool {
@@ -913,6 +977,8 @@ impl AppState {
             capture_summary: None,
             skill_offer: None,
             build_warning: None,
+            terminal: None,
+            term_prefix: false,
         }
     }
 
@@ -1112,6 +1178,7 @@ fn run_app(
     state.capture = context.capture;
     state.on_quit = context.on_quit;
     state.config_file = context.config_file;
+    state.terminal = context.terminal;
     if let Some(warning) = context.build_warning {
         state.set_status(warning.clone());
         state.build_warning = Some(warning);
@@ -1142,6 +1209,10 @@ fn run_app(
         #[cfg(feature = "esp")]
         poll_flash(&mut state);
 
+        if let Some(error) = state.terminal.as_ref().and_then(|link| link.take_error()) {
+            state.set_status(error);
+        }
+
         terminal.draw(|frame| render(frame, &state))?;
 
         if !event::poll(Duration::from_millis(50))? {
@@ -1150,6 +1221,18 @@ fn run_app(
         let Event::Key(key) = event::read()? else {
             continue;
         };
+        if key.kind == event::KeyEventKind::Release {
+            continue;
+        }
+
+        if state.input_mode == InputMode::Terminal {
+            state.terminal_key(key);
+            continue;
+        }
+        if state.input_mode == InputMode::Normal && is_escape_key(key) {
+            state.enter_terminal();
+            continue;
+        }
 
         if key.modifiers.contains(KeyModifiers::CONTROL) {
             match key.code {
@@ -1604,6 +1687,9 @@ fn run_app(
         }
     }
 
+    if let Some(link) = &state.terminal {
+        link.finish();
+    }
     Ok(())
 }
 
@@ -1999,7 +2085,7 @@ fn render_prompt(frame: &mut Frame, state: &AppState, area: ratatui::layout::Rec
         InputMode::Normal => (
             "> ",
             format!(
-                " Enter send | Ctrl+P/N history | F2 config | F3 signals | F5 macros | F6 flash | F8 color | Ctrl+F filter | Ctrl+E export | Ctrl+L clear | Ctrl+G lines | Ctrl+K connect | Ctrl+B break | Ctrl+S/R file | Ctrl+T time ({}) | Ctrl+H hex | Ctrl+O codes | F7 rest | F9 daemon | F1 about | Ctrl+C quit ",
+                " Enter send | Ctrl+P/N history | F2 config | F3 signals | F5 macros | F6 flash | F8 color | Ctrl+F filter | Ctrl+E export | Ctrl+L clear | Ctrl+G lines | Ctrl+K connect | Ctrl+B break | Ctrl+S/R file | Ctrl+T time ({}) | Ctrl+H hex | Ctrl+O codes | Ctrl+] terminal | F7 rest | F9 daemon | F1 about | Ctrl+C quit ",
                 crate::export::DISPLAY_ZONE_NOTE
             ),
         ),
@@ -2035,6 +2121,14 @@ fn render_prompt(frame: &mut Frame, state: &AppState, area: ratatui::layout::Rec
         ),
         InputMode::DeleteLines => ("", " Delete lines ".to_string()),
         InputMode::SkillOffer => ("", " AI tools ".to_string()),
+        InputMode::Terminal => (
+            "",
+            if state.term_prefix {
+                " Ctrl+] pressed: q back to lines | t take keyboard | r let go | Ctrl+] send it ".to_string()
+            } else {
+                " Terminal: every key goes to the device | Ctrl+] then q back to lines, t take keyboard, r let go ".to_string()
+            },
+        ),
         #[cfg(feature = "esp")]
         InputMode::Flash => (flash_label.as_str(), flash_title(state)),
     };
@@ -2398,6 +2492,41 @@ fn render_status_bar(
         state.line_ending.label(),
         state.shown().len(),
     );
+    render_bar(frame, state, area, status);
+}
+
+/// The bar above the terminal screen.
+///
+/// Who holds the keyboard decides whether a key reaches the device, so it
+/// comes right after the link state, where a narrow window still shows it.
+/// The line count and the line ending say nothing about the screen and are
+/// left out.
+fn render_terminal_status_bar(
+    frame: &mut Frame,
+    state: &AppState,
+    area: ratatui::layout::Rect,
+    status_text: &str,
+    keyboard: &str,
+) {
+    let status = terminal_status_text(state, status_text, keyboard);
+    render_bar(frame, state, area, status);
+}
+
+fn terminal_status_text(state: &AppState, status_text: &str, keyboard: &str) -> String {
+    // `status_text` is either empty or " [message] | ", made for the end of
+    // the line bar; here it is the last field.
+    let message = status_text
+        .strip_suffix(" | ")
+        .map_or_else(String::new, |msg| format!(" |{msg}"));
+    format!(
+        " {} | {} | {keyboard} | {} | View: terminal{message}",
+        state.port_name,
+        link_label(state),
+        state.config.framing_summary(),
+    )
+}
+
+fn render_bar(frame: &mut Frame, state: &AppState, area: ratatui::layout::Rect, status: String) {
     let bar = if state.link_is_down() {
         Style::default().bg(Color::Red)
     } else {
@@ -2428,11 +2557,22 @@ fn render(frame: &mut Frame, state: &AppState) {
         .map_or_else(String::new, |(msg, _)| format!(" [{msg}] | "));
 
     let view = match (state.show_timestamps, state.hex_view) {
+        _ if state.input_mode == InputMode::Terminal => "terminal",
         (true, true) => "time+hex",
         (true, false) => "time",
         (false, true) => "hex",
         (false, false) => "raw",
     };
+    if state.input_mode == InputMode::Terminal {
+        let keyboard = state
+            .terminal
+            .as_ref()
+            .map_or_else(String::new, |link| link.keyboard_label());
+        render_terminal_status_bar(frame, state, chunks[0], &status_text, &keyboard);
+        render_terminal_screen(frame, state, chunks[1]);
+        render_prompt(frame, state, chunks[2]);
+        return;
+    }
     render_status_bar(frame, state, chunks[0], view, &status_text, follow);
 
     let visible_height = chunks[1].height as usize;
@@ -2745,6 +2885,120 @@ fn body_spans(state: &AppState, payload: &str, body: String, tone: Tone) -> Vec<
 ///
 /// Indexed colours stay indexed, so the user's terminal shows them in its own
 /// palette, as it would show the device directly.
+/// Ctrl+], the key that leaves the terminal view, as telnet uses it.
+///
+/// A terminal without the kitty protocol reports it as Ctrl+5, since both
+/// send the byte 0x1d.
+const fn is_escape_key(key: event::KeyEvent) -> bool {
+    key.modifiers.contains(KeyModifiers::CONTROL) && matches!(key.code, KeyCode::Char(']' | '5'))
+}
+
+/// What a key pressed in the terminal view sends to the device.
+fn term_input(key: event::KeyEvent) -> Option<crate::terminal::TermInput> {
+    use crate::terminal::{KeyCode as Code, TermInput, TermKey};
+    let ctrl = key.modifiers.contains(KeyModifiers::CONTROL);
+    let alt = key.modifiers.contains(KeyModifiers::ALT);
+    let shift = key.modifiers.contains(KeyModifiers::SHIFT);
+    let code = match key.code {
+        KeyCode::Char(c) if !ctrl && !alt => return Some(TermInput::Text(c.to_string())),
+        KeyCode::Char(c) => Code::Char(c),
+        KeyCode::Enter => Code::Enter,
+        KeyCode::Tab => Code::Tab,
+        KeyCode::BackTab => {
+            return Some(TermInput::Key {
+                key: TermKey {
+                    shift: true,
+                    ..TermKey::plain(Code::Tab)
+                },
+                repeat: None,
+            });
+        }
+        KeyCode::Backspace => Code::Backspace,
+        KeyCode::Esc => Code::Escape,
+        KeyCode::Up => Code::Up,
+        KeyCode::Down => Code::Down,
+        KeyCode::Left => Code::Left,
+        KeyCode::Right => Code::Right,
+        KeyCode::Home => Code::Home,
+        KeyCode::End => Code::End,
+        KeyCode::PageUp => Code::PageUp,
+        KeyCode::PageDown => Code::PageDown,
+        KeyCode::Insert => Code::Insert,
+        KeyCode::Delete => Code::Delete,
+        KeyCode::F(n @ 1..=12) => Code::F(n),
+        _ => return None,
+    };
+    Some(TermInput::Key {
+        key: TermKey {
+            code,
+            ctrl,
+            alt,
+            shift,
+        },
+        repeat: None,
+    })
+}
+
+/// The screen the daemon keeps for the port, cell for cell.
+///
+/// A screen taller than the area shows the rows around the cursor, which is
+/// where a person types.
+fn render_terminal_screen(frame: &mut Frame, state: &AppState, area: Rect) {
+    let screen = state.terminal.as_ref().and_then(|link| link.screen());
+    let Some(screen) = screen else {
+        frame.render_widget(
+            Paragraph::new("Waiting for the screen from the daemon…")
+                .style(Style::default().fg(Color::DarkGray)),
+            area,
+        );
+        return;
+    };
+    let height = usize::from(area.height);
+    let first = (usize::from(screen.cursor.row) + 1).saturating_sub(height);
+    let lines: Vec<Line> = screen
+        .styles
+        .as_ref()
+        .map_or_else(
+            || {
+                screen
+                    .lines
+                    .iter()
+                    .map(|text| Line::raw(text.clone()))
+                    .collect::<Vec<_>>()
+            },
+            |rows| rows.iter().map(|spans| terminal_row(spans)).collect(),
+        )
+        .into_iter()
+        .skip(first)
+        .take(height)
+        .collect();
+    frame.render_widget(Paragraph::new(lines), area);
+    let row = usize::from(screen.cursor.row).saturating_sub(first);
+    if screen.cursor.visible && row < height && screen.cursor.col < area.width {
+        frame.set_cursor_position((
+            area.x + screen.cursor.col,
+            area.y + u16::try_from(row).unwrap_or(0),
+        ));
+    }
+}
+
+/// One row of the screen, its spans placed at their columns.
+fn terminal_row(spans: &[crate::terminal::TermSpan]) -> Line<'static> {
+    let mut out = Vec::with_capacity(spans.len() * 2);
+    let mut col = 0usize;
+    for span in spans {
+        let at = usize::from(span.col);
+        if at > col {
+            out.push(Span::raw(" ".repeat(at - col)));
+            col = at;
+        }
+        let piece = Span::styled(span.text.clone(), sgr_style(span.style.into()));
+        col += piece.width();
+        out.push(piece);
+    }
+    Line::from(out)
+}
+
 fn sgr_style(style: crate::control::Style) -> Style {
     let color = |c: crate::control::Color| match c {
         crate::control::Color::Indexed(i) => Color::Indexed(i),
@@ -3491,6 +3745,7 @@ mod tests {
             "Ctrl+T time",
             "Ctrl+H hex",
             "Ctrl+O codes",
+            "Ctrl+] terminal",
             "F1 about",
         ] {
             assert!(source.contains(key), "the footer does not name {key}");
@@ -4257,5 +4512,87 @@ mod delete_lines_tests {
                 dry_run: true
             })
         ));
+    }
+}
+
+#[cfg(test)]
+mod terminal_view_tests {
+    use super::*;
+    use crate::terminal::{TermInput, encode_input};
+    use crossterm::event::KeyEvent;
+
+    fn bytes(key: KeyEvent) -> Vec<u8> {
+        let input = term_input(key).expect("the key is sent");
+        encode_input(&[input], false).expect("it encodes")
+    }
+
+    #[test]
+    fn keys_in_the_terminal_view_reach_the_device_as_a_terminal_sends_them() {
+        let plain = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        assert_eq!(bytes(plain(KeyCode::Char('a'))), b"a");
+        assert_eq!(bytes(plain(KeyCode::Enter)), b"\r");
+        assert_eq!(bytes(plain(KeyCode::Up)), b"\x1b[A");
+        assert_eq!(bytes(plain(KeyCode::F(5))), b"\x1b[15~");
+        assert_eq!(bytes(plain(KeyCode::BackTab)), b"\x1b[Z");
+        assert_eq!(
+            bytes(KeyEvent::new(KeyCode::Char('c'), KeyModifiers::CONTROL)),
+            [3]
+        );
+        assert_eq!(
+            bytes(KeyEvent::new(KeyCode::Char('x'), KeyModifiers::ALT)),
+            b"\x1bx"
+        );
+        assert!(matches!(
+            term_input(plain(KeyCode::Char('ä'))),
+            Some(TermInput::Text(text)) if text == "ä"
+        ));
+    }
+
+    #[test]
+    fn the_terminal_bar_names_the_keyboard_holder_before_the_long_fields() {
+        let state = AppState::new("/dev/cu.usbserial-A50285BI", &PortConfig::default());
+        let bar = terminal_status_text(&state, "", "keyboard: yours");
+        let holder = bar.find("keyboard: yours").expect("the holder is shown");
+        assert!(holder < bar.find("View: terminal").expect("the view is named"));
+        // Port, link state and holder fit into an 80-column terminal.
+        assert!(holder + "keyboard: yours".len() <= 80, "{bar}");
+        assert!(!bar.contains("Lines:"));
+        assert!(bar.ends_with("View: terminal"));
+
+        let with_message = terminal_status_text(&state, " [Keyboard taken] | ", "keyboard: yours");
+        assert!(
+            with_message.ends_with("View: terminal | [Keyboard taken]"),
+            "{with_message}"
+        );
+    }
+
+    #[test]
+    fn ctrl_bracket_leaves_the_view_whichever_way_the_terminal_reports_it() {
+        for code in [KeyCode::Char(']'), KeyCode::Char('5')] {
+            assert!(is_escape_key(KeyEvent::new(code, KeyModifiers::CONTROL)));
+        }
+        assert!(!is_escape_key(KeyEvent::new(
+            KeyCode::Char(']'),
+            KeyModifiers::NONE
+        )));
+    }
+
+    #[test]
+    fn a_row_puts_each_span_at_its_column() {
+        let span = |col, text: &str| crate::terminal::TermSpan {
+            col,
+            text: text.to_string(),
+            style: crate::terminal::TermStyle::default(),
+        };
+        let row = terminal_row(&[span(0, "ab"), span(5, "cd")]);
+        let text: String = row.spans.iter().map(|s| s.content.as_ref()).collect();
+        assert_eq!(text, "ab   cd");
+    }
+
+    #[test]
+    fn without_a_session_the_view_stays_shut() {
+        let mut state = AppState::new("test", &PortConfig::default());
+        state.enter_terminal();
+        assert!(state.input_mode == InputMode::Normal);
     }
 }

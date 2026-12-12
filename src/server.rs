@@ -176,6 +176,7 @@ fn to_error_data(error: &EngineError) -> rmcp::ErrorData {
         | EngineError::Hex(_)
         | EngineError::Regex(_)
         | EngineError::UnknownMacro { .. } => rmcp::ErrorData::invalid_params(message, None),
+        EngineError::Keyboard(_) => rmcp::ErrorData::invalid_request(message, None),
         _ => rmcp::ErrorData::internal_error(message, None),
     }
 }
@@ -450,6 +451,87 @@ pub struct WritePortParams {
         description = "Data to write. UTF-8 text, or hex bytes prefixed with '0x' (e.g. '0x0D0A')"
     )]
     pub data: String,
+}
+
+/// Parameters for `serial_term_screen`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TermScreenParams {
+    /// Serial port name.
+    #[schemars(description = "Serial port name")]
+    pub port_name: String,
+    /// Include colours and emphasis.
+    #[schemars(
+        description = "Also return the colours and emphasis of each row as JSON runs (default false)."
+    )]
+    pub styles: Option<bool>,
+    /// Scrollback rows to include.
+    #[schemars(
+        description = "Rows of scrollback above the screen to include, oldest first (default 0)."
+    )]
+    pub history: Option<u32>,
+}
+
+/// Parameters for `serial_term_keys`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TermKeysParams {
+    /// Serial port name.
+    #[schemars(description = "Serial port name")]
+    pub port_name: String,
+    /// Text and keys, in order.
+    #[schemars(
+        description = "What to type, in order: strings are sent as text, objects {\"key\": \"Enter\"} press a named key (Enter, Tab, Backspace, Escape, Space, Up, Down, Left, Right, Home, End, PageUp, PageDown, Insert, Delete, F1-F12 or one character, with Ctrl+, Alt+ or Shift+ in front; optional \"repeat\"). Example: [\"admin\", {\"key\": \"Enter\"}]. Nothing is appended: press Enter yourself."
+    )]
+    pub input: Vec<crate::terminal::TermInput>,
+    /// Take the keyboard from whoever holds it.
+    #[schemars(
+        description = "Take the keyboard even if a person or another agent holds it. Only when the user asked you to; otherwise wait and retry."
+    )]
+    pub take: Option<bool>,
+}
+
+/// Parameters for `serial_term_wait`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TermWaitParams {
+    /// Serial port name.
+    #[schemars(description = "Serial port name")]
+    pub port_name: String,
+    /// Regular expression to wait for.
+    #[schemars(
+        description = "Rust regular expression the screen has to match, e.g. '\\] > $' for a RouterOS prompt."
+    )]
+    pub pattern: Option<String>,
+    /// Match only the cursor's row.
+    #[schemars(
+        description = "Match the pattern against the row the cursor is on only, where a prompt waits (default false)."
+    )]
+    pub cursor_line: Option<bool>,
+    /// Quiet period.
+    #[schemars(
+        description = "Also require this many milliseconds without output from the device. Alone, waits for the output to settle."
+    )]
+    pub quiet_ms: Option<u64>,
+    /// Generation to count changes from.
+    #[schemars(
+        description = "Count only a screen that changed after this generation. Pass the generation serial_term_keys returned, so the prompt still showing from before does not match."
+    )]
+    pub after_generation: Option<u64>,
+    /// How long to wait at most.
+    #[schemars(description = "Give up after this many milliseconds (default 10000).")]
+    pub timeout_ms: Option<u64>,
+}
+
+/// Parameters for `serial_term_resize`.
+#[derive(Debug, Deserialize, JsonSchema)]
+pub struct TermResizeParams {
+    /// Serial port name.
+    #[schemars(description = "Serial port name")]
+    pub port_name: String,
+    /// Rows.
+    #[schemars(description = "Rows of the screen, 1 to 1000")]
+    pub rows: u16,
+    /// Columns.
+    #[schemars(description = "Columns of the screen, 1 to 1000")]
+    pub cols: u16,
 }
 
 /// Parameters for `serial_esp_flash`.
@@ -853,6 +935,168 @@ impl DevSerialServer {
         Ok(format!("Wrote {bytes_written} bytes to {port}"))
     }
 
+    /// The terminal screen of a port.
+    #[tool(
+        description = "Show the terminal screen of a port as a terminal would draw it: the daemon emulates a VT100-compatible terminal (default 80x24) fed with everything the port receives, so screen clears, cursor moves and redrawn menus come out right where serial_read shows fragments. Returns a header (size, cursor, generation, how long the device has been quiet, keyboard holder) and the rows. Use it for interactive consoles, full-screen menus and prompts; use serial_read for logs.",
+        annotations(read_only_hint = true)
+    )]
+    async fn serial_term_screen(
+        &self,
+        Parameters(params): Parameters<TermScreenParams>,
+    ) -> Result<String, ToolExecutionError> {
+        let styles = params.styles.unwrap_or(false);
+        let response = self
+            .run(RequestPayload::TermScreen {
+                port: params.port_name,
+                view: crate::terminal::TermView {
+                    styles,
+                    history: params.history.unwrap_or(0),
+                    ..crate::terminal::TermView::default()
+                },
+            })
+            .await?;
+        let ResponsePayload::Terminal(screen) = response else {
+            return Err(unexpected().into());
+        };
+        Ok(render_screen(&screen, styles))
+    }
+
+    /// Type into the terminal of a port.
+    #[tool(
+        description = "Type into the terminal of a port, key by key: text and named keys such as Enter, Ctrl+C, Up or F2, sent at once and encoded the way a VT100 sends them (arrows follow the mode the device set). Takes the keyboard; while a person or another agent holds it, the call is refused rather than typing over them. Returns the screen generation to pass to serial_term_wait. Give the keyboard back with serial_term_release when done.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = true,
+            idempotent_hint = false
+        )
+    )]
+    async fn serial_term_keys(
+        &self,
+        Parameters(params): Parameters<TermKeysParams>,
+    ) -> Result<String, ToolExecutionError> {
+        let port = params.port_name.clone();
+        let response = self
+            .run(RequestPayload::TermKeys {
+                port: params.port_name,
+                client: crate::terminal::TermClient::this_process(
+                    crate::terminal::TermClientKind::Mcp,
+                ),
+                input: params.input,
+                take: params.take.unwrap_or(false),
+            })
+            .await?;
+        let ResponsePayload::TermKeysSent {
+            bytes_written,
+            generation,
+            ..
+        } = response
+        else {
+            return Err(unexpected().into());
+        };
+        Ok(format!(
+            "Sent {bytes_written} bytes to {port}; screen generation {generation}. You hold the keyboard."
+        ))
+    }
+
+    /// Wait for the terminal screen.
+    #[tool(
+        description = "Wait until the terminal screen of a port matches a regular expression, the device has been quiet for quiet_ms, or both. Returns whether it matched and the screen at that moment. After typing, pass after_generation from serial_term_keys and cursor_line=true to wait for the next prompt rather than matching the one already showing.",
+        annotations(read_only_hint = true)
+    )]
+    async fn serial_term_wait(
+        &self,
+        Parameters(params): Parameters<TermWaitParams>,
+    ) -> Result<String, ToolExecutionError> {
+        if params.pattern.is_none() && params.quiet_ms.is_none() {
+            return Err(bad_params("give a pattern, quiet_ms, or both").into());
+        }
+        let response = self
+            .run(RequestPayload::TermWait {
+                port: params.port_name,
+                until: crate::terminal::TermWaitFor {
+                    pattern: params.pattern,
+                    cursor_line: params.cursor_line.unwrap_or(false),
+                    quiet_ms: params.quiet_ms,
+                    after_generation: params.after_generation,
+                    timeout_ms: params.timeout_ms.unwrap_or(10_000),
+                },
+            })
+            .await?;
+        let ResponsePayload::TermWaited {
+            matched,
+            matched_text,
+            screen,
+        } = response
+        else {
+            return Err(unexpected().into());
+        };
+        let head = match (matched, matched_text) {
+            (true, Some(text)) => format!("[matched {text:?}]\n"),
+            (true, None) => "[condition met]\n".to_string(),
+            (false, _) => "[timed out, condition not met]\n".to_string(),
+        };
+        Ok(head + &render_screen(&screen, false))
+    }
+
+    /// Give the keyboard back.
+    #[tool(
+        description = "Give up the keyboard of a port's terminal, so a person or another agent can type without waiting for it to lapse (30 s after the last key).",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn serial_term_release(
+        &self,
+        Parameters(params): Parameters<PortParams>,
+    ) -> Result<String, ToolExecutionError> {
+        let port = params.port_name.clone();
+        let response = self
+            .run(RequestPayload::TermRelease {
+                port: params.port_name,
+                client: crate::terminal::TermClient::this_process(
+                    crate::terminal::TermClientKind::Mcp,
+                )
+                .id,
+            })
+            .await?;
+        let ResponsePayload::TermReleased { released } = response else {
+            return Err(unexpected().into());
+        };
+        Ok(if released {
+            format!("Released the keyboard of {port}")
+        } else {
+            format!("You did not hold the keyboard of {port}")
+        })
+    }
+
+    /// Resize the terminal.
+    #[tool(
+        description = "Change the size of a port's terminal until the port is closed (the configuration sets it for good). Some consoles wrap or truncate at the width they are told; ask the device to redraw afterwards.",
+        annotations(
+            read_only_hint = false,
+            destructive_hint = false,
+            idempotent_hint = true
+        )
+    )]
+    async fn serial_term_resize(
+        &self,
+        Parameters(params): Parameters<TermResizeParams>,
+    ) -> Result<String, ToolExecutionError> {
+        let response = self
+            .run(RequestPayload::TermResize {
+                port: params.port_name,
+                rows: params.rows,
+                cols: params.cols,
+            })
+            .await?;
+        let ResponsePayload::Terminal(screen) = response else {
+            return Err(unexpected().into());
+        };
+        Ok(render_screen(&screen, false))
+    }
+
     /// Set DTR and RTS signals.
     #[tool(
         description = "Set the DTR and/or RTS control lines of a serial port.",
@@ -1173,6 +1417,65 @@ fn unexpected() -> rmcp::ErrorData {
 }
 
 /// Render a page of lines with the header a model can use to continue reading.
+/// A terminal screen for a language model: a header, then the rows.
+///
+/// Rows are numbered from 1, so the cursor position in the header can be
+/// found; trailing empty rows are left out and counted.
+fn render_screen(screen: &crate::terminal::TermScreen, styles: bool) -> String {
+    let mut out = format!(
+        "[terminal {}x{}, cursor row {} col {}{}, generation {}",
+        screen.cols,
+        screen.rows,
+        screen.cursor.row + 1,
+        screen.cursor.col + 1,
+        if screen.cursor.visible {
+            ""
+        } else {
+            " (hidden)"
+        },
+        screen.generation,
+    );
+    match screen.quiet_ms {
+        Some(ms) => {
+            let _ = write!(out, ", quiet {ms} ms");
+        }
+        None => out.push_str(", nothing received since the port was opened"),
+    }
+    match &screen.keyboard {
+        Some(holder) => {
+            let _ = write!(out, ", {}", holder.describe());
+        }
+        None => out.push_str(", keyboard free"),
+    }
+    if screen.alternate_screen {
+        out.push_str(", full-screen program");
+    }
+    out.push_str("]\n");
+    for line in &screen.history {
+        let _ = writeln!(out, "   ^ {line}");
+    }
+    let used = screen
+        .lines
+        .iter()
+        .rposition(|line| !line.is_empty())
+        .map_or(0, |i| i + 1)
+        .max(usize::from(screen.cursor.row) + 1)
+        .min(screen.lines.len());
+    for (i, line) in screen.lines.iter().take(used).enumerate() {
+        let _ = writeln!(out, "{:>3}| {line}", i + 1);
+    }
+    if used < screen.lines.len() {
+        let _ = writeln!(out, "[{} empty rows below]", screen.lines.len() - used);
+    }
+    if styles && let Some(rows) = &screen.styles {
+        out.push_str("[styles per row, JSON]\n");
+        out.push_str(&serde_json::to_string(rows).unwrap_or_default());
+        out.push('\n');
+    }
+    out.pop();
+    out
+}
+
 fn render_lines(page: &LinesPage, timestamps: bool) -> String {
     use std::fmt::Write as _;
 

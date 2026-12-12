@@ -238,6 +238,9 @@ pub struct PortConfig {
     pub reconnect_max_backoff_ms: u64,
     /// Maximum lines to keep in buffer (0 = unlimited).
     pub max_buffer_lines: u64,
+    /// The terminal the daemon keeps for this port: its size, scrollback and
+    /// the raw bytes kept to rebuild it.
+    pub terminal: crate::terminal::TerminalConfig,
 }
 
 impl PortConfig {
@@ -350,6 +353,7 @@ impl Default for PortConfig {
             reconnect_interval_ms: 1000,
             reconnect_max_backoff_ms: 30_000,
             max_buffer_lines: 0,
+            terminal: crate::terminal::TerminalConfig::default(),
         }
     }
 }

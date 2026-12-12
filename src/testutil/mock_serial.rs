@@ -82,6 +82,15 @@ impl MockSerialControl {
         self.disconnected.store(false, Ordering::SeqCst);
     }
 
+    /// A transmit line for the mock, for a port whose reader already owns
+    /// the mock itself. What it is given shows up in [`Self::drain_written`].
+    #[must_use]
+    pub fn writer(&self) -> MockWriter {
+        MockWriter {
+            written: Arc::clone(&self.written),
+        }
+    }
+
     /// Check if currently in disconnected state.
     #[must_use]
     pub fn is_disconnected(&self) -> bool {
@@ -156,6 +165,37 @@ impl AsyncWrite for MockSerial {
         if let Ok(mut written) = this.written.try_lock() {
             written.extend_from_slice(buf);
         }
+        Poll::Ready(Ok(buf.len()))
+    }
+
+    fn poll_flush(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+
+    fn poll_shutdown(self: Pin<&mut Self>, _cx: &mut Context<'_>) -> Poll<io::Result<()>> {
+        Poll::Ready(Ok(()))
+    }
+}
+
+/// The transmit line of a mock, apart from its receive line.
+pub struct MockWriter {
+    written: Arc<Mutex<Vec<u8>>>,
+}
+
+impl AsyncWrite for MockWriter {
+    fn poll_write(
+        self: Pin<&mut Self>,
+        cx: &mut Context<'_>,
+        buf: &[u8],
+    ) -> Poll<io::Result<usize>> {
+        // A test that is reading what was written holds the lock for a
+        // moment; waking at once retries rather than failing the write.
+        let Ok(mut written) = self.written.try_lock() else {
+            cx.waker().wake_by_ref();
+            return Poll::Pending;
+        };
+        written.extend_from_slice(buf);
+        drop(written);
         Poll::Ready(Ok(buf.len()))
     }
 

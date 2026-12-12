@@ -102,6 +102,10 @@ pub enum Capability {
     AgentSkillOffer,
     /// Say when the daemon is another build than the surface (#115).
     BuildMismatchNotice,
+    /// Show the terminal screen the daemon keeps and type into it key by key.
+    TerminalView,
+    /// Show who holds the terminal keyboard, take it over and let it go.
+    TerminalKeyboard,
 }
 
 impl Capability {
@@ -135,6 +139,8 @@ impl Capability {
         Self::QuitAsksAboutDaemon,
         Self::AgentSkillOffer,
         Self::BuildMismatchNotice,
+        Self::TerminalView,
+        Self::TerminalKeyboard,
     ];
 }
 
@@ -176,6 +182,8 @@ pub const GUI: &[(Capability, &str)] = &[
     (Capability::QuitAsksAboutDaemon, "fn render_quit_question"),
     (Capability::AgentSkillOffer, "fn render_skill_offer"),
     (Capability::BuildMismatchNotice, "other daemon build"),
+    (Capability::TerminalView, "fn render_terminal("),
+    (Capability::TerminalKeyboard, "\"Take keyboard\""),
 ];
 
 /// What the terminal interface offers, with the same kind of proof.
@@ -212,6 +220,8 @@ pub const TUI: &[(Capability, &str)] = &[
         Capability::BuildMismatchNotice,
         "other build, see devserial daemon --status",
     ),
+    (Capability::TerminalView, "fn render_terminal_screen"),
+    (Capability::TerminalKeyboard, "t take keyboard"),
 ];
 
 /// Capabilities the terminal interface does not have yet, and why.
