@@ -1439,7 +1439,7 @@ fn render_screen(screen: &crate::terminal::TermScreen, styles: bool) -> String {
         Some(ms) => {
             let _ = write!(out, ", quiet {ms} ms");
         }
-        None => out.push_str(", no output yet"),
+        None => out.push_str(", nothing received since the port was opened"),
     }
     match &screen.keyboard {
         Some(holder) => {
