@@ -666,7 +666,8 @@ pub struct TermScreen {
     pub styles: Option<Vec<Vec<TermSpan>>>,
     /// Counts every change to the screen; pass it back to wait for the next.
     pub generation: u64,
-    /// Milliseconds since the device last sent anything, if it has.
+    /// Milliseconds since the device last sent anything, if it has since the
+    /// port was opened. A screen rebuilt from the raw log does not count.
     pub quiet_ms: Option<u64>,
     /// Whether a full-screen program switched to the alternate screen.
     #[serde(default)]

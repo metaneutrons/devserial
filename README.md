@@ -360,7 +360,8 @@ raw_log_bytes = 16777216      # raw bytes kept to rebuild the screen
 ```
 
 The size can also be changed while the port is open (`serial_term_resize`,
-`PUT /v1/ports/{port}/terminal/size`).
+`PUT /v1/ports/{port}/terminal/size`). Such a change lasts until the port is
+closed: when it is opened again, the screen starts with the configured size.
 
 I chose the `vt100` crate for the emulator. It is a parser and a screen model
 and nothing else. `alacritty_terminal` is the more complete emulator, but it

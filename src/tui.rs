@@ -2492,6 +2492,41 @@ fn render_status_bar(
         state.line_ending.label(),
         state.shown().len(),
     );
+    render_bar(frame, state, area, status);
+}
+
+/// The bar above the terminal screen.
+///
+/// Who holds the keyboard decides whether a key reaches the device, so it
+/// comes right after the link state, where a narrow window still shows it.
+/// The line count and the line ending say nothing about the screen and are
+/// left out.
+fn render_terminal_status_bar(
+    frame: &mut Frame,
+    state: &AppState,
+    area: ratatui::layout::Rect,
+    status_text: &str,
+    keyboard: &str,
+) {
+    let status = terminal_status_text(state, status_text, keyboard);
+    render_bar(frame, state, area, status);
+}
+
+fn terminal_status_text(state: &AppState, status_text: &str, keyboard: &str) -> String {
+    // `status_text` is either empty or " [message] | ", made for the end of
+    // the line bar; here it is the last field.
+    let message = status_text
+        .strip_suffix(" | ")
+        .map_or_else(String::new, |msg| format!(" |{msg}"));
+    format!(
+        " {} | {} | {keyboard} | {} | View: terminal{message}",
+        state.port_name,
+        link_label(state),
+        state.config.framing_summary(),
+    )
+}
+
+fn render_bar(frame: &mut Frame, state: &AppState, area: ratatui::layout::Rect, status: String) {
     let bar = if state.link_is_down() {
         Style::default().bg(Color::Red)
     } else {
@@ -2533,7 +2568,7 @@ fn render(frame: &mut Frame, state: &AppState) {
             .terminal
             .as_ref()
             .map_or_else(String::new, |link| link.keyboard_label());
-        render_status_bar(frame, state, chunks[0], view, &status_text, &keyboard);
+        render_terminal_status_bar(frame, state, chunks[0], &status_text, &keyboard);
         render_terminal_screen(frame, state, chunks[1]);
         render_prompt(frame, state, chunks[2]);
         return;
@@ -4511,6 +4546,24 @@ mod terminal_view_tests {
             term_input(plain(KeyCode::Char('ä'))),
             Some(TermInput::Text(text)) if text == "ä"
         ));
+    }
+
+    #[test]
+    fn the_terminal_bar_names_the_keyboard_holder_before_the_long_fields() {
+        let state = AppState::new("/dev/cu.usbserial-A50285BI", &PortConfig::default());
+        let bar = terminal_status_text(&state, "", "keyboard: yours");
+        let holder = bar.find("keyboard: yours").expect("the holder is shown");
+        assert!(holder < bar.find("View: terminal").expect("the view is named"));
+        // Port, link state and holder fit into an 80-column terminal.
+        assert!(holder + "keyboard: yours".len() <= 80, "{bar}");
+        assert!(!bar.contains("Lines:"));
+        assert!(bar.ends_with("View: terminal"));
+
+        let with_message = terminal_status_text(&state, " [Keyboard taken] | ", "keyboard: yours");
+        assert!(
+            with_message.ends_with("View: terminal | [Keyboard taken]"),
+            "{with_message}"
+        );
     }
 
     #[test]
