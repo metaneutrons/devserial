@@ -448,6 +448,10 @@ pub fn spawn_monitor(
 /// # Errors
 /// Returns an error if the database cannot be opened or the window fails.
 pub fn run_monitor(port_name: &str, db_path: &Path, port_info: &str) -> Result<(), String> {
+    // A person is in front of the window, so a keychain dialog can be
+    // answered: the window may read a devserial key kept there.
+    #[cfg(feature = "ssh")]
+    crate::ssh::keys::set_interactive();
     let request = OpenPortRequest {
         port_name: port_name.to_string(),
         db_path: db_path.to_path_buf(),
@@ -509,6 +513,8 @@ pub fn run_monitor_with_state(
     state: PortMonitorState,
     target: crate::standalone::DaemonTarget,
 ) -> Result<(), String> {
+    #[cfg(feature = "ssh")]
+    crate::ssh::keys::set_interactive();
     run_monitor_inner(state, target)
 }
 
@@ -739,6 +745,10 @@ fn start_socket_server(
 /// # Errors
 /// Returns an error if the window cannot be initialized.
 pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), String> {
+    // A person is in front of the window, so a keychain dialog can be
+    // answered: the window may read a devserial key kept there.
+    #[cfg(feature = "ssh")]
+    crate::ssh::keys::set_interactive();
     init_platform_app();
 
     let ctx_holder: Arc<std::sync::Mutex<Option<egui::Context>>> =

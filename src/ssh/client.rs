@@ -313,16 +313,22 @@ async fn connect(
         ));
     }
 
-    if log_in(&mut handle, options).await? {
-        return Ok(handle);
-    }
+    let unreadable = match log_in(&mut handle, options).await? {
+        LogIn::Accepted => return Ok(handle),
+        LogIn::Refused { unreadable } => unreadable,
+    };
     let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+    // An identity this surface may not read explains the refusal better
+    // than the list of keys that were tried.
+    if let Some(reason) = unreadable {
+        return Err(format!("{describe}: {reason}"));
+    }
     let own = options
         .store
-        .load()
+        .public_key()
         .ok()
         .flatten()
-        .and_then(|key| key.public_key().to_openssh().ok());
+        .and_then(|key| key.to_openssh().ok());
     let allow_hint = own.map_or_else(String::new, |line| {
         format!(", or allow this key there with `devserial remote allow \"{line}\"`")
     });
@@ -332,17 +338,33 @@ async fn connect(
     ))
 }
 
+/// How a login ended.
+enum LogIn {
+    Accepted,
+    /// No key was accepted. `unreadable` says why the devserial key was not
+    /// among them, when it could not be read here.
+    Refused {
+        unreadable: Option<String>,
+    },
+}
+
 /// Offer the keys in order until one is accepted.
-async fn log_in(handle: &mut Handle<HostCheck>, options: &ClientOptions) -> Result<bool, String> {
+async fn log_in(handle: &mut Handle<HostCheck>, options: &ClientOptions) -> Result<LogIn, String> {
     let mut offered = 0usize;
-    if let Some(key) = options.store.load()? {
-        offered += 1;
-        if offer_key(handle, LOGIN, key).await? {
-            return Ok(true);
+    let mut unreadable = None;
+    match options.store.load() {
+        Ok(Some(key)) => {
+            offered += 1;
+            if offer_key(handle, LOGIN, key).await? {
+                return Ok(LogIn::Accepted);
+            }
         }
+        Ok(None) => {}
+        // Keys from the agent or ~/.ssh may still be allowed.
+        Err(reason) => unreadable = Some(reason),
     }
     if options.agent && offer_agent(handle, &mut offered).await {
-        return Ok(true);
+        return Ok(LogIn::Accepted);
     }
     for key in options.ssh_dir.iter().flat_map(|dir| home_keys(dir)) {
         if offered >= MAX_OFFERS {
@@ -350,10 +372,10 @@ async fn log_in(handle: &mut Handle<HostCheck>, options: &ClientOptions) -> Resu
         }
         offered += 1;
         if offer_key(handle, LOGIN, key).await? {
-            return Ok(true);
+            return Ok(LogIn::Accepted);
         }
     }
-    Ok(false)
+    Ok(LogIn::Refused { unreadable })
 }
 
 /// Offer one private key.

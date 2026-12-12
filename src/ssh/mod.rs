@@ -122,7 +122,7 @@ mod tests {
     fn machine(dir: &tempfile::TempDir, name: &str) -> ClientOptions {
         let state = dir.path().join(name);
         ClientOptions {
-            store: ClientKeyStore::File(state.clone()),
+            store: ClientKeyStore::file_only(state.clone()),
             dir: state,
             agent: false,
             ssh_dir: None,

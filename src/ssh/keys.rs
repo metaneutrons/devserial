@@ -13,13 +13,10 @@
 //!   is. They are devserial's own list: an account's
 //!   `~/.ssh/authorized_keys` says who may log in, which is not the same as
 //!   who may flash a device.
-//! - The **client key** of this machine, created on first use. It lives in an
-//!   owner-only file in the data directory, as OpenSSH keeps
-//!   `~/.ssh/id_ed25519`, and in the Credential Manager on Windows. The macOS
-//!   login keychain is used only when [`ENV_KEYCHAIN`] asks for it: macOS ties
-//!   a keychain item to the binary that made it and asks again, in a dialog,
-//!   whenever another build reads it. A request from an MCP server or the
-//!   window would wait on that dialog with nobody to answer it. A client
+//! - The **client key** of this machine, created on first use: one identity
+//!   for every surface, in an owner-only file in the data directory or in the
+//!   credential store, see [`ClientKeyStore`] for which wins and who may read
+//!   the macOS keychain. A client
 //!   also offers the keys of a running SSH agent and the unencrypted keys in
 //!   `~/.ssh`, so a key that is already set up works without pairing.
 
@@ -40,10 +37,11 @@ const CLIENT_KEY_FILE: &str = "client_ed25519_key";
 /// File of the daemons this client knows, by host and port.
 const KNOWN_HOSTS_FILE: &str = "known_hosts";
 
-/// Set to `1` to keep the client key in the macOS login keychain.
+/// Set to `1` to let the CLI, the MCP server and the HTTP interface read the
+/// client key from the macOS login keychain, and to make a new one there.
 ///
-/// Every devserial build that reads it then has to be allowed once in a
-/// dialog, so it suits a machine where only a signed release runs.
+/// macOS may ask once per build in a dialog. The window reads the keychain
+/// without this, since somebody is there to answer.
 pub const ENV_KEYCHAIN: &str = "DEVSERIAL_SSH_KEYCHAIN";
 
 /// The SSH state of a daemon or a client below a data directory.
@@ -365,77 +363,223 @@ fn write_allowed(dir: &Path, lines: &[String]) -> Result<(), String> {
     })
 }
 
-/// Where this machine's client key is kept.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum ClientKeyStore {
-    /// The operating system's credential store, falling back to the file in
-    /// this directory where the store cannot be reached.
-    System(PathBuf),
-    /// An owner-only file in this directory.
-    File(PathBuf),
+/// Where this machine's client key is kept, and which surfaces may read it.
+///
+/// A machine has one client identity, so a key paired from the window is the
+/// key the CLI and the MCP server present, and the other way round:
+///
+/// - **The key file wins.** Where `client_ed25519_key` exists, it is the
+///   identity everywhere, and the credential store is not consulted.
+/// - **Otherwise the credential store** (login keychain, Credential Manager)
+///   holds it, and a marker file beside the key file, with the public key,
+///   says so. The marker lets every surface know where the identity is
+///   without reading the store, and gives `remote key` the public half. An
+///   entry in the store without the marker is never read.
+/// - **On macOS reading the keychain may show a dialog**: macOS ties an item
+///   to the build that made it. The window may read it, since a person is in
+///   front of it. The CLI, the MCP server and the HTTP interface read it only
+///   with [`ENV_KEYCHAIN`]. Without it they refuse with a hint rather than
+///   wait on a dialog nobody answers, or make a second identity.
+/// - **A new key** goes to the store where [`ENV_KEYCHAIN`] asks for it on
+///   macOS, and always on Windows, whose Credential Manager does not ask.
+///   Everywhere else it goes to the file.
+#[derive(Debug, Clone)]
+pub struct ClientKeyStore {
+    dir: PathBuf,
+    keychain: Keychain,
+    backend: Backend,
 }
 
+/// What a surface may do with the credential store.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Keychain {
+    /// Never touch it.
+    Off,
+    /// Read the identity from it when it lives there; new keys go to the file.
+    Read,
+    /// Read it, and keep a new key there.
+    Use,
+}
+
+#[derive(Debug, Clone)]
+enum Backend {
+    Os,
+    #[cfg(test)]
+    Memory(std::sync::Arc<std::sync::Mutex<Option<String>>>),
+}
+
+/// The window sets this, so the keychain may be read from it.
+static INTERACTIVE: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Mark this process as one with a person in front of it (the window), where
+/// a keychain dialog can be answered.
+pub fn set_interactive() {
+    INTERACTIVE.store(true, std::sync::atomic::Ordering::Relaxed);
+}
+
+/// File beside the key file that says the identity lives in the store.
+const STORE_MARKER_FILE: &str = "client_ed25519_key.in-store.pub";
+
 impl ClientKeyStore {
-    /// The store for this platform, with the file fallback in `dir`: the
-    /// Credential Manager on Windows, the file elsewhere, and the login
-    /// keychain on macOS only when [`ENV_KEYCHAIN`] is `1`.
+    /// The store for this process: on Windows the Credential Manager, on
+    /// macOS the keychain only with [`ENV_KEYCHAIN`] or, for reading, from
+    /// the window, and the file everywhere else.
     #[must_use]
     pub fn for_platform(dir: PathBuf) -> Self {
-        let keychain = cfg!(target_os = "macos")
-            && std::env::var(ENV_KEYCHAIN).is_ok_and(|value| value.trim() == "1");
-        if cfg!(windows) || keychain {
-            Self::System(dir)
+        let opted_in = std::env::var(ENV_KEYCHAIN).is_ok_and(|value| value.trim() == "1");
+        let keychain = if cfg!(windows) || (cfg!(target_os = "macos") && opted_in) {
+            Keychain::Use
+        } else if cfg!(target_os = "macos")
+            && INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
+        {
+            Keychain::Read
         } else {
-            Self::File(dir)
+            Keychain::Off
+        };
+        Self::new(dir, keychain)
+    }
+
+    /// A store with the key file in `dir` and the given use of the system's
+    /// credential store.
+    #[must_use]
+    pub const fn new(dir: PathBuf, keychain: Keychain) -> Self {
+        Self {
+            dir,
+            keychain,
+            backend: Backend::Os,
         }
     }
 
-    /// Where the key is, for messages.
+    /// Only the key file in `dir`.
     #[must_use]
-    pub fn describe(&self) -> String {
-        match self {
-            Self::System(_) if cfg!(target_os = "macos") => "the login keychain".to_string(),
-            Self::System(_) => "the Credential Manager".to_string(),
-            Self::File(dir) => dir.join(CLIENT_KEY_FILE).display().to_string(),
-        }
+    pub const fn file_only(dir: PathBuf) -> Self {
+        Self::new(dir, Keychain::Off)
     }
 
-    /// Where the key actually is: the credential store when it holds it,
-    /// the file otherwise, since the store falls back to the file when it
-    /// cannot be reached.
-    #[must_use]
-    pub fn location(&self) -> String {
-        match self {
-            Self::System(_) if matches!(system_store::load(), Ok(Some(_))) => self.describe(),
-            Self::System(_) | Self::File(_) => self.file().display().to_string(),
+    #[cfg(test)]
+    fn with_memory(
+        dir: PathBuf,
+        keychain: Keychain,
+    ) -> (Self, std::sync::Arc<std::sync::Mutex<Option<String>>>) {
+        let memory = std::sync::Arc::default();
+        let store = Self {
+            dir,
+            keychain,
+            backend: Backend::Memory(std::sync::Arc::clone(&memory)),
+        };
+        (store, memory)
+    }
+
+    const fn store_name() -> &'static str {
+        if cfg!(windows) {
+            "the Credential Manager"
+        } else {
+            "the login keychain"
         }
     }
 
     fn file(&self) -> PathBuf {
-        match self {
-            Self::System(dir) | Self::File(dir) => dir.join(CLIENT_KEY_FILE),
+        self.dir.join(CLIENT_KEY_FILE)
+    }
+
+    fn marker(&self) -> PathBuf {
+        self.dir.join(STORE_MARKER_FILE)
+    }
+
+    fn store_load(&self) -> Result<Option<String>, String> {
+        match &self.backend {
+            Backend::Os => system_store::load(),
+            #[cfg(test)]
+            Backend::Memory(memory) => Ok(memory.lock().expect("memory").clone()),
+        }
+    }
+
+    fn store_save(&self, text: &str) -> Result<(), String> {
+        match &self.backend {
+            Backend::Os => system_store::store(text),
+            #[cfg(test)]
+            Backend::Memory(memory) => {
+                *memory.lock().expect("memory") = Some(text.to_string());
+                Ok(())
+            }
+        }
+    }
+
+    /// Record that the identity lives in the store, with its public key.
+    fn mark(&self, key: &PrivateKey) -> Result<(), String> {
+        let line = key
+            .public_key()
+            .to_openssh()
+            .map_err(|e| format!("cannot encode a key: {e}"))?;
+        crate::paths::create_private_dir(&self.dir)
+            .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        std::fs::write(self.marker(), format!("{line}\n"))
+            .map_err(|e| format!("cannot write {}: {e}", self.marker().display()))
+    }
+
+    /// Where the identity is, for messages: the key file, the store, or the
+    /// key file it would be created in.
+    #[must_use]
+    pub fn location(&self) -> String {
+        if !self.file().exists() && self.marker().exists() {
+            Self::store_name().to_string()
+        } else {
+            self.file().display().to_string()
+        }
+    }
+
+    /// The public half of the identity, read without the credential store.
+    ///
+    /// # Errors
+    /// Returns a readable reason when a stored key cannot be read.
+    pub fn public_key(&self) -> Result<Option<PublicKey>, String> {
+        if let Some(key) = read_private(&self.file())? {
+            return Ok(Some(key.public_key().clone()));
+        }
+        match std::fs::read_to_string(self.marker()) {
+            Ok(text) => PublicKey::from_openssh(text.trim())
+                .map(Some)
+                .map_err(|e| format!("{} is unusable: {e}", self.marker().display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(format!("cannot read {}: {e}", self.marker().display())),
         }
     }
 
     /// The client key, `None` if this machine has none yet.
     ///
     /// # Errors
-    /// Returns a readable reason when a stored key cannot be read.
+    /// Returns a readable reason when a stored key cannot be read, or when
+    /// it lives in the store and this surface may not read it.
     pub fn load(&self) -> Result<Option<PrivateKey>, String> {
-        if matches!(self, Self::System(_)) {
-            match system_store::load() {
-                Ok(Some(text)) => {
-                    return PrivateKey::from_openssh(text.as_bytes())
-                        .map(Some)
-                        .map_err(|e| format!("the key in {} is unusable: {e}", self.describe()));
-                }
-                Ok(None) => {}
-                Err(e) => {
-                    tracing::debug!(error = %e, "credential store unavailable, using the file");
-                }
-            }
+        if let Some(key) = read_private(&self.file())? {
+            return Ok(Some(key));
         }
-        read_private(&self.file())
+        // The store counts only where devserial put the key and said so: an
+        // entry without the marker is not read, so nothing stray is adopted.
+        if !self.marker().exists() {
+            return Ok(None);
+        }
+        if self.keychain == Keychain::Off {
+            return Err(format!(
+                "this machine's devserial key is in {}, which only the window reads \
+                 on its own. Set {ENV_KEYCHAIN}=1 to use it here (macOS may ask once \
+                 per build), or move the key to a file with \
+                 `{ENV_KEYCHAIN}=1 devserial remote key --to-file`.",
+                Self::store_name()
+            ));
+        }
+        match self.store_load() {
+            Ok(Some(text)) => PrivateKey::from_openssh(text.as_bytes())
+                .map(Some)
+                .map_err(|e| format!("the key in {} is unusable: {e}", Self::store_name())),
+            Ok(None) => Err(format!(
+                "{} names a key in {} that is not there any more. Remove the file to \
+                 make a new key, and pair again.",
+                self.marker().display(),
+                Self::store_name()
+            )),
+            Err(e) => Err(format!("cannot read {}: {e}", Self::store_name())),
+        }
     }
 
     /// The client key, created if this machine has none yet.
@@ -446,21 +590,17 @@ impl ClientKeyStore {
         if let Some(key) = self.load()? {
             return Ok(key);
         }
-        // The short name only: the comment travels to every daemon that
-        // allows the key, and the domain says nothing those need.
-        let host = gethostname::gethostname().to_string_lossy().into_owned();
-        let short = host.split('.').next().unwrap_or_default();
-        let comment = format!(
-            "devserial@{}",
-            if short.is_empty() { "client" } else { short }
-        );
-        if matches!(self, Self::System(_)) {
+        let comment = client_comment();
+        if self.keychain == Keychain::Use {
             let key = generate(&comment)?;
             let text = key
                 .to_openssh(LineEnding::LF)
                 .map_err(|e| format!("cannot encode a new key: {e}"))?;
-            match system_store::store(&text) {
-                Ok(()) => return Ok(key),
+            match self.store_save(&text) {
+                Ok(()) => {
+                    self.mark(&key)?;
+                    return Ok(key);
+                }
                 Err(e) => tracing::warn!(
                     error = %e,
                     file = %self.file().display(),
@@ -470,6 +610,50 @@ impl ClientKeyStore {
         }
         load_or_create_file(&self.file(), &comment)
     }
+
+    /// Move an identity kept in the store into the key file, so every
+    /// surface reads it without the store. The store's copy stays.
+    ///
+    /// # Errors
+    /// Returns a readable reason when there is no key in the store, this
+    /// surface may not read it, or the file cannot be written.
+    pub fn move_to_file(&self) -> Result<PrivateKey, String> {
+        if let Some(key) = read_private(&self.file())? {
+            return Ok(key);
+        }
+        if self.keychain == Keychain::Off {
+            return Err(format!(
+                "reading {} needs {ENV_KEYCHAIN}=1",
+                Self::store_name()
+            ));
+        }
+        let key = self
+            .load()?
+            .ok_or_else(|| format!("{} holds no devserial key", Self::store_name()))?;
+        let text = key
+            .to_openssh(LineEnding::LF)
+            .map_err(|e| format!("cannot encode the key: {e}"))?;
+        crate::paths::create_private_dir(&self.dir)
+            .map_err(|e| format!("cannot create {}: {e}", self.dir.display()))?;
+        let mut file = create_private_file(&self.file())
+            .map_err(|e| format!("cannot create {}: {e}", self.file().display()))?;
+        file.write_all(text.as_bytes())
+            .and_then(|()| file.sync_all())
+            .map_err(|e| format!("cannot write {}: {e}", self.file().display()))?;
+        let _ = std::fs::remove_file(self.marker());
+        Ok(key)
+    }
+}
+
+/// The comment of a new client key: the short host name only, since it
+/// travels to every daemon that allows the key.
+fn client_comment() -> String {
+    let host = gethostname::gethostname().to_string_lossy().into_owned();
+    let short = host.split('.').next().unwrap_or_default();
+    format!(
+        "devserial@{}",
+        if short.is_empty() { "client" } else { short }
+    )
 }
 
 /// The operating system's credential store, where devserial has one.
@@ -607,6 +791,99 @@ mod tests {
         }
     }
 
+    fn public(store: &ClientKeyStore) -> PublicKey {
+        store.public_key().expect("read").expect("a key")
+    }
+
+    #[test]
+    fn the_window_and_the_cli_share_one_identity_made_by_the_cli() {
+        let dir = tempfile::tempdir().expect("dir");
+        // The CLI without the opt-in makes a file key.
+        let (cli, _) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Off);
+        let made = cli.load_or_create().expect("create");
+        // The window reads that file and never the keychain, even if the
+        // keychain held another key.
+        let (window, memory) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Read);
+        let other = generate("other@bench").expect("key");
+        *memory.lock().expect("memory") = Some(
+            other
+                .to_openssh(LineEnding::LF)
+                .expect("encode")
+                .to_string(),
+        );
+        let seen = window.load().expect("load").expect("a key");
+        assert_eq!(seen.public_key().key_data(), made.public_key().key_data());
+        assert_eq!(public(&window).key_data(), made.public_key().key_data());
+    }
+
+    #[test]
+    fn a_keychain_identity_is_read_by_the_window_and_refused_without_the_opt_in() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (opted_in, memory) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Use);
+        let made = opted_in.load_or_create().expect("create");
+        assert!(
+            !dir.path().join(CLIENT_KEY_FILE).exists(),
+            "the key went to a file"
+        );
+        assert_eq!(opted_in.location(), ClientKeyStore::store_name());
+
+        let window = ClientKeyStore {
+            dir: dir.path().into(),
+            keychain: Keychain::Read,
+            backend: Backend::Memory(std::sync::Arc::clone(&memory)),
+        };
+        let seen = window.load().expect("load").expect("a key");
+        assert_eq!(seen.public_key().key_data(), made.public_key().key_data());
+
+        // Without the opt-in: an error that names the way out, never a
+        // second key, and the public half still from the marker.
+        let cli = ClientKeyStore {
+            dir: dir.path().into(),
+            keychain: Keychain::Off,
+            backend: Backend::Memory(std::sync::Arc::clone(&memory)),
+        };
+        let refused = cli.load_or_create().expect_err("refused");
+        assert!(refused.contains(ENV_KEYCHAIN), "{refused}");
+        assert!(
+            !dir.path().join(CLIENT_KEY_FILE).exists(),
+            "a second identity was made"
+        );
+        assert_eq!(public(&cli).key_data(), made.public_key().key_data());
+
+        // Moved to the file, it is the same key for everybody.
+        let moved = window.move_to_file().expect("move");
+        assert_eq!(moved.public_key().key_data(), made.public_key().key_data());
+        let after = cli.load().expect("load").expect("a key");
+        assert_eq!(after.public_key().key_data(), made.public_key().key_data());
+    }
+
+    #[test]
+    fn a_stray_keychain_entry_is_not_adopted() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (window, memory) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Read);
+        let stray = generate("stray@bench").expect("key");
+        *memory.lock().expect("memory") = Some(
+            stray
+                .to_openssh(LineEnding::LF)
+                .expect("encode")
+                .to_string(),
+        );
+        assert!(window.load().expect("load").is_none());
+        let made = window.load_or_create().expect("create");
+        assert_ne!(made.public_key().key_data(), stray.public_key().key_data());
+        assert!(dir.path().join(CLIENT_KEY_FILE).exists());
+    }
+
+    #[test]
+    fn a_marker_without_its_key_is_reported_not_replaced() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (opted_in, memory) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Use);
+        opted_in.load_or_create().expect("create");
+        *memory.lock().expect("memory") = None;
+        let lost = opted_in.load_or_create().expect_err("lost");
+        assert!(lost.contains("not there any more"), "{lost}");
+    }
+
     #[test]
     fn a_bad_line_in_the_file_locks_nobody_else_out() {
         let dir = tempfile::tempdir().expect("dir");
@@ -623,7 +900,7 @@ mod tests {
     #[test]
     fn the_file_store_keeps_one_client_key() {
         let dir = tempfile::tempdir().expect("dir");
-        let store = ClientKeyStore::File(dir.path().to_path_buf());
+        let store = ClientKeyStore::file_only(dir.path().to_path_buf());
         assert!(store.load().expect("load").is_none());
         let made = store.load_or_create().expect("create");
         let again = store.load().expect("load").expect("present");

@@ -939,13 +939,27 @@ own list of allowed keys, both below the data directory in `ssh/`. A user's
 `~/.ssh` is only read, never changed. The client offers, in this order, its
 devserial key, the keys of a running SSH agent (`SSH_AUTH_SOCK`, on Windows
 the OpenSSH agent or Pageant) and the unencrypted Ed25519 and ECDSA keys in
-`~/.ssh`. Its own key is created on first use and kept in an owner-only file
-below the data directory, as OpenSSH keeps `~/.ssh/id_ed25519`, and in the
-Credential Manager on Windows. On macOS `DEVSERIAL_SSH_KEYCHAIN=1` keeps it
-in the login keychain instead; macOS then asks in a dialog whenever another
-build of devserial reads it, and a request from the MCP server or the window
-waits on that dialog, so it suits a machine that only runs signed releases.
-RSA keys are not accepted.
+`~/.ssh`. RSA keys are not accepted.
+
+A machine has one devserial key, whichever surface uses it: a key paired from
+the window is the key the CLI and the MCP server present. It is created on
+first use, as an owner-only file below the data directory (as OpenSSH keeps
+`~/.ssh/id_ed25519`), and in the Credential Manager on Windows. On macOS it
+can live in the login keychain instead:
+
+- **The key file wins.** Where it exists, it is the key, and the keychain is
+  not consulted. A file beside it (`client_ed25519_key.in-store.pub`) says
+  when the key is in the keychain instead, and carries its public half.
+- **The window reads the keychain** when the key lives there. macOS ties a
+  keychain item to the build that made it and may ask once per build; in the
+  window somebody is there to answer.
+- **The CLI, the MCP server and the HTTP interface** read the keychain only
+  with `DEVSERIAL_SSH_KEYCHAIN=1`. Without it they stop with a message rather
+  than wait on a dialog nobody answers, and never make a second key.
+- **A new key** goes to the keychain only with `DEVSERIAL_SSH_KEYCHAIN=1`.
+  `DEVSERIAL_SSH_KEYCHAIN=1 devserial remote key --to-file` moves a key from
+  the keychain into the file, after which every surface reads it without the
+  keychain and without pairing again.
 
 The two ways are chosen per target and never stand in for each other:
 `--remote host` is the machine's `ssh`, `--remote devserial://host` the
@@ -1216,7 +1230,7 @@ Three environment variables override the defaults without a configuration file. 
 | `DEVSERIAL_SOCKET` | the IPC endpoint |
 | `DEVSERIAL_CONFIG` | the configuration file |
 | `DEVSERIAL_NO_VERSION_WARNING` | set to `1` to silence the warning about a daemon of another build |
-| `DEVSERIAL_SSH_KEYCHAIN` | set to `1` on macOS to keep the client key of `devserial://` targets in the login keychain instead of a file |
+| `DEVSERIAL_SSH_KEYCHAIN` | set to `1` on macOS to let the CLI, the MCP server and the HTTP interface read the devserial key from the login keychain, and to create a new one there |
 
 ---
 

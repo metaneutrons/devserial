@@ -555,7 +555,13 @@ pub enum Command {
 #[derive(Subcommand, Debug, Clone)]
 pub enum RemoteAction {
     /// Print this machine's devserial key, to allow it on another machine
-    Key,
+    Key {
+        /// Move a key kept in the login keychain into the key file, where
+        /// every surface reads it without the keychain (needs
+        /// `DEVSERIAL_SSH_KEYCHAIN=1`)
+        #[arg(long)]
+        to_file: bool,
+    },
 
     /// Allow a key on this machine's SSH server
     Allow {

@@ -53,7 +53,7 @@ pub fn remote_keys(
     let config = crate::config::load_config(config_path)?;
     let dir = crate::ssh::keys::state_dir(&config.global.data_dir);
     match action {
-        RemoteAction::Key => remote_key(),
+        RemoteAction::Key { to_file } => remote_key(to_file),
         RemoteAction::Allow { key } => remote_allow(&dir, key, &config),
         RemoteAction::Revoke { key } => {
             let removed = crate::ssh::keys::revoke(&dir, &key).map_err(CliError::Message)?;
@@ -71,13 +71,26 @@ pub fn remote_keys(
 
 /// `devserial remote key`.
 #[cfg(feature = "ssh")]
-fn remote_key() -> Result<(), CliError> {
+fn remote_key(to_file: bool) -> Result<(), CliError> {
     let options = crate::ssh::client::ClientOptions::for_user();
-    let key = options.store.load_or_create().map_err(CliError::Message)?;
-    let line = key
-        .public_key()
-        .to_openssh()
-        .map_err(|e| CliError::msg(e.to_string()))?;
+    let store = &options.store;
+    // The public half is printed without reading the keychain where it can.
+    let key = if to_file {
+        store
+            .move_to_file()
+            .map_err(CliError::Message)?
+            .public_key()
+            .clone()
+    } else if let Some(key) = store.public_key().map_err(CliError::Message)? {
+        key
+    } else {
+        store
+            .load_or_create()
+            .map_err(CliError::Message)?
+            .public_key()
+            .clone()
+    };
+    let line = key.to_openssh().map_err(|e| CliError::msg(e.to_string()))?;
     println!("{line}");
     eprintln!(
         "Kept in {}. On the other machine: devserial remote allow \"{line}\"",
