@@ -13,10 +13,13 @@
 //!   is. They are devserial's own list: an account's
 //!   `~/.ssh/authorized_keys` says who may log in, which is not the same as
 //!   who may flash a device.
-//! - The **client key** of this machine, created on first use. It lives in
-//!   the operating system's credential store where there is one (the login
-//!   keychain on macOS, the Credential Manager on Windows) and in an
-//!   owner-only file otherwise, as OpenSSH keeps `~/.ssh/id_ed25519`. A client
+//! - The **client key** of this machine, created on first use. It lives in an
+//!   owner-only file in the data directory, as OpenSSH keeps
+//!   `~/.ssh/id_ed25519`, and in the Credential Manager on Windows. The macOS
+//!   login keychain is used only when [`ENV_KEYCHAIN`] asks for it: macOS ties
+//!   a keychain item to the binary that made it and asks again, in a dialog,
+//!   whenever another build reads it. A request from an MCP server or the
+//!   window would wait on that dialog with nobody to answer it. A client
 //!   also offers the keys of a running SSH agent and the unencrypted keys in
 //!   `~/.ssh`, so a key that is already set up works without pairing.
 
@@ -36,6 +39,12 @@ const ALLOWED_LOCK_FILE: &str = "authorized_keys.lock";
 const CLIENT_KEY_FILE: &str = "client_ed25519_key";
 /// File of the daemons this client knows, by host and port.
 const KNOWN_HOSTS_FILE: &str = "known_hosts";
+
+/// Set to `1` to keep the client key in the macOS login keychain.
+///
+/// Every devserial build that reads it then has to be allowed once in a
+/// dialog, so it suits a machine where only a signed release runs.
+pub const ENV_KEYCHAIN: &str = "DEVSERIAL_SSH_KEYCHAIN";
 
 /// The SSH state of a daemon or a client below a data directory.
 #[must_use]
@@ -367,10 +376,14 @@ pub enum ClientKeyStore {
 }
 
 impl ClientKeyStore {
-    /// The store for this platform, with the file fallback in `dir`.
+    /// The store for this platform, with the file fallback in `dir`: the
+    /// Credential Manager on Windows, the file elsewhere, and the login
+    /// keychain on macOS only when [`ENV_KEYCHAIN`] is `1`.
     #[must_use]
-    pub const fn for_platform(dir: PathBuf) -> Self {
-        if cfg!(any(target_os = "macos", windows)) {
+    pub fn for_platform(dir: PathBuf) -> Self {
+        let keychain = cfg!(target_os = "macos")
+            && std::env::var(ENV_KEYCHAIN).is_ok_and(|value| value.trim() == "1");
+        if cfg!(windows) || keychain {
             Self::System(dir)
         } else {
             Self::File(dir)

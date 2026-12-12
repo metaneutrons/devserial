@@ -939,9 +939,13 @@ own list of allowed keys, both below the data directory in `ssh/`. A user's
 `~/.ssh` is only read, never changed. The client offers, in this order, its
 devserial key, the keys of a running SSH agent (`SSH_AUTH_SOCK`, on Windows
 the OpenSSH agent or Pageant) and the unencrypted Ed25519 and ECDSA keys in
-`~/.ssh`. Its own key is created on first use and kept in the login keychain
-on macOS, in the Credential Manager on Windows, and in an owner-only file on
-Linux. RSA keys are not accepted.
+`~/.ssh`. Its own key is created on first use and kept in an owner-only file
+below the data directory, as OpenSSH keeps `~/.ssh/id_ed25519`, and in the
+Credential Manager on Windows. On macOS `DEVSERIAL_SSH_KEYCHAIN=1` keeps it
+in the login keychain instead; macOS then asks in a dialog whenever another
+build of devserial reads it, and a request from the MCP server or the window
+waits on that dialog, so it suits a machine that only runs signed releases.
+RSA keys are not accepted.
 
 The two ways are chosen per target and never stand in for each other:
 `--remote host` is the machine's `ssh`, `--remote devserial://host` the
@@ -1212,6 +1216,7 @@ Three environment variables override the defaults without a configuration file. 
 | `DEVSERIAL_SOCKET` | the IPC endpoint |
 | `DEVSERIAL_CONFIG` | the configuration file |
 | `DEVSERIAL_NO_VERSION_WARNING` | set to `1` to silence the warning about a daemon of another build |
+| `DEVSERIAL_SSH_KEYCHAIN` | set to `1` on macOS to keep the client key of `devserial://` targets in the login keychain instead of a file |
 
 ---
 
@@ -1226,7 +1231,7 @@ Three environment variables override the defaults without a configuration file. 
 | IPC endpoint, Linux | `$XDG_RUNTIME_DIR/devserial/devserial.sock`, otherwise under `~/.local/state` |
 | IPC endpoint, Windows | `\\.\pipe\devserial` |
 | Window socket, so a second invocation opens a window in the running instance | `gui.sock` beside the IPC endpoint, `\\.\pipe\devserial-gui` on Windows |
-| SSH state: host key, allowed keys, pending invitations, `known_hosts`, the client key on Linux | `<data_dir>/ssh/` |
+| SSH state: host key, allowed keys, pending invitations, `known_hosts`, the client key (except on Windows) | `<data_dir>/ssh/` |
 
 The databases are ordinary SQLite files in WAL mode. Nothing stops you from querying them directly while devserial is running.
 
