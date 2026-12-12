@@ -231,6 +231,8 @@ Every device is offered once. On macOS a port exists twice in `/dev`, as a callo
 
 **Live controls.** Reset, Bootloader and USB Bootloader macros (the last is the native USB Serial/JTAG sequence of chips such as the ESP32-P4), a BREAK pulse, DTR and RTS buttons with an indicator beside each (a filled dot when the window asserted the line, a ring when it released it, a dash when it does not know, as after a macro or when the port was opened again; the level of an output line cannot be read back), timestamp, hex and color views, pause and auto-follow, clearing the view without touching the capture (Clear > Clear display), and emptying the stored capture (Clear > Clear capture…, also in the context menu of the buffer), which asks first, shows how many lines it would delete and offers a copy in the archive folder (on by default), deleting the lines above or below a line (right-click it: Delete Lines Above… and Delete Lines Below…, with the same question, the count and the copy; the line itself stays, and a deletion below a line stops at the last line the window had seen, so lines that arrived meanwhile are not taken), and a filter bar that takes a substring or, written as `/pattern/`, a regular expression.
 
+**Terminal view.** The `Terminal` checkbox in the toolbar swaps the lines for the screen the daemon keeps for the port (see "The terminal view"). Click the screen and every key goes to the device, `Ctrl` combinations, arrows and function keys included; click outside it to stop. The bar below names who holds the keyboard and has *Take keyboard* and *Let go*. Off macOS, `Ctrl+C`, `Ctrl+X`, `Ctrl+K` and `Ctrl+E` go to the device while the screen has the focus, and `Ctrl+V` pastes. Leaving the view lets go of the keyboard.
+
 **Runtime reconfiguration.** Baud rate, framing and flow control can be changed while the session is open, without losing the buffer. The change is recorded as a marker line in the capture.
 
 **Transfers and export.** File transfer over ZMODEM, YMODEM and XMODEM from a dialog, and export of the whole database, the visible buffer or a line range to TXT, CSV or JSONL, either to a file or to the clipboard.
@@ -289,6 +291,7 @@ devserial tui /dev/ttyUSB0 --baud 115200
 | `Ctrl+T` | Show or hide timestamps |
 | `Ctrl+H` | Switch between text and hex dump |
 | `Ctrl+O` | Interpret terminal control codes (on by default) or show them as received, spelled out as `\x1b` |
+| `Ctrl+]` | Terminal view: the screen the daemon keeps for the port, and every key goes to the device, as in picocom. In there `Ctrl+]` is the one key that stays here: followed by `q` (or any other key) it returns to the lines, by `t` it takes the keyboard over, by `r` it lets go, and by `Ctrl+]` again it sends that key itself. Leaving the view lets go of the keyboard; the status bar names who holds it |
 | `Ctrl+P` / `Ctrl+N` | Previous and next line of the send history |
 | `↑` `↓` `PgUp` `PgDn` `End` | Scroll, `End` returns to auto-follow |
 | `Enter` | Send the typed line with the selected line ending (CR by default, what a terminal sends; a login prompt reads the LF of CRLF as a second Enter). On an empty line it sends the line ending alone |
@@ -304,6 +307,66 @@ The status bar shows the active view and the keys. Timestamps and the hex dump w
 **The two monitors offer the same set.** Everything the window can do with a port, the terminal can do too. That is not a promise anybody keeps by hand: `src/surface.rs` names each capability once, both surfaces declare which ones they carry, and a test fails as soon as the two lists differ. Anything the window gains without the terminal has to be written into a ledger with a reason, and the ledger is currently empty. Interface scale is not in the list, because the size of a terminal belongs to the terminal.
 
 The terminal is restored even if the program is killed or panics.
+
+---
+
+## The terminal view
+
+The capture is a log of lines. A console that redraws its screen, such as a
+menu, a pager, `vi` on the device or a progress bar, makes little sense as
+lines. For those I keep a second picture of each port in the daemon: a
+headless VT100/xterm emulator that receives every byte the port receives and
+holds the screen as a terminal would show it, with colours, the cursor and
+scrollback. The two monitors, MCP and HTTP all look at that one screen.
+
+**Questions from the device are answered.** A program that asks where the
+cursor is (`ESC [ 6 n`), what kind of terminal it talks to (`ESC [ c`,
+`ESC [ > c`), whether it is all right (`ESC [ 5 n`) or how large the screen is
+(`ESC [ 18 t`) gets its answer from the daemon, whether or not anybody looks
+at the screen. That is what keeps `resize` or a shell that probes the cursor
+from hanging.
+
+**The screen survives a restart.** Next to the lines, the capture keeps the
+raw bytes as received, in chunks with the time they arrived. When the daemon
+opens the port again, it feeds the last megabyte of them through the emulator
+before the first new byte, without answering the questions in them a second
+time. The raw log is trimmed to 16 MiB by default, oldest first; emptying the
+capture or deleting lines takes the matching raw bytes with it.
+
+**One keyboard.** Keys typed into the terminal go to the device at once, one
+request per batch, in order. So that a person and an agent do not type over
+each other, the first one to type holds the keyboard; anyone else is refused
+with the name of the holder until the holder lets go or has typed nothing for
+30 seconds. A client can take the keyboard over explicitly (`take`), which is
+meant for a person who wants it back, not for an agent that was refused. Both
+monitors show who holds it. `devserial write`, `serial_write` and the line
+input of the monitors are outside this rule: they send whole lines into the
+log view, not keys into the screen.
+
+**Waiting instead of sleeping.** A wait ends when a regular expression
+matches the screen (or only the cursor's row, for a prompt), when the screen
+has been quiet for a given time, or both. Each screen carries a generation that
+counts its changes; passing the one you last saw makes sure a wait or a
+snapshot is about output that came after your keys.
+
+Size, scrollback and the raw log are set per port:
+
+```toml
+[ports."/dev/ttyUSB0".terminal]
+rows = 24                     # 1 to 1000
+cols = 80                     # 1 to 1000
+scrollback = 1000             # rows kept above the screen
+raw_log_bytes = 16777216      # raw bytes kept to rebuild the screen
+```
+
+The size can also be changed while the port is open (`serial_term_resize`,
+`PUT /v1/ports/{port}/terminal/size`).
+
+I chose the `vt100` crate for the emulator. It is a parser and a screen model
+and nothing else. `alacritty_terminal` is the more complete emulator, but it
+brings its own PTY and event loop, which a serial port has no use for, and the
+`egui_term` widget is built around that loop; it cannot show a screen that
+lives in another process.
 
 ---
 
@@ -662,6 +725,11 @@ port    = 9600
 | `POST` | `/v1/ports/{port}/signals` | Set `dtr`, `rts` or both |
 | `POST` | `/v1/ports/{port}/macros/{name}` | Run a macro from the configuration |
 | `POST` | `/v1/ports/{port}/transfers` | Send or receive a file, `direction` in the body |
+| `GET` | `/v1/ports/{port}/terminal` | The terminal screen: `styles`, `history`, and `after_generation` with `wait_ms` to wait for the next change |
+| `POST` | `/v1/ports/{port}/terminal/keys` | Type into the terminal: `input` is a list of text and `{"key": "Ctrl+C"}`, with `take` and a `client` name |
+| `POST` | `/v1/ports/{port}/terminal/wait` | Wait for `pattern` (with `cursor_line`), for `quiet_ms` of quiet, or both |
+| `DELETE` | `/v1/ports/{port}/terminal/keyboard` | Let go of the keyboard; `?client=` names who lets go |
+| `PUT` | `/v1/ports/{port}/terminal/size` | Change the size of the terminal, `rows` and `cols` |
 | `GET` | `/v1/openapi.json` | The interface as OpenAPI 3.1 |
 
 With the `esp` feature, five more and the stream that follows a flash:
@@ -698,6 +766,14 @@ curl -N -H 'Last-Event-ID: 4211' \
 # Write, in text or in hex
 curl -s -H 'Content-Type: application/json' \
   -d '{"data":"AT\r\n"}' "http://127.0.0.1:9600/v1/ports/$PORT/write"
+
+# Type into the terminal, then wait for the prompt on the cursor's row
+curl -s -H 'Content-Type: application/json' \
+  -d '{"client":"ci","input":["ls",{"key":"Enter"}]}' \
+  "http://127.0.0.1:9600/v1/ports/$PORT/terminal/keys"
+curl -s -H 'Content-Type: application/json' \
+  -d '{"pattern":"\\$ $","cursor_line":true,"timeout_ms":5000}' \
+  "http://127.0.0.1:9600/v1/ports/$PORT/terminal/wait"
 curl -s -H 'Content-Type: application/json' \
   -d '{"data":"41 42","hex":true}' "http://127.0.0.1:9600/v1/ports/$PORT/write"
 
@@ -833,6 +909,11 @@ The configuration file lives at `~/Library/Application Support/Claude/claude_des
 | `serial_macro` | Run a built-in or configured macro |
 | `serial_send_file` | Send a file over ZMODEM, YMODEM or XMODEM |
 | `serial_receive_file` | Receive a file over the same protocols |
+| `serial_term_screen` | The terminal screen with its cursor and who holds the keyboard; `styles` adds colours, `history` scrollback |
+| `serial_term_keys` | Type text and named keys (`Enter`, `Ctrl+C`, `Up`, `F2`, …) into the terminal, in order |
+| `serial_term_wait` | Wait for a pattern on the screen or its cursor's row, or for quiet, and return the screen |
+| `serial_term_release` | Let go of the keyboard of the terminal |
+| `serial_term_resize` | Change the size of the terminal |
 | `serial_monitor_open` | Open a GUI window for a port the model is watching |
 | `serial_monitor_close` | Close that window |
 | `serial_esp_flash` | Flash firmware with the built-in `espflash` library |
@@ -925,6 +1006,10 @@ auto_reconnect = true
 reconnect_interval_ms = 1000
 reconnect_max_backoff_ms = 30000
 max_buffer_lines = 500000  # 0 keeps everything
+
+[ports."/dev/ttyUSB0".terminal]  # see "The terminal view"
+rows = 24
+cols = 80
 
 [macros.reset_esp32]
 description = "Hardware reset an ESP32 through DTR"

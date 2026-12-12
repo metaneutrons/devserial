@@ -41,6 +41,8 @@ pub mod standalone;
 pub mod state;
 pub mod storage;
 pub mod surface;
+#[cfg(any(feature = "monitor", feature = "tui"))]
+pub mod term_link;
 pub mod terminal;
 pub mod transport;
 #[cfg(feature = "tui")]

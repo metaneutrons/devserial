@@ -43,6 +43,30 @@ The capture outlives restarts of the device and of devserial. Narrow a read to
 what is new with `--after` or `--since`, so old output is not mistaken for a
 fresh answer.
 
+## Consoles that draw a screen
+
+Some consoles redraw a screen instead of writing lines: menus, `vi` or `top`
+on the device, a bootloader's setup screen, a progress bar. The daemon keeps
+that screen for every port, so read it and type into it with the terminal
+tools (MCP and HTTP only):
+
+1. `serial_term_screen` shows the screen with numbered rows, the cursor, the
+   generation and who holds the keyboard.
+2. `serial_term_keys` types: text as it is, and named keys such as `Enter`,
+   `Ctrl+C`, `Up`, `Escape`, `F2` or `Shift+Tab`, in one ordered list. Use the
+   `Enter` key rather than a line break in the text.
+3. `serial_term_wait` instead of sleeping: wait for a regular expression on the
+   screen, or with `cursor_line` on the cursor's row (a prompt), or for
+   `quiet_ms` without output. Pass the `generation` the keys returned as
+   `after_generation`, so the wait is about the answer and not the old screen.
+
+One client types at a time. The first to type holds the keyboard until it lets
+go (`serial_term_release`) or has typed nothing for 30 seconds. If a person
+holds it in a monitor, you are refused with their name: tell the user, and do
+not pass `take` unless the user asked you to take over. Let go when you are
+done. The line tools (`serial_write`, `devserial write`) are not bound by the
+keyboard; use them for line-based consoles and the capture.
+
 ## ESP chips
 
 `devserial flash PORT IMAGE` (`serial_esp_flash`) takes an ELF image only. A raw
