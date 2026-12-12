@@ -497,6 +497,21 @@ pub enum Command {
         yes: bool,
     },
 
+    /// List the daemons other machines announce on this network
+    ///
+    /// Only daemons whose configuration says `[discovery] advertise = true`
+    /// answer, and only on this network segment: mDNS does not cross a router
+    /// or a VLAN without a reflector. Connect to one with `--remote`; a daemon
+    /// that is not listed can be reached the same way by name.
+    Discover {
+        /// Seconds to listen for answers
+        #[arg(long, default_value_t = 3, value_parser = clap::value_parser!(u64).range(1..=60))]
+        wait: u64,
+        /// Print JSON instead of a table
+        #[arg(long)]
+        json: bool,
+    },
+
     /// Display version, author, license and repository info
     About,
 
@@ -535,8 +550,9 @@ pub fn run() -> Result<(), CliError> {
 /// terminal monitor, the daemon or the MCP server. Those keep the agent skill
 /// up to date (#124); a one-shot command does not.
 /// The commands that need the local machine itself, named for the refusal
-/// under `--remote`: running or restarting a daemon starts this binary here,
-/// and the windows read capture files from this machine's disk.
+/// under `--remote`: running or restarting a daemon starts this binary here.
+/// The window and the terminal monitor are not among them any more: they keep
+/// a local copy of a remote capture (see `mirror`).
 /// The daemon of another machine this command goes to, if any.
 ///
 /// An explicit socket names a local daemon, so it outranks the variable. A
@@ -572,13 +588,6 @@ const fn local_only(command: Option<&Command>) -> Option<&'static str> {
         } else {
             "running a daemon"
         }),
-        #[cfg(feature = "monitor")]
-        Some(Command::Gui) => Some("the window"),
-        #[cfg(feature = "monitor")]
-        Some(Command::Monitor { .. }) => Some("the monitor window"),
-        #[cfg(feature = "tui")]
-        Some(Command::Tui { .. }) => Some("the terminal monitor"),
-        None => None,
         _ => None,
     }
 }
@@ -619,6 +628,8 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
         return handlers::ipc_bridge(cli.socket, config_path);
     }
     let remote = remote_target(&cli)?;
+    #[cfg(any(feature = "monitor", feature = "tui"))]
+    let target = surface_target(&cli, remote.clone());
 
     match cli.command {
         None | Some(Command::Mcp) => {
@@ -629,7 +640,10 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             let windowed =
                 std::io::IsTerminal::is_terminal(&std::io::stdin()) || launched_from_app_bundle();
             if windowed && !matches!(cli.command, Some(Command::Mcp)) {
-                return interactive_default();
+                #[cfg(feature = "monitor")]
+                return crate::standalone::run_monitor_gui_app(target);
+                #[cfg(not(feature = "monitor"))]
+                return print_help();
             }
             mcp::run_mcp(cli.socket, remote, config_path.as_deref())
         }
@@ -694,24 +708,24 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             Ok(())
         }
 
-        #[cfg(feature = "monitor")]
-        Some(Command::Gui) => crate::standalone::run_monitor_gui_app(),
+        Some(Command::Discover { wait, json }) => {
+            let found = crate::discovery::browse(std::time::Duration::from_secs(wait))
+                .map_err(CliError::Message)?;
+            output::print_discovered(&found, json)
+        }
 
         #[cfg(feature = "monitor")]
-        Some(Command::Monitor { port, line }) => crate::standalone::run_monitor_standalone(
-            &port,
-            &line.to_port_config()?,
-            cli.socket,
-            config_path.as_deref(),
-        ),
+        Some(Command::Gui) => crate::standalone::run_monitor_gui_app(target),
+
+        #[cfg(feature = "monitor")]
+        Some(Command::Monitor { port, line }) => {
+            crate::standalone::run_monitor_standalone(&port, &line.to_port_config()?, &target)
+        }
 
         #[cfg(feature = "tui")]
-        Some(Command::Tui { port, line }) => crate::standalone::run_tui_standalone(
-            &port,
-            &line.to_port_config()?,
-            cli.socket,
-            config_path.as_deref(),
-        ),
+        Some(Command::Tui { port, line }) => {
+            crate::standalone::run_tui_standalone(&port, &line.to_port_config()?, &target)
+        }
 
         #[cfg(feature = "monitor")]
         Some(Command::MonitorSubprocess { port, db, info }) => {
@@ -726,7 +740,19 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
     }
 }
 
-/// What happens when the binary is started without arguments in a terminal.
+/// The daemon a window or the terminal monitor attaches to.
+///
+/// One function for all three commands, so `gui` cannot again be the one that
+/// forgets `--socket` and `--config` while `monitor` and `tui` pass them on.
+#[cfg(any(feature = "monitor", feature = "tui"))]
+fn surface_target(
+    cli: &Cli,
+    remote: Option<crate::remote::RemoteTarget>,
+) -> crate::standalone::DaemonTarget {
+    crate::standalone::DaemonTarget::local(cli.socket.clone(), cli.config.clone())
+        .with_remote(remote)
+}
+
 /// True when `path` is the executable of a macOS application bundle, so when it
 /// sits directly in `<name>.app/Contents/MacOS/`.
 ///
@@ -761,26 +787,70 @@ fn launched_from_app_bundle() -> bool {
         && std::env::current_exe().is_ok_and(|exe| is_app_bundle_executable(&exe))
 }
 
-fn interactive_default() -> Result<(), CliError> {
-    #[cfg(feature = "monitor")]
-    {
-        crate::standalone::run_monitor_gui_app()
-    }
-    #[cfg(not(feature = "monitor"))]
-    {
-        use clap::CommandFactory;
-        Cli::command()
-            .print_help()
-            .map_err(|e| CliError::msg(e.to_string()))?;
-        println!();
-        Ok(())
-    }
+/// What happens when the binary is started without arguments in a terminal
+/// and the window is not built in.
+#[cfg(not(feature = "monitor"))]
+fn print_help() -> Result<(), CliError> {
+    use clap::CommandFactory;
+    Cli::command()
+        .print_help()
+        .map_err(|e| CliError::msg(e.to_string()))?;
+    println!();
+    Ok(())
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
     use clap::CommandFactory;
+
+    /// `devserial gui` used to start the window on the default daemon however
+    /// it was called, while `monitor` and `tui` passed `--socket` and
+    /// `--config` on. All three now take the same target.
+    #[cfg(any(feature = "monitor", feature = "tui"))]
+    #[test]
+    fn the_surfaces_attach_to_the_daemon_the_options_name() {
+        let mut commands: Vec<&[&str]> = Vec::new();
+        #[cfg(feature = "monitor")]
+        {
+            commands.push(&["gui"]);
+            commands.push(&["monitor", "/dev/x"]);
+        }
+        #[cfg(feature = "tui")]
+        commands.push(&["tui", "/dev/x"]);
+        for command in commands {
+            let mut args = vec![
+                "devserial",
+                "--socket",
+                "/run/d.sock",
+                "--config",
+                "/etc/d.toml",
+            ];
+            args.extend_from_slice(command);
+            let cli = Cli::try_parse_from(&args).expect("parse");
+            let target = surface_target(&cli, None);
+            assert_eq!(
+                target,
+                crate::standalone::DaemonTarget::local(
+                    Some(PathBuf::from("/run/d.sock")),
+                    Some(PathBuf::from("/etc/d.toml"))
+                ),
+                "{command:?}"
+            );
+        }
+    }
+
+    /// The window and the terminal monitor work with `--remote` now, through a
+    /// local copy of the capture; running a daemon still does not.
+    #[test]
+    fn only_running_a_daemon_is_refused_under_remote() {
+        let parse = |args: &[&str]| Cli::try_parse_from(args).expect("parse");
+        #[cfg(feature = "monitor")]
+        assert!(local_only(parse(&["devserial", "gui"]).command.as_ref()).is_none());
+        #[cfg(feature = "tui")]
+        assert!(local_only(parse(&["devserial", "tui", "/dev/x"]).command.as_ref()).is_none());
+        assert!(local_only(parse(&["devserial", "daemon"]).command.as_ref()).is_some());
+    }
 
     /// The commands the README shows, as the words a shell would pass: one
     /// per `devserial ...` line in a fenced block, a trailing `\` joined with

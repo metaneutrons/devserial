@@ -14,6 +14,7 @@ pub mod cli;
 pub mod color;
 pub mod config;
 pub mod control;
+pub mod discovery;
 pub mod engine;
 #[cfg(feature = "esp")]
 pub mod esp;
@@ -24,6 +25,7 @@ pub mod hex;
 pub mod identity;
 pub mod ipc;
 pub mod lifecycle;
+pub mod mirror;
 pub mod modem;
 #[cfg(feature = "monitor")]
 pub mod monitor;

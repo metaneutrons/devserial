@@ -60,6 +60,85 @@ const OPEN_LINE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_m
 #[cfg(any(feature = "monitor", feature = "tui"))]
 const OPEN_LINE_BACKOFF_TICKS: u32 = 50;
 
+/// Which daemon a surface attaches to.
+///
+/// `devserial gui` once took none of this and always reached the default
+/// daemon, whatever `--socket` and `--config` said; carrying it as one value
+/// keeps the window, the terminal and the monitor from drifting apart again.
+#[cfg(any(feature = "monitor", feature = "tui"))]
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct DaemonTarget {
+    /// The local endpoint, or `None` for the default one.
+    pub socket: Option<std::path::PathBuf>,
+    /// The configuration file a started daemon is given.
+    pub config_path: Option<std::path::PathBuf>,
+    /// The daemon of another machine, reached over SSH.
+    pub remote: Option<crate::remote::RemoteTarget>,
+}
+
+#[cfg(any(feature = "monitor", feature = "tui"))]
+impl DaemonTarget {
+    /// The local daemon at `socket`, started with `config_path` when needed.
+    #[must_use]
+    pub const fn local(
+        socket: Option<std::path::PathBuf>,
+        config_path: Option<std::path::PathBuf>,
+    ) -> Self {
+        Self {
+            socket,
+            config_path,
+            remote: None,
+        }
+    }
+
+    /// The same target, on another machine when `remote` is given.
+    #[must_use]
+    pub fn with_remote(mut self, remote: Option<crate::remote::RemoteTarget>) -> Self {
+        self.remote = remote;
+        self
+    }
+
+    /// `ssh host` for a remote daemon, `None` for the local one.
+    #[must_use]
+    pub fn remote_label(&self) -> Option<String> {
+        self.remote
+            .as_ref()
+            .map(crate::remote::RemoteTarget::describe)
+    }
+
+    /// A client for this daemon.
+    #[must_use]
+    pub fn client(&self) -> IpcClient {
+        IpcClient::new(
+            self.socket
+                .clone()
+                .unwrap_or_else(crate::paths::default_socket_path),
+        )
+        .with_config_path(self.config_path.clone())
+        .with_remote(self.remote.clone())
+    }
+
+    /// Where this surface keeps the capture database of `port`.
+    ///
+    /// The daemon's own file for a local daemon. For a remote one, a local
+    /// copy in a directory of its own per machine, so a port of the same name
+    /// on this machine or on a third one is never mixed up with it.
+    #[must_use]
+    pub fn capture_path(&self, data_dir: &Path, port: &str) -> std::path::PathBuf {
+        self.remote.as_ref().map_or_else(
+            || crate::paths::port_db_path(data_dir, port),
+            |remote| {
+                crate::paths::port_db_path(
+                    &data_dir
+                        .join("remote")
+                        .join(crate::paths::sanitize_port_name(&remote.spec())),
+                    port,
+                )
+            },
+        )
+    }
+}
+
 /// Resolve the data directory for an attached session.
 ///
 /// Reads the same configuration the daemon reads, so both agree on where the
@@ -75,11 +154,24 @@ fn resolve_data_dir(config_path: Option<&Path>) -> std::path::PathBuf {
     }
 }
 
+/// The data directory of the running window, resolved once.
+#[cfg(feature = "monitor")]
+static GUI_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
+
+/// Resolve the window's data directory from `--config` before anything reads it.
+///
+/// Without this the window read the default configuration whatever `--config`
+/// named, so its own state went to one directory while the daemon it started
+/// wrote captures to another.
+#[cfg(feature = "monitor")]
+fn set_gui_config(config_path: Option<&Path>) {
+    let _ = GUI_DATA_DIR.set(resolve_data_dir(config_path));
+}
+
 /// Data directory for windows opened from inside a running GUI.
 #[cfg(feature = "monitor")]
 pub(crate) fn gui_data_dir() -> std::path::PathBuf {
-    static DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
-    DIR.get_or_init(|| resolve_data_dir(None)).clone()
+    GUI_DATA_DIR.get_or_init(|| resolve_data_dir(None)).clone()
 }
 
 /// Keeps the runtime and the link watch of an attached session alive.
@@ -91,6 +183,12 @@ pub struct SessionKeepalive {
     pollers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// The terminal view of the port, shared by whatever surface shows it.
     terminal: Arc<crate::term_link::TermLink>,
+    /// The local copy of a remote capture and the task keeping it current,
+    /// for a session on another machine's daemon.
+    mirror: Option<(
+        Arc<crate::mirror::CaptureMirror>,
+        tokio::task::JoinHandle<()>,
+    )>,
     /// Keeps the daemon from stopping through idleness while the session
     /// lives (#114). Released when the session ends.
     _lease: crate::ipc::LeaseKeeper,
@@ -109,6 +207,10 @@ impl SessionKeepalive {
             tokio::task::JoinHandle<()>,
         ),
         terminal: crate::term_link::TermLink,
+        mirror: Option<(
+            Arc<crate::mirror::CaptureMirror>,
+            tokio::task::JoinHandle<()>,
+        )>,
         lease: crate::ipc::LeaseKeeper,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -117,6 +219,7 @@ impl SessionKeepalive {
             open_line,
             pollers: Mutex::new(vec![link_poller, open_poller]),
             terminal: Arc::new(terminal),
+            mirror,
             _lease: lease,
         })
     }
@@ -129,6 +232,11 @@ impl SessionKeepalive {
     /// Watch on the text the port received since its last delimiter.
     pub fn open_line(&self) -> tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>> {
         self.open_line.clone()
+    }
+
+    /// The local copy of the capture, when the daemon is on another machine.
+    pub fn mirror(&self) -> Option<Arc<crate::mirror::CaptureMirror>> {
+        self.mirror.as_ref().map(|(mirror, _)| Arc::clone(mirror))
     }
 
     /// What the daemon last reported about the hardware.
@@ -173,6 +281,9 @@ impl Drop for SessionKeepalive {
         );
         for poller in pollers {
             poller.abort();
+        }
+        if let Some((_, task)) = &self.mirror {
+            task.abort();
         }
         let taken = {
             let mut guard = self
@@ -539,7 +650,7 @@ impl SignalLine {
 
 /// What a surface asks of the capture of the port it shows.
 #[cfg(any(feature = "monitor", feature = "tui"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum CaptureRequest {
     /// How much the capture holds.
     Summary,
@@ -606,7 +717,7 @@ pub fn fake_capture_control(
     let asked = Arc::new(Mutex::new(Vec::new()));
     let log = Arc::clone(&asked);
     let control: CaptureControlFn = Arc::new(move |request| {
-        log.lock().unwrap().push(request.clone());
+        log.lock().unwrap().push(request);
         if fail && request != CaptureRequest::Summary {
             return Err("the daemon refused".to_string());
         }
@@ -638,16 +749,47 @@ pub fn capture_control(
     port: &str,
     client: &Arc<IpcClient>,
     runtime: &tokio::runtime::Handle,
+    mirror: Option<Arc<crate::mirror::CaptureMirror>>,
 ) -> CaptureControlFn {
     let port = port.to_string();
     let client = Arc::clone(client);
     let runtime = runtime.clone();
-    Arc::new(move |request| match request {
+    Arc::new(move |request| {
+        let changes = matches!(
+            request,
+            CaptureRequest::Clear { .. } | CaptureRequest::Delete { dry_run: false, .. }
+        );
+        let answer = capture_request(&port, &client, &runtime, request);
+        // The surface reads its capture back right after a change. From a
+        // local copy that has to be the remote capture as it is now, not as it
+        // was a moment ago.
+        if changes
+            && answer.is_ok()
+            && let Some(mirror) = &mirror
+            && let Err(error) = runtime.block_on(mirror.resync())
+        {
+            tracing::warn!(%error, "the local copy of the capture could not be refreshed");
+        }
+        answer
+    })
+}
+
+/// Carry out one capture request against the daemon.
+#[cfg(any(feature = "monitor", feature = "tui"))]
+fn capture_request(
+    port: &str,
+    client: &Arc<IpcClient>,
+    runtime: &tokio::runtime::Handle,
+    request: CaptureRequest,
+) -> Result<CaptureAnswer, String> {
+    match request {
         CaptureRequest::Summary => {
             match ask(
-                &runtime,
-                &client,
-                RequestPayload::GetStats { port: port.clone() },
+                runtime,
+                client,
+                RequestPayload::GetStats {
+                    port: port.to_string(),
+                },
             )? {
                 ResponsePayload::Stats(stats) => Ok(CaptureAnswer::Summary {
                     lines: stats.total_lines,
@@ -658,10 +800,10 @@ pub fn capture_control(
         }
         CaptureRequest::Clear { archive } => {
             match ask(
-                &runtime,
-                &client,
+                runtime,
+                client,
                 RequestPayload::Clear {
-                    port: port.clone(),
+                    port: port.to_string(),
                     archive_current: Some(archive),
                 },
             )? {
@@ -686,10 +828,10 @@ pub fn capture_control(
                 LineSide::Below(id) => (None, Some(id)),
             };
             match ask(
-                &runtime,
-                &client,
+                runtime,
+                client,
                 RequestPayload::DeleteLines {
-                    port: port.clone(),
+                    port: port.to_string(),
                     above,
                     below,
                     through,
@@ -709,7 +851,7 @@ pub fn capture_control(
                 _ => Err("unexpected answer from the daemon".to_string()),
             }
         }
-    })
+    }
 }
 
 /// Something a surface asks the hardware to do.
@@ -892,10 +1034,15 @@ fn daemon_reconfigure(
 /// Macro names the configuration offers, for a surface that lists them.
 ///
 /// Only the terminal numbers them; the window shows Reset and Bootloader as
-/// named buttons instead.
+/// named buttons instead. For a daemon on another machine only the built-in
+/// ones: that daemon resolves a name against its own file, which this machine
+/// cannot read.
 #[cfg(feature = "tui")]
-fn macro_names(config_path: Option<&Path>) -> Vec<String> {
-    crate::config::load_config(config_path)
+fn macro_names(target: &DaemonTarget) -> Vec<String> {
+    if target.remote.is_some() {
+        return crate::config::Config::default().available_macros();
+    }
+    crate::config::load_config(target.config_path.as_deref())
         .unwrap_or_default()
         .available_macros()
 }
@@ -1000,8 +1147,7 @@ fn attach_session(
     port: &str,
     config: &PortConfig,
     data_dir: &Path,
-    socket: Option<std::path::PathBuf>,
-    config_path: Option<&Path>,
+    target: &DaemonTarget,
     kind: crate::protocol::LeaseKind,
 ) -> Result<SessionParts, String> {
     crate::paths::create_private_dir(data_dir)
@@ -1012,10 +1158,7 @@ fn attach_session(
         .build()
         .map_err(|e| format!("failed to build the async runtime: {e}"))?;
 
-    let endpoint = socket.unwrap_or_else(crate::paths::default_socket_path);
-    let client = Arc::new(
-        IpcClient::new(endpoint).with_config_path(config_path.map(std::path::Path::to_path_buf)),
-    );
+    let client = Arc::new(target.client());
     let handle = runtime.handle().clone();
 
     let state = {
@@ -1056,7 +1199,19 @@ fn attach_session(
         })?
     };
 
-    let db_path = crate::paths::port_db_path(data_dir, port);
+    let db_path = target.capture_path(data_dir, port);
+    // A remote capture is copied here before anything reads it, so a surface
+    // opens on the newest lines rather than on an empty view.
+    let mirror = if target.remote.is_some() {
+        let mirror = crate::mirror::CaptureMirror::open(&db_path, port, Arc::clone(&client))?;
+        handle
+            .block_on(mirror.pull(std::time::Duration::ZERO))
+            .map_err(|e| format!("could not read the capture of '{port}': {e}"))?;
+        let task = crate::mirror::spawn(&mirror, &handle);
+        Some((mirror, task))
+    } else {
+        None
+    };
     let storage = SqliteStorage::open(&db_path)
         .map_err(|e| format!("failed to open capture database: {e}"))?;
     let history = storage.load_send_history(500).unwrap_or_default();
@@ -1082,7 +1237,7 @@ fn attach_session(
         #[cfg(feature = "tui")]
         shared_storage,
         client,
-        keepalive: SessionKeepalive::new(runtime, link, open_line, terminal, lease),
+        keepalive: SessionKeepalive::new(runtime, link, open_line, terminal, mirror, lease),
         history,
     })
 }
@@ -1095,13 +1250,13 @@ fn attach_session(
 pub fn open_standalone_session(
     port: &str,
     config: &PortConfig,
+    target: &DaemonTarget,
 ) -> Result<crate::monitor::PortMonitorState, String> {
     let parts = attach_session(
         port,
         config,
         &gui_data_dir(),
-        None,
-        None,
+        target,
         crate::protocol::LeaseKind::Gui,
     )?;
     let runtime = parts
@@ -1117,7 +1272,7 @@ pub fn open_standalone_session(
         &parts.client,
         &parts.keepalive,
         &runtime,
-        None,
+        target,
     ))
 }
 
@@ -1138,8 +1293,9 @@ fn session_monitor(
     client: &Arc<IpcClient>,
     keepalive: &Arc<SessionKeepalive>,
     runtime: &tokio::runtime::Handle,
-    config_path: Option<&Path>,
+    target: &DaemonTarget,
 ) -> crate::monitor::PortMonitorState {
+    let config_path = target.config_path.as_deref();
     let writer = DaemonWriter {
         port: port.to_string(),
         client: Arc::clone(client),
@@ -1165,11 +1321,18 @@ fn session_monitor(
     {
         monitor.rest = Some(daemon_rest(client, runtime));
     }
-    monitor.capture = Some(capture_control(port, client, runtime));
+    monitor.capture = Some(capture_control(port, client, runtime, keepalive.mirror()));
     monitor.daemon = Some(daemon_control(client, runtime));
     monitor.on_quit =
         crate::config::load_config(config_path).map_or_default(|loaded| loaded.daemon.on_quit);
-    monitor.config_file = crate::config::writable_config_path(config_path);
+    // A setting saved here lands in this machine's file, which a daemon on
+    // another machine never reads.
+    monitor.config_file = target
+        .remote
+        .is_none()
+        .then(|| crate::config::writable_config_path(config_path))
+        .flatten();
+    monitor.remote = target.remote_label();
     monitor.build_warning = runtime.block_on(client.build_warning());
     monitor
 }
@@ -1182,21 +1345,29 @@ fn session_monitor(
 pub fn run_monitor_standalone(
     port: &str,
     config: &PortConfig,
-    socket: Option<std::path::PathBuf>,
-    config_path: Option<&Path>,
+    target: &DaemonTarget,
 ) -> Result<(), CliError> {
+    let config_path = target.config_path.as_deref();
     let data_dir = resolve_data_dir(config_path);
 
     // Hand over to an already running GUI before opening anything. The
     // receiving instance attaches to the port itself, so this process does not
-    // have to stay alive to show a window it did not create.
+    // have to stay alive to show a window it did not create. Only for the
+    // daemon that instance would reach: the request names a port, not a
+    // daemon, so a port on another machine or another socket stays here.
     let request = crate::gui_ipc::OpenPortRequest {
         port_name: port.to_string(),
         db_path: crate::paths::port_db_path(&data_dir, port),
         port_info: config.framing_summary(),
         settings: Some(config_settings(config)),
     };
-    match crate::gui_ipc::try_open_in_existing_gui(&request) {
+    let default_daemon = target.remote.is_none() && target.socket.is_none();
+    let handed_over = if default_daemon {
+        crate::gui_ipc::try_open_in_existing_gui(&request)
+    } else {
+        Ok(false)
+    };
+    match handed_over {
         Ok(true) => {
             println!("Opened {port} in the running devserial window.");
             return Ok(());
@@ -1205,26 +1376,29 @@ pub fn run_monitor_standalone(
         Err(e) => tracing::warn!(error = %e, "could not reach the running GUI instance"),
     }
 
-    let parts = attach_session(port, config, &data_dir, socket, config_path, LeaseKind::Gui)
-        .map_err(CliError::msg)?;
+    let parts =
+        attach_session(port, config, &data_dir, target, LeaseKind::Gui).map_err(CliError::msg)?;
     let runtime = parts
         .keepalive
         .handle()
         .ok_or_else(|| CliError::msg("session runtime is gone"))?;
     // A storage handle of its own rather than the session's, because the
     // session stays whole for the terminal fallback below.
-    let storage = SqliteStorage::open(&crate::paths::port_db_path(&data_dir, port))
+    let storage = SqliteStorage::open(&target.capture_path(&data_dir, port))
         .map_err(|e| CliError::msg(format!("failed to open capture database: {e}")))?;
-    let result = crate::monitor::run_monitor_with_state(session_monitor(
-        port,
-        config,
-        storage,
-        parts.history.clone(),
-        &parts.client,
-        &parts.keepalive,
-        &runtime,
-        config_path,
-    ));
+    let result = crate::monitor::run_monitor_with_state(
+        session_monitor(
+            port,
+            config,
+            storage,
+            parts.history.clone(),
+            &parts.client,
+            &parts.keepalive,
+            &runtime,
+            target,
+        ),
+        target.clone(),
+    );
 
     match result {
         Ok(()) => Ok(()),
@@ -1232,7 +1406,7 @@ pub fn run_monitor_standalone(
             #[cfg(feature = "tui")]
             {
                 eprintln!("GUI unavailable ({gui_error}), falling back to the TUI");
-                run_tui_attached(port, config, &parts, &runtime, config_path)
+                run_tui_attached(port, config, &parts, &runtime, target)
             }
             #[cfg(not(feature = "tui"))]
             Err(CliError::msg(gui_error))
@@ -1245,8 +1419,9 @@ pub fn run_monitor_standalone(
 /// # Errors
 /// Returns an error if the GUI cannot start.
 #[cfg(feature = "monitor")]
-pub fn run_monitor_gui_app() -> Result<(), CliError> {
-    crate::monitor::run_monitor_gui().map_err(CliError::msg)
+pub fn run_monitor_gui_app(target: DaemonTarget) -> Result<(), CliError> {
+    set_gui_config(target.config_path.as_deref());
+    crate::monitor::run_monitor_gui(target).map_err(CliError::msg)
 }
 
 /// Open a serial port on the daemon and show it in the terminal.
@@ -1257,18 +1432,17 @@ pub fn run_monitor_gui_app() -> Result<(), CliError> {
 pub fn run_tui_standalone(
     port: &str,
     config: &PortConfig,
-    socket: Option<std::path::PathBuf>,
-    config_path: Option<&Path>,
+    target: &DaemonTarget,
 ) -> Result<(), CliError> {
-    let data_dir = resolve_data_dir(config_path);
-    let parts = attach_session(port, config, &data_dir, socket, config_path, LeaseKind::Tui)
-        .map_err(CliError::msg)?;
+    let data_dir = resolve_data_dir(target.config_path.as_deref());
+    let parts =
+        attach_session(port, config, &data_dir, target, LeaseKind::Tui).map_err(CliError::msg)?;
     let runtime = parts
         .keepalive
         .handle()
         .ok_or_else(|| CliError::msg("session runtime is gone"))?;
 
-    run_tui_attached(port, config, &parts, &runtime, config_path)
+    run_tui_attached(port, config, &parts, &runtime, target)
 }
 
 /// Run the terminal interface against an attached session.
@@ -1281,8 +1455,9 @@ fn run_tui_attached(
     config: &PortConfig,
     parts: &SessionParts,
     runtime: &tokio::runtime::Handle,
-    config_path: Option<&Path>,
+    target: &DaemonTarget,
 ) -> Result<(), CliError> {
+    let config_path = target.config_path.as_deref();
     let writer = DaemonWriter {
         port: port.to_string(),
         client: Arc::clone(&parts.client),
@@ -1293,7 +1468,7 @@ fn run_tui_attached(
         link: parts.keepalive.link(),
         open_line: Some(parts.keepalive.open_line()),
         action: Some(daemon_action(port, &parts.client, runtime.clone())),
-        macros: macro_names(config_path),
+        macros: macro_names(target),
         toggle: Some(daemon_toggle(port, &parts.client, runtime.clone())),
         history: parts.history.clone(),
         write: Some(Box::new(writer)),
@@ -1301,17 +1476,44 @@ fn run_tui_attached(
         transfer: Some(daemon_transfer(port, &parts.client, runtime.clone())),
         #[cfg(feature = "rest")]
         rest: Some(daemon_rest(&parts.client, runtime)),
-        capture: Some(capture_control(port, &parts.client, runtime)),
+        capture: Some(capture_control(
+            port,
+            &parts.client,
+            runtime,
+            parts.keepalive.mirror(),
+        )),
         daemon: Some(daemon_control(&parts.client, runtime)),
         on_quit: crate::config::load_config(config_path)
             .map_or_default(|loaded| loaded.daemon.on_quit),
-        config_file: crate::config::writable_config_path(config_path),
+        // Saved settings would land in this machine's file, which a daemon on
+        // another machine never reads.
+        config_file: target
+            .remote
+            .is_none()
+            .then(|| crate::config::writable_config_path(config_path))
+            .flatten(),
+        remote: target.remote_label(),
         skill_offer: crate::agent_skill::Offer::for_this_user(),
         build_warning: runtime.block_on(parts.client.build_warning()),
         terminal: Some(parts.keepalive.terminal()),
     };
 
     crate::tui::run_tui(port, config, &parts.shared_storage, runtime, context)
+}
+
+#[cfg(any(feature = "monitor", feature = "tui"))]
+/// Why firmware cannot be written from here to a port on another machine.
+///
+/// The firmware dialog runs espflash in this process, against a device node of
+/// this machine. A port on another machine is out of its reach, and the
+/// daemon there can flash it itself.
+#[must_use]
+pub fn remote_flash_refusal(remote: &str) -> String {
+    let destination = remote.strip_prefix("ssh ").unwrap_or(remote);
+    format!(
+        "Flashing from here runs espflash on this machine. For a port on {remote}, run \
+         `devserial --remote {destination} flash <port> <image>` instead."
+    )
 }
 
 /// Protocol settings for a port configuration.
@@ -1447,8 +1649,7 @@ mod tests {
             FakeDaemon::PORT,
             &PortConfig::default(),
             &daemon.data_dir,
-            Some(daemon.socket.clone()),
-            None,
+            &DaemonTarget::local(Some(daemon.socket.clone()), None),
             LeaseKind::Gui,
         )
         .expect("attaching to a port the daemon already holds");
@@ -1500,8 +1701,7 @@ mod tests {
             FakeDaemon::PORT,
             &PortConfig::default(),
             &daemon.data_dir,
-            Some(daemon.socket.clone()),
-            None,
+            &DaemonTarget::local(Some(daemon.socket.clone()), None),
             LeaseKind::Gui,
         )
         .expect("attaching");
@@ -1519,7 +1719,7 @@ mod tests {
             &parts.client,
             &parts.keepalive,
             &runtime,
-            None,
+            &DaemonTarget::default(),
         );
 
         window.toggle_connection();
@@ -1547,8 +1747,7 @@ mod tests {
             FakeDaemon::PORT,
             &PortConfig::default(),
             &daemon.data_dir,
-            Some(daemon.socket.clone()),
-            None,
+            &DaemonTarget::local(Some(daemon.socket.clone()), None),
             LeaseKind::Gui,
         )
         .expect("attaching");
@@ -1561,7 +1760,7 @@ mod tests {
         storage
             .insert_lines(&[(1, "one"), (2, "two"), (3, "three")])
             .expect("lines");
-        let control = capture_control(FakeDaemon::PORT, &parts.client, &runtime);
+        let control = capture_control(FakeDaemon::PORT, &parts.client, &runtime, None);
 
         let CaptureAnswer::Summary { lines, .. } =
             control(CaptureRequest::Summary).expect("a summary")
@@ -1609,8 +1808,7 @@ mod tests {
             FakeDaemon::PORT,
             &PortConfig::default(),
             &daemon.data_dir,
-            Some(daemon.socket.clone()),
-            None,
+            &DaemonTarget::local(Some(daemon.socket.clone()), None),
             LeaseKind::Gui,
         )
         .expect("attaching");
@@ -1623,7 +1821,7 @@ mod tests {
         storage
             .insert_lines(&[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")])
             .expect("lines");
-        let control = capture_control(FakeDaemon::PORT, &parts.client, &runtime);
+        let control = capture_control(FakeDaemon::PORT, &parts.client, &runtime, None);
         let delete = |side, through, archive, dry_run| {
             control(CaptureRequest::Delete {
                 side,
@@ -1662,6 +1860,67 @@ mod tests {
         assert_eq!(kept, vec![1, 2, 5]);
     }
 
+    /// A surface on another machine's daemon reads a local copy of the
+    /// capture. The copy keeps the daemon's line ids, and a deletion or a
+    /// clear made through the surface shows in the copy as soon as the call
+    /// returns. The copy does not care how it reaches the daemon, so a local
+    /// one stands in for SSH here.
+    #[cfg(all(unix, feature = "testutil"))]
+    #[test]
+    fn a_local_copy_follows_what_the_surface_changes() {
+        let daemon = FakeDaemon::start();
+        let parts = attach_session(
+            FakeDaemon::PORT,
+            &PortConfig::default(),
+            &daemon.data_dir,
+            &DaemonTarget::local(Some(daemon.socket.clone()), None),
+            LeaseKind::Gui,
+        )
+        .expect("attaching");
+        let runtime = parts.keepalive.handle().expect("runtime");
+        let storage = SqliteStorage::open(&crate::paths::port_db_path(
+            &daemon.data_dir,
+            FakeDaemon::PORT,
+        ))
+        .expect("storage");
+        storage
+            .insert_lines(&[(1, "a"), (2, "b"), (3, "c"), (4, "d"), (5, "e")])
+            .expect("lines");
+
+        let copy_path = daemon.data_dir.join("copy").join("port.db");
+        let mirror = crate::mirror::CaptureMirror::open(
+            &copy_path,
+            FakeDaemon::PORT,
+            Arc::clone(&parts.client),
+        )
+        .expect("copy");
+        runtime
+            .block_on(mirror.pull(std::time::Duration::ZERO))
+            .expect("first pull");
+        let copy = SqliteStorage::open(&copy_path).expect("copy storage");
+        let ids = |s: &SqliteStorage| -> Vec<i64> {
+            s.read_lines(1, 100).unwrap().iter().map(|l| l.id).collect()
+        };
+        assert_eq!(ids(&copy), ids(&storage), "the copy renumbered the lines");
+
+        let control = capture_control(FakeDaemon::PORT, &parts.client, &runtime, Some(mirror));
+        control(CaptureRequest::Delete {
+            side: LineSide::Below(2),
+            through: Some(4),
+            archive: false,
+            dry_run: false,
+        })
+        .expect("deleted");
+        // The daemon notes the deletion in the capture, so the copy is
+        // compared with what it holds rather than with a fixed list.
+        assert_eq!(ids(&copy), ids(&storage), "the copy missed the deletion");
+        assert!(!ids(&copy).contains(&3), "the copy kept a deleted line");
+
+        control(CaptureRequest::Clear { archive: false }).expect("cleared");
+        assert_eq!(ids(&copy), ids(&storage), "the copy missed the clear");
+        assert!(!ids(&copy).contains(&1), "the copy kept cleared lines");
+    }
+
     /// #114: an attached window holds a lease on the daemon for as long as
     /// its session lives, and gives it up when the session ends.
     #[cfg(all(unix, feature = "testutil"))]
@@ -1685,8 +1944,7 @@ mod tests {
             FakeDaemon::PORT,
             &PortConfig::default(),
             &daemon.data_dir,
-            Some(daemon.socket.clone()),
-            None,
+            &DaemonTarget::local(Some(daemon.socket.clone()), None),
             LeaseKind::Tui,
         )
         .expect("attaching");

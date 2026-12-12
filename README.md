@@ -223,7 +223,12 @@ devserial gui      # explicitly, for a desktop launcher
 
 # Or go straight to a port
 devserial monitor /dev/cu.usbmodem1101 --baud 115200 --parity none --data-bits 8 --stop-bits 1
+
+# A port of another machine's daemon, over SSH
+devserial gui --remote buildbox
 ```
+
+**Daemon.** The connection form starts on the daemon the command line names: the local one, or the one `--socket`, `--config` or `--remote` points at. Its *Daemon* field takes any SSH destination as `--remote` does, and *Find* lists the daemons that announce themselves on the network (see "Finding daemons on the network"). The port list then comes from that machine. A window on another machine's port says so in its status bar and title.
 
 Every device is offered once. On macOS a port exists twice in `/dev`, as a callout node (`cu.`) and a dial-in node (`tty.`); the callout node is the correct one for outgoing use, so it is the one you get.
 
@@ -268,6 +273,7 @@ For a headless machine or an SSH session:
 
 ```bash
 devserial tui /dev/ttyUSB0 --baud 115200
+devserial tui --remote buildbox /dev/ttyUSB0       # a port of another machine
 ```
 
 | Key | Action |
@@ -302,7 +308,7 @@ devserial tui /dev/ttyUSB0 --baud 115200
 
 **Control codes are interpreted for display.** Consoles colour text (`ESC [ 1 ; 31 m`), clear the screen and move the cursor (`ESC [ 1 ; 1 H`, `ESC [ J`, `ESC c`) and answer a backspace with `BS`. Both monitors and `devserial read` show the colours and emphasis a device sends: bold, dim, italic, underline, reverse, the 16 named colours, the 256-colour palette and 24-bit colour. A line the device coloured keeps its colours instead of the colour devserial would give it from its content. Cursor moves, screen clears and other sequences cannot do in a log what they do on a screen, so they are removed, and backspace is applied. The style starts plain on every line. The window's `Codes` checkbox and `Ctrl+O` in the terminal switch to showing them as received; `devserial read --raw` does the same. The capture, JSON output, MCP and HTTP always carry the bytes as received.
 
-The status bar shows the active view and the keys. Timestamps and the hex dump work the same way as in the GUI and produce the same output for the same bytes.
+The status bar shows the active view and the keys, and `on ssh <host>` behind the port when it belongs to another machine. Timestamps and the hex dump work the same way as in the GUI and produce the same output for the same bytes.
 
 **The two monitors offer the same set.** Everything the window can do with a port, the terminal can do too. That is not a promise anybody keeps by hand: `src/surface.rs` names each capability once, both surfaces declare which ones they carry, and a test fails as soon as the two lists differ. Anything the window gains without the terminal has to be written into a ledger with a reason, and the ledger is currently empty. Interface scale is not in the list, because the size of a terminal belongs to the terminal.
 
@@ -398,9 +404,10 @@ Every command talks to the background daemon and starts it if it is not running.
 | `monitor` / `tui` | Interactive monitors |
 | `mcp` | Run as an MCP server |
 | `skill` | Show, install or remove the agent skill for AI tools |
+| `discover` | List the daemons other machines announce on the network; needs no daemon here |
 | `about` | Version, author, license, repository |
 
-Global options include `--socket` for the IPC endpoint, `--config` for a configuration file, and `--color auto|always|never` (or `--no-color`) for human-readable output. `auto` is the default: colors appear on a terminal, not in a pipe. `NO_COLOR` also disables automatic coloring; explicit `--color always` overrides it. The GUI's Color checkbox and the TUI's `F8` key save a shared display preference. A command-line color override locks the interactive switch for that process.
+Global options include `--socket` for the IPC endpoint, `--config` for a configuration file, `--remote` for the daemon of another machine (see "A device on another machine"), and `--color auto|always|never` (or `--no-color`) for human-readable output. `auto` is the default: colors appear on a terminal, not in a pipe. `NO_COLOR` also disables automatic coloring; explicit `--color always` overrides it. The GUI's Color checkbox and the TUI's `F8` key save a shared display preference. A command-line color override locks the interactive switch for that process.
 
 Only recognized leading `[ERROR]`, `[PANIC]`, `[WARN]`, `[DEBUG]` and `[TRACE]` markers and application event separators receive semantic colors. Arbitrary device text, including a sentence containing “error”, stays neutral. JSON, exports, stored lines, REST and MCP responses never gain ANSI escapes.
 
@@ -854,11 +861,85 @@ request), so only the first request pays for the login.
 - In remote mode devserial never starts a daemon on the local machine. A
   connection that fails is an error naming the host, not a quiet switch to
   the local ports.
-- File paths (firmware, exports, transfers) are paths on the other machine.
-- The windows, the terminal monitor and `daemon` without `--status`,
-  `--stop` or `--set-idle-timeout` work on the local machine only and are
-  refused with `--remote`. `--socket` names a local daemon and overrides
-  `DEVSERIAL_REMOTE`.
+- File paths given to the daemon (firmware, `export`, transfers) are paths on
+  the other machine.
+- `daemon` without `--status`, `--stop` or `--set-idle-timeout` starts a daemon
+  on this machine and is refused with `--remote`. `--socket` names a local
+  daemon and overrides `DEVSERIAL_REMOTE`.
+
+### Windows and the terminal monitor
+
+`devserial gui`, `devserial monitor` and `devserial tui` take `--remote` as
+well, and the window's connection form can switch to another machine at any
+time. The daemon there holds the port and writes the capture on its own disk,
+which this machine cannot read, so the window and the terminal keep a local
+copy: the newest 10 000 lines when the port opens, then every new line as it
+arrives (a waiting read, so a line shows up within one SSH round trip). The
+copy keeps the daemon's line ids, so deleting the lines around a line deletes
+the right ones over there, and it is refreshed at once after a clear or a
+deletion made from the window. A deletion made by someone else on the other
+machine shows after the port is opened again. Export from the window or the
+terminal writes the local copy to this machine. Three things differ from a
+local port:
+
+- Flashing from the window or the terminal runs espflash on this machine and
+  is refused for a port on another one. `devserial --remote <host> flash
+  <port> <image>` flashes it through that machine's daemon.
+- The terminal offers only the built-in macros, because the daemon resolves a
+  macro name against its own configuration file.
+- Settings saved from the window or the terminal go to this machine's file,
+  which the other daemon never reads, so saving is not offered there.
+
+### Finding daemons on the network
+
+A daemon can announce itself over mDNS (DNS-SD service `_devserial._tcp`), so
+the window's *Find* button and `devserial discover` list it without anyone
+typing a host name. It is off unless the daemon's configuration asks for it:
+
+```toml
+[discovery]
+advertise = true
+name = "lab bench"   # empty uses the host name
+ssh_port = 22        # the port of this machine's SSH server
+```
+
+```bash
+devserial discover                  # listens for three seconds
+devserial discover --json --wait 5
+```
+
+The announcement is a hint and nothing else. It opens no listener: a client
+that finds a daemon connects to it the way `--remote` always does, over SSH,
+and an entry from the list is the same as typing its host name. mDNS stays
+within one network segment and does not cross a router or a VLAN unless a
+reflector (an mDNS repeater on the router) forwards it. A daemon that does not
+appear is reached by typing its host into the *Daemon* field or passing it to
+`--remote`.
+
+#### Security of discovery
+
+- **What is announced.** The instance name, the devserial version and that the
+  daemon is reached over SSH, together with the host name and addresses that
+  mDNS always carries. Never a port, a device, a serial number or a path:
+  those are what an observer on the network would most want to know, and a
+  client learns them only after it has logged in.
+- **Who is trusted.** SSH, and only SSH. It authenticates both sides and
+  encrypts the connection, exactly as for `--remote` with a host typed by
+  hand. Anyone on the segment can send an announcement, so an announcement
+  decides nothing.
+- **Why a forged announcement does no harm.** A daemon picked from the list is
+  reached with `StrictHostKeyChecking=yes`, which overrides whatever the
+  user's `~/.ssh/config` says. `ssh` then refuses any host whose key it does
+  not already know. A forged entry naming an unknown machine fails before a
+  byte of devserial's protocol is sent, and a forged entry naming a known
+  machine at another address meets that machine's recorded key and fails the
+  same way. The price is that the first connection to a discovered machine
+  has to be made once by hand (`ssh <host>`), where you see the key and
+  accept it. What remains of a forgery is a cluttered list, which is capped at
+  64 entries, and a public key offered to a host that is then refused, as
+  `ssh` does for any mistyped host.
+- **What it reveals.** That devserial runs on the machine, under which name,
+  and in which version. That is why it is opt-in.
 
 For an MCP client, pass the variables in the server entry:
 
@@ -995,6 +1076,15 @@ log_level = "info"
 idle_timeout = "15m"
 # What quitting a monitor does to the daemon: ask, stop or keep.
 on_quit = "ask"
+
+[discovery]
+# Announce this daemon over mDNS, so other machines can find it. Off unless
+# set; clients still connect over SSH. See "Finding daemons on the network".
+advertise = false
+# Name shown to others. Empty uses the host name.
+name = ""
+# Port of this machine's SSH server, which is what a client connects to.
+ssh_port = 22
 
 [ports."/dev/ttyUSB0"]
 baudrate = 115200

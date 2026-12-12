@@ -58,6 +58,15 @@ pub fn run_daemon(
         #[cfg(feature = "rest")]
         engine.rest_autostart();
 
+        // The announcement lives as long as this block, so it says goodbye
+        // when the daemon stops. A failure is logged and not fatal, for the
+        // same reason as a failed HTTP bind: the daemon is there for its ports.
+        let _announcement = config.discovery.advertise.then(|| {
+            crate::discovery::Advertisement::start(&config.discovery)
+                .inspect_err(|e| tracing::warn!(error = %e, "not announcing this daemon"))
+                .ok()
+        });
+
         let watched = engine.clone();
         let server = IpcServer::new(engine, endpoint, pid_path);
         let (shutdown_tx, shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);

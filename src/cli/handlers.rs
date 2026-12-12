@@ -472,6 +472,7 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
         Command::Mcp
         | Command::Daemon { .. }
         | Command::About
+        | Command::Discover { .. }
         | Command::Skill { .. }
         | Command::IpcBridge => Err(CliError::msg("command is not a remote operation")),
 

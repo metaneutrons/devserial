@@ -111,6 +111,8 @@ pub struct TuiContext {
     pub build_warning: Option<String>,
     /// The terminal view of the port, kept by the daemon.
     pub terminal: Option<Arc<crate::term_link::TermLink>>,
+    /// `ssh host` when the port belongs to the daemon of another machine.
+    pub remote: Option<String>,
 }
 
 /// Run the TUI monitor.
@@ -305,6 +307,8 @@ struct AppState {
     terminal: Option<Arc<crate::term_link::TermLink>>,
     /// Ctrl+] was pressed in the terminal view; the next key is a command.
     term_prefix: bool,
+    /// `ssh host` when the port belongs to the daemon of another machine.
+    remote: Option<String>,
 }
 
 /// Which field of the HTTP screen takes the keys.
@@ -979,6 +983,7 @@ impl AppState {
             build_warning: None,
             terminal: None,
             term_prefix: false,
+            remote: None,
         }
     }
 
@@ -1179,6 +1184,7 @@ fn run_app(
     state.on_quit = context.on_quit;
     state.config_file = context.config_file;
     state.terminal = context.terminal;
+    state.remote = context.remote;
     if let Some(warning) = context.build_warning {
         state.set_status(warning.clone());
         state.build_warning = Some(warning);
@@ -1746,6 +1752,10 @@ fn start_flash(state: &mut AppState, runtime: &tokio::runtime::Handle) {
     }
     if state.toggle.is_none() {
         state.set_status("This terminal does not own the port, so it cannot release it");
+        return;
+    }
+    if let Some(remote) = &state.remote {
+        state.set_status(crate::standalone::remote_flash_refusal(remote));
         return;
     }
 
@@ -2449,9 +2459,23 @@ fn gather_export_lines(
 /// The only place the choice is advertised. Without it the arrows would be a
 /// key nobody presses.
 fn transfer_title(state: &AppState, verb: &'static str) -> String {
+    // The daemon reads and writes the file, so on another machine the path
+    // is one of that machine's.
+    let whose = state
+        .remote
+        .as_ref()
+        .map_or_else(String::new, |remote| format!(" on {remote}"));
     format!(
-        " Path to {verb} \u{2014} {} (Up/Down changes it, Esc cancels) ",
+        " Path{whose} to {verb} \u{2014} {} (Up/Down changes it, Esc cancels) ",
         state.transfer_proto.label()
+    )
+}
+
+/// The port as the status bar names it, with the machine when it is another.
+fn port_label(state: &AppState) -> String {
+    state.remote.as_ref().map_or_else(
+        || state.port_name.clone(),
+        |remote| format!("{} on {remote}", state.port_name),
     )
 }
 
@@ -2486,7 +2510,7 @@ fn render_status_bar(
 ) {
     let status = format!(
         " {} | {} | {} | {} | Lines: {} | View: {view} | {status_text}{follow}",
-        state.port_name,
+        port_label(state),
         link_label(state),
         state.config.framing_summary(),
         state.line_ending.label(),

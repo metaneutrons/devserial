@@ -273,6 +273,33 @@ impl SqliteStorage {
         Ok(())
     }
 
+    /// Insert lines under the ids they already have, skipping ids present.
+    ///
+    /// For a mirror of another machine's capture, whose line ids have to be
+    /// the remote ones: deleting the lines around a line names it by id, and
+    /// that id goes back to the daemon that owns the capture.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn insert_with_ids(&self, lines: &[StoredLine]) -> Result<(), StorageError> {
+        let conn = self
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt = tx.prepare_cached(
+                "INSERT OR IGNORE INTO lines (id, timestamp_ns, payload) VALUES (?1, ?2, ?3)",
+            )?;
+            for line in lines {
+                stmt.execute(params![line.id, line.timestamp_ns, line.payload])?;
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        Ok(())
+    }
+
     /// Append chunks of bytes as they arrived, in a single transaction.
     ///
     /// The raw log beside the lines. A line is decoded and loses its
