@@ -1487,6 +1487,11 @@ pub struct PortMonitorState {
     keepalive: Option<Arc<crate::standalone::SessionKeepalive>>,
     #[cfg(feature = "esp")]
     flash: FlashDialog,
+    /// Show the terminal the daemon keeps instead of the lines.
+    terminal_view: bool,
+    /// Whether the terminal had the keyboard focus last frame, so the
+    /// window's own shortcuts leave its keys alone.
+    terminal_focused: bool,
 }
 
 impl PortMonitorState {
@@ -1605,6 +1610,8 @@ impl PortMonitorState {
             keepalive,
             #[cfg(feature = "esp")]
             flash: FlashDialog::default(),
+            terminal_view: false,
+            terminal_focused: false,
         }
     }
 
@@ -2042,6 +2049,9 @@ impl PortMonitorState {
         }
     }
 
+    // One frame of a window, panel by panel; splitting it would only move
+    // the order of the panels somewhere else.
+    #[allow(clippy::too_many_lines)]
     fn render_ui(&mut self, ui: &mut egui::Ui, icon_texture: Option<&egui::TextureHandle>) {
         #[cfg(feature = "rest")]
         self.refresh_rest(ui.ctx(), false);
@@ -2059,13 +2069,20 @@ impl PortMonitorState {
             self.toggle_connection();
         }
 
+        // Where Ctrl is the command key, the terminal needs Ctrl+K and Ctrl+E
+        // for the device while it has the focus.
+        let shortcuts = !self.terminal_focused || cfg!(target_os = "macos");
+
         // Global shortcut: Cmd+K to toggle Disconnect / Connect
-        if ui.input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::K)) {
+        if shortcuts
+            && ui
+                .input(|i| i.modifiers.command && !i.modifiers.shift && i.key_pressed(egui::Key::K))
+        {
             self.toggle_connection();
         }
 
         // Global shortcut: Cmd+E / Ctrl+E to open/toggle Export dialog
-        if ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
+        if shortcuts && ui.input(|i| i.modifiers.command && i.key_pressed(egui::Key::E)) {
             self.show_export_dialog = !self.show_export_dialog;
             if self.show_export_dialog && self.export_path.is_empty() {
                 let sanitized_port = crate::paths::sanitize_port_name(&self.port_name);
@@ -2081,9 +2098,13 @@ impl PortMonitorState {
             self.render_toolbar(ui);
         });
 
-        // Input bar (bottom)
+        // Input bar (bottom), or the keyboard bar of the terminal view
         egui::Panel::bottom(format!("input_panel_{}", self.port_name)).show(ui, |ui| {
-            self.render_input(ui);
+            if self.terminal_view {
+                self.render_terminal_bar(ui);
+            } else {
+                self.render_input(ui);
+            }
         });
 
         // Status bar (bottom)
@@ -2095,7 +2116,12 @@ impl PortMonitorState {
 
         // Main buffer (center)
         egui::CentralPanel::default().show(ui, |ui| {
-            self.render_buffer(ui);
+            if self.terminal_view {
+                self.render_terminal(ui);
+            } else {
+                self.terminal_focused = false;
+                self.render_buffer(ui);
+            }
         });
 
         if self.show_settings_dialog {
@@ -4132,6 +4158,21 @@ impl PortMonitorState {
                     crate::export::DISPLAY_ZONE_NOTE
                 ));
             ui.checkbox(&mut self.hex_view, "Hex");
+            let terminal = self.terminal_link();
+            let toggle = ui
+                .add_enabled(
+                    terminal.is_some(),
+                    egui::Checkbox::new(&mut self.terminal_view, "Terminal"),
+                )
+                .on_hover_text(
+                    "Show the screen the daemon keeps for this port and type into it key by key, \
+                     as in a terminal program. Off shows the lines again.",
+                );
+            if toggle.changed()
+                && let Some(link) = terminal
+            {
+                link.set_active(self.terminal_view);
+            }
             ui.checkbox(&mut self.control_codes, "Codes").on_hover_text(
                 "Interpret terminal control codes: remove cursor moves, screen clears and \
                  colours, apply backspace. Off shows them as received, spelled out as \\x1b.",
@@ -4475,6 +4516,133 @@ impl PortMonitorState {
             // User scrolled away from bottom → disable
             self.auto_follow = false;
         }
+    }
+
+    /// The terminal view of the port, when this window has a session.
+    fn terminal_link(&self) -> Option<Arc<crate::term_link::TermLink>> {
+        self.keepalive.as_ref().map(|k| k.terminal())
+    }
+
+    /// The screen the daemon keeps for the port. Clicking it gives it the
+    /// keyboard; from then on every key goes to the device.
+    fn render_terminal(&mut self, ui: &mut egui::Ui) {
+        let Some(link) = self.terminal_link() else {
+            self.terminal_view = false;
+            return;
+        };
+        if let Some(error) = link.take_error() {
+            self.settings_status = Some((error, true));
+        }
+        // The daemon answers a long poll; the window only has to look again.
+        ui.ctx()
+            .request_repaint_after(std::time::Duration::from_millis(40));
+        let Some(screen) = link.screen() else {
+            ui.weak("Waiting for the screen from the daemon…");
+            return;
+        };
+
+        let font_id = egui::TextStyle::Monospace.resolve(ui.style());
+        let (cell_w, cell_h) =
+            ui.fonts_mut(|fonts| (fonts.glyph_width(&font_id, 'M'), fonts.row_height(&font_id)));
+        let size = egui::vec2(
+            cell_w * f32::from(screen.cols),
+            cell_h * f32::from(screen.rows),
+        );
+        let id = egui::Id::unique(format!("terminal_screen_{}", self.port_name));
+        egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
+            let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
+            let response = ui.interact(rect, id, egui::Sense::click());
+            if response.clicked() {
+                response.request_focus();
+            }
+            let focused = response.has_focus();
+            self.terminal_focused = focused;
+            if focused {
+                ui.memory_mut(|memory| {
+                    memory.set_focus_lock_filter(
+                        id,
+                        egui::EventFilter {
+                            tab: true,
+                            horizontal_arrows: true,
+                            vertical_arrows: true,
+                            escape: true,
+                        },
+                    );
+                });
+                let input = ui.input(|i| terminal_input(&i.events));
+                if !input.is_empty() {
+                    link.send(input);
+                }
+            }
+
+            let painter = ui.painter_at(rect);
+            let visuals = ui.visuals().clone();
+            painter.rect_filled(rect, 0.0, visuals.extreme_bg_color);
+            if let Some(rows) = &screen.styles {
+                for (row, spans) in (0u16..).zip(rows) {
+                    let segments = terminal_segments(spans);
+                    let job = sgr_job(&segments, &visuals, &font_id);
+                    let galley = ui.fonts_mut(|fonts| fonts.layout_job(job));
+                    let top = cell_h.mul_add(f32::from(row), rect.top());
+                    painter.galley(egui::pos2(rect.left(), top), galley, visuals.text_color());
+                }
+            }
+            if screen.cursor.visible {
+                let at = egui::pos2(
+                    cell_w.mul_add(f32::from(screen.cursor.col), rect.left()),
+                    cell_h.mul_add(f32::from(screen.cursor.row), rect.top()),
+                );
+                let cell = egui::Rect::from_min_size(at, egui::vec2(cell_w, cell_h));
+                let colour = visuals.text_color();
+                if focused {
+                    painter.rect_filled(cell, 0.0, colour.gamma_multiply(0.5));
+                } else {
+                    painter.rect_stroke(
+                        cell,
+                        0.0,
+                        egui::Stroke::new(1.0, colour),
+                        egui::StrokeKind::Inside,
+                    );
+                }
+            }
+        });
+    }
+
+    /// Who holds the keyboard of the terminal, and the buttons to take it
+    /// over or let it go.
+    fn render_terminal_bar(&self, ui: &mut egui::Ui) {
+        let Some(link) = self.terminal_link() else {
+            return;
+        };
+        ui.horizontal(|ui| {
+            let label = link.keyboard_label();
+            if link.holds_keyboard() || label == "keyboard: free" {
+                ui.label(label);
+            } else {
+                ui.colored_label(egui::Color32::from_rgb(255, 200, 100), label);
+            }
+            ui.separator();
+            if ui
+                .button("Take keyboard")
+                .on_hover_text("Type even though someone else holds the keyboard")
+                .clicked()
+            {
+                link.take();
+            }
+            if ui
+                .add_enabled(link.holds_keyboard(), egui::Button::new("Let go"))
+                .on_hover_text("Free the keyboard for an agent or another window")
+                .clicked()
+            {
+                link.release();
+            }
+            ui.separator();
+            ui.weak(if self.terminal_focused {
+                "Every key goes to the device. Click outside the screen to stop."
+            } else {
+                "Click the screen to type into it."
+            });
+        });
     }
 
     fn render_input(&mut self, ui: &mut egui::Ui) {
@@ -5336,6 +5504,123 @@ fn colorize_label(text: &str, enabled: bool, dark_mode: bool) -> egui::RichText 
 /// Bold has no monospace face of its own here, so it is drawn the way
 /// terminals traditionally do: in the strong text colour, and with the bright
 /// variant of the eight basic colours.
+/// One row of the terminal as segments, its spans placed at their columns.
+fn terminal_segments(spans: &[crate::terminal::TermSpan]) -> Vec<crate::control::Segment> {
+    let mut out = Vec::with_capacity(spans.len() * 2);
+    let mut col = 0usize;
+    for span in spans {
+        let at = usize::from(span.col);
+        if at > col {
+            out.push(crate::control::Segment {
+                text: " ".repeat(at - col),
+                style: crate::control::Style::default(),
+            });
+            col = at;
+        }
+        col += span.text.chars().count();
+        out.push(crate::control::Segment {
+            text: span.text.clone(),
+            style: span.style.into(),
+        });
+    }
+    out
+}
+
+/// What the keys of one frame send to the device.
+///
+/// Where Ctrl is the command key, egui turns Ctrl+C and Ctrl+X into copy and
+/// cut before they arrive as keys; they are turned back here. A paste is sent
+/// as typed text.
+fn terminal_input(events: &[egui::Event]) -> Vec<crate::terminal::TermInput> {
+    use crate::terminal::{KeyCode as Code, TermInput, TermKey};
+    let ctrl_key = |c: char| TermInput::Key {
+        key: TermKey {
+            ctrl: true,
+            ..TermKey::plain(Code::Char(c))
+        },
+        repeat: None,
+    };
+    let mut out = Vec::new();
+    for event in events {
+        match event {
+            egui::Event::Text(text) | egui::Event::Paste(text) => {
+                out.push(TermInput::Text(text.clone()));
+            }
+            egui::Event::Copy if !cfg!(target_os = "macos") => out.push(ctrl_key('c')),
+            egui::Event::Cut if !cfg!(target_os = "macos") => out.push(ctrl_key('x')),
+            egui::Event::Key {
+                key,
+                pressed: true,
+                modifiers,
+                ..
+            } => {
+                if let Some(input) = terminal_key(*key, *modifiers) {
+                    out.push(input);
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// A key pressed in the terminal view, unless it arrives as text instead.
+fn terminal_key(key: egui::Key, modifiers: egui::Modifiers) -> Option<crate::terminal::TermInput> {
+    use crate::terminal::{KeyCode as Code, TermInput, TermKey};
+    let named = match key {
+        egui::Key::Enter => Some(Code::Enter),
+        egui::Key::Tab => Some(Code::Tab),
+        egui::Key::Backspace => Some(Code::Backspace),
+        egui::Key::Escape => Some(Code::Escape),
+        egui::Key::ArrowUp => Some(Code::Up),
+        egui::Key::ArrowDown => Some(Code::Down),
+        egui::Key::ArrowLeft => Some(Code::Left),
+        egui::Key::ArrowRight => Some(Code::Right),
+        egui::Key::Home => Some(Code::Home),
+        egui::Key::End => Some(Code::End),
+        egui::Key::PageUp => Some(Code::PageUp),
+        egui::Key::PageDown => Some(Code::PageDown),
+        egui::Key::Insert => Some(Code::Insert),
+        egui::Key::Delete => Some(Code::Delete),
+        egui::Key::F1 => Some(Code::F(1)),
+        egui::Key::F2 => Some(Code::F(2)),
+        egui::Key::F3 => Some(Code::F(3)),
+        egui::Key::F4 => Some(Code::F(4)),
+        egui::Key::F5 => Some(Code::F(5)),
+        egui::Key::F6 => Some(Code::F(6)),
+        egui::Key::F7 => Some(Code::F(7)),
+        egui::Key::F8 => Some(Code::F(8)),
+        egui::Key::F9 => Some(Code::F(9)),
+        egui::Key::F10 => Some(Code::F(10)),
+        egui::Key::F11 => Some(Code::F(11)),
+        egui::Key::F12 => Some(Code::F(12)),
+        _ => None,
+    };
+    let code = match named {
+        Some(code) => code,
+        // A character with Ctrl arrives as a key and no text; without Ctrl
+        // it arrives as text, which is sent as such.
+        None if modifiers.ctrl => {
+            let name = key.symbol_or_name();
+            let mut chars = name.chars();
+            match (chars.next(), chars.next()) {
+                (Some(c), None) => Code::Char(c.to_ascii_lowercase()),
+                _ => return None,
+            }
+        }
+        None => return None,
+    };
+    Some(TermInput::Key {
+        key: TermKey {
+            code,
+            ctrl: modifiers.ctrl,
+            alt: modifiers.alt,
+            shift: modifiers.shift,
+        },
+        repeat: None,
+    })
+}
+
 fn sgr_job(
     segments: &[crate::control::Segment],
     visuals: &egui::Visuals,
@@ -6432,5 +6717,63 @@ mod delete_lines_tests {
             );
             assert!(asked.lock().unwrap().is_empty(), "drawing asked the daemon");
         }
+    }
+}
+
+#[cfg(test)]
+mod terminal_view_tests {
+    use super::*;
+    use crate::terminal::encode_input;
+
+    fn bytes(events: &[egui::Event]) -> Vec<u8> {
+        encode_input(&terminal_input(events), false).expect("it encodes")
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> egui::Event {
+        egui::Event::Key {
+            key,
+            physical_key: None,
+            pressed: true,
+            repeat: false,
+            modifiers,
+        }
+    }
+
+    #[test]
+    fn typed_text_and_named_keys_reach_the_device() {
+        let events = [
+            egui::Event::Text("ls".to_string()),
+            key(egui::Key::Enter, egui::Modifiers::NONE),
+            key(egui::Key::ArrowLeft, egui::Modifiers::NONE),
+            key(egui::Key::C, egui::Modifiers::CTRL),
+            // A letter without Ctrl comes as text as well; the key alone is
+            // not sent twice.
+            key(egui::Key::A, egui::Modifiers::NONE),
+        ];
+        assert_eq!(bytes(&events), b"ls\r\x1b[D\x03");
+    }
+
+    #[test]
+    fn copy_is_ctrl_c_where_ctrl_is_the_command_key() {
+        let sent = bytes(&[egui::Event::Copy]);
+        if cfg!(target_os = "macos") {
+            assert_eq!(sent, b"");
+        } else {
+            assert_eq!(sent, [3]);
+        }
+    }
+
+    #[test]
+    fn a_row_puts_each_span_at_its_column() {
+        let span = |col, text: &str| crate::terminal::TermSpan {
+            col,
+            text: text.to_string(),
+            style: crate::terminal::TermStyle::default(),
+        };
+        let text: String = terminal_segments(&[span(1, "ab"), span(4, "c")])
+            .iter()
+            .map(|segment| segment.text.as_str())
+            .collect();
+        assert_eq!(text, " ab c");
     }
 }

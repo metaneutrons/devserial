@@ -89,6 +89,8 @@ pub struct SessionKeepalive {
     link: tokio::sync::watch::Receiver<ConnectionState>,
     open_line: tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>,
     pollers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
+    /// The terminal view of the port, shared by whatever surface shows it.
+    terminal: Arc<crate::term_link::TermLink>,
     /// Keeps the daemon from stopping through idleness while the session
     /// lives (#114). Released when the session ends.
     _lease: crate::ipc::LeaseKeeper,
@@ -106,6 +108,7 @@ impl SessionKeepalive {
             tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>,
             tokio::task::JoinHandle<()>,
         ),
+        terminal: crate::term_link::TermLink,
         lease: crate::ipc::LeaseKeeper,
     ) -> Arc<Self> {
         Arc::new(Self {
@@ -113,8 +116,14 @@ impl SessionKeepalive {
             link,
             open_line,
             pollers: Mutex::new(vec![link_poller, open_poller]),
+            terminal: Arc::new(terminal),
             _lease: lease,
         })
+    }
+
+    /// The terminal view of the port.
+    pub fn terminal(&self) -> Arc<crate::term_link::TermLink> {
+        Arc::clone(&self.terminal)
     }
 
     /// Watch on the text the port received since its last delimiter.
@@ -1059,6 +1068,12 @@ fn attach_session(
 
     let link = spawn_link_poller(port, &client, &handle, state);
     let open_line = spawn_open_line_poller(port, &client, &handle);
+    let term_kind = if kind == LeaseKind::Gui {
+        crate::terminal::TermClientKind::Gui
+    } else {
+        crate::terminal::TermClientKind::Tui
+    };
+    let terminal = crate::term_link::TermLink::start(port, &client, &handle, term_kind);
     let lease = crate::ipc::LeaseKeeper::start((*client).clone(), kind);
 
     Ok(SessionParts {
@@ -1067,7 +1082,7 @@ fn attach_session(
         #[cfg(feature = "tui")]
         shared_storage,
         client,
-        keepalive: SessionKeepalive::new(runtime, link, open_line, lease),
+        keepalive: SessionKeepalive::new(runtime, link, open_line, terminal, lease),
         history,
     })
 }
@@ -1293,6 +1308,7 @@ fn run_tui_attached(
         config_file: crate::config::writable_config_path(config_path),
         skill_offer: crate::agent_skill::Offer::for_this_user(),
         build_warning: runtime.block_on(parts.client.build_warning()),
+        terminal: Some(parts.keepalive.terminal()),
     };
 
     crate::tui::run_tui(port, config, &parts.shared_storage, runtime, context)

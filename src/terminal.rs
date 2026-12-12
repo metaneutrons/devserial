@@ -63,8 +63,11 @@ pub const KEYBOARD_TTL: Duration = Duration::from_secs(30);
 pub const MAX_HISTORY: u32 = 10_000;
 
 /// Terminal settings of one port.
+///
+/// A size out of range is refused when the configuration is read, like every
+/// other value there, rather than replaced by the default.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
-#[serde(default, deny_unknown_fields)]
+#[serde(default, deny_unknown_fields, try_from = "RawTerminalConfig")]
 pub struct TerminalConfig {
     /// Rows of the screen.
     pub rows: u16,
@@ -85,6 +88,52 @@ impl Default for TerminalConfig {
             scrollback: DEFAULT_SCROLLBACK,
             raw_log_bytes: DEFAULT_RAW_LOG_BYTES,
         }
+    }
+}
+
+/// [`TerminalConfig`] as written, before its size is checked.
+#[derive(Deserialize, schemars::JsonSchema)]
+#[serde(default, deny_unknown_fields)]
+struct RawTerminalConfig {
+    /// Rows of the screen, 1 to 1000.
+    rows: u16,
+    /// Columns of the screen, 1 to 1000.
+    cols: u16,
+    /// Rows kept above the screen once they scroll off.
+    scrollback: usize,
+    /// Raw bytes kept in the capture database to rebuild the screen; `0`
+    /// keeps none.
+    raw_log_bytes: u64,
+}
+
+impl Default for RawTerminalConfig {
+    fn default() -> Self {
+        let TerminalConfig {
+            rows,
+            cols,
+            scrollback,
+            raw_log_bytes,
+        } = TerminalConfig::default();
+        Self {
+            rows,
+            cols,
+            scrollback,
+            raw_log_bytes,
+        }
+    }
+}
+
+impl TryFrom<RawTerminalConfig> for TerminalConfig {
+    type Error = String;
+
+    fn try_from(raw: RawTerminalConfig) -> Result<Self, Self::Error> {
+        checked_size(raw.rows, raw.cols)?;
+        Ok(Self {
+            rows: raw.rows,
+            cols: raw.cols,
+            scrollback: raw.scrollback,
+            raw_log_bytes: raw.raw_log_bytes,
+        })
     }
 }
 
@@ -1146,6 +1195,21 @@ pub fn matches(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_size_out_of_range_is_refused_when_the_configuration_is_read() {
+        let good: TerminalConfig = toml::from_str("rows = 40\ncols = 132").expect("valid");
+        assert_eq!(
+            (good.rows, good.cols, good.scrollback),
+            (40, 132, DEFAULT_SCROLLBACK)
+        );
+        for bad in ["rows = 0", "cols = 1001"] {
+            let error = toml::from_str::<TerminalConfig>(bad)
+                .expect_err(bad)
+                .to_string();
+            assert!(error.contains("between 1 and 1000"), "{error}");
+        }
+    }
 
     fn term(rows: u16, cols: u16) -> Terminal {
         Terminal::new(TerminalConfig {
