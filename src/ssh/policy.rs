@@ -96,6 +96,12 @@ pub fn confine(payload: &mut RequestPayload, files: &Path) -> Result<(), String>
         | RequestPayload::ClosePort { .. }
         | RequestPayload::ReadLines { .. }
         | RequestPayload::GetStatus { .. }
+        | RequestPayload::GetOpenLine { .. }
+        | RequestPayload::TermScreen { .. }
+        | RequestPayload::TermKeys { .. }
+        | RequestPayload::TermWait { .. }
+        | RequestPayload::TermRelease { .. }
+        | RequestPayload::TermResize { .. }
         | RequestPayload::WriteData { .. }
         | RequestPayload::SendBreak { .. }
         | RequestPayload::SetSignal { .. }

@@ -15,7 +15,7 @@
 //! Getting two machines to know each other takes one step: `devserial remote
 //! invite` on the daemon's machine prints a link with its host key and a
 //! one-time token, and the client uses the link once (see [`link`] and
-//! [`invite`]). A key that is already set up can be allowed directly with
+//! the `invite` module). A key that is already set up can be allowed directly with
 //! `devserial remote allow`.
 
 pub mod link;
