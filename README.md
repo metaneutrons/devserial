@@ -288,11 +288,16 @@ devserial tui /dev/ttyUSB0 --baud 115200
 | `Ctrl+S` / `Ctrl+R` | Send or receive a file, protocol chosen with `↑` `↓` |
 | `Ctrl+T` | Show or hide timestamps |
 | `Ctrl+H` | Switch between text and hex dump |
+| `Ctrl+O` | Interpret terminal control codes (on by default) or show them as received, spelled out as `\x1b` |
 | `Ctrl+P` / `Ctrl+N` | Previous and next line of the send history |
 | `↑` `↓` `PgUp` `PgDn` `End` | Scroll, `End` returns to auto-follow |
-| `Enter` | Send the typed line with the selected line ending (CR by default, what a terminal sends; a login prompt reads the LF of CRLF as a second Enter) |
+| `Enter` | Send the typed line with the selected line ending (CR by default, what a terminal sends; a login prompt reads the LF of CRLF as a second Enter). On an empty line it sends the line ending alone |
 | `Esc` | Leave the current mode |
 | `Ctrl+C`, or `q` on an empty input line | Exit, asking about the daemon unless the quit setting says otherwise |
+
+**Text without a line ending shows up as it arrives.** A prompt such as `Login: ` or `Password: ` ends without a line ending, and the echo of what is typed into it follows on the same line. Both monitors show that text on the last row while it grows; once the line ending arrives it becomes a stored line with an id, like every other. In the capture it is only ever stored whole.
+
+**Control codes are interpreted for display.** Consoles clear the screen and move the cursor (`ESC [ 1 ; 1 H`, `ESC [ J`, `ESC c`), colour text and answer a backspace with `BS`. In a log those codes cannot do what they do on a screen, so both monitors and `devserial read` remove escape sequences and other control characters and apply backspace. The window's `Codes` checkbox and `Ctrl+O` in the terminal switch to showing them as received; `devserial read --raw` does the same. The capture, JSON output, MCP and HTTP always carry the bytes as received.
 
 The status bar shows the active view and the keys. Timestamps and the hex dump work the same way as in the GUI and produce the same output for the same bytes.
 
@@ -361,6 +366,8 @@ devserial read /dev/ttyUSB0 --tail 10 --json
 ```
 
 `--after` is the option to build a polling loop on: pass the highest ID you have seen and you get exactly what is new. Add `--wait-ms 2000` to have the daemon hold the request open until data arrives instead of returning empty.
+
+A read that reaches the end of the capture also prints the open line: text that arrived after the last line ending, such as a prompt. It has no id yet, so the next `--after` read returns it again, as a line, once its line ending has arrived. With `--json` it is an object with `"open": true` and no `id`. `--wait-ms` returns when a line arrives or when the open line changes, so the echo of a prompt counts as an answer. `--follow` on a terminal draws the open line in place and redraws it as it grows.
 
 ### Writing, signals and transfers
 
@@ -720,7 +727,11 @@ one way, a plain `GET` reconnects on its own, and the event id is the line id, s
 request, so the return channel a WebSocket would add has nothing to carry.
 
 A line on the wire is the record the `jsonl` export writes, from the same
-function, so a file and a response carry the same fields. Page reads accept
+function, so a file and a response carry the same fields. A page that reaches
+the end of the capture adds `open_line`: the text received since the last line
+ending, with `timestamp_ns` and `payload` and no id. The stream sends it as an
+`open` event without an id whenever it changes; the next `line` event replaces
+it. Page reads accept
 `start`, `after`, `tail`, `since`, `limit` and `wait_ms`. The live stream accepts
 `after` and `wait_ms`, or `Last-Event-ID` for resumption. The `since`, `from`
 and `to` timestamps use RFC 3339.

@@ -267,7 +267,7 @@ pub struct ReadBufferParams {
     pub include_timestamps: Option<bool>,
     /// Wait up to this many milliseconds for new data.
     #[schemars(
-        description = "Wait up to N ms for new data if the buffer is empty at the requested position (0 = return immediately, default)."
+        description = "Wait up to N ms for new data if the buffer is empty at the requested position, or for the open line to change (0 = return immediately, default)."
     )]
     pub wait_ms: Option<u64>,
     /// Only return lines newer than this RFC 3339 timestamp.
@@ -549,7 +549,7 @@ pub struct EspReadFlashParams {
 impl DevSerialServer {
     /// Read captured serial data.
     #[tool(
-        description = "Read captured serial data. Returns a metadata header plus lines. Use after_line for efficient incremental polling.",
+        description = "Read captured serial data. Returns a metadata header plus lines. Use after_line for efficient incremental polling. At the end of the capture, text without a line ending yet (a prompt such as `Login: `) follows as an open line; it has no id until its line ending arrives.",
         annotations(read_only_hint = true)
     )]
     async fn serial_read(
@@ -1176,16 +1176,16 @@ fn unexpected() -> rmcp::ErrorData {
 fn render_lines(page: &LinesPage, timestamps: bool) -> String {
     use std::fmt::Write as _;
 
-    if page.lines.is_empty() {
-        return format!(
-            "[no new lines after {}, {} total]",
+    let mut out = if page.lines.is_empty() {
+        format!(
+            "[no new lines after {}, {} total]\n",
             page.next_after_id, page.total_lines
-        );
-    }
-
-    let first = page.lines.first().map_or(0, |l| l.id);
-    let last = page.lines.last().map_or(0, |l| l.id);
-    let mut out = format!("[lines {first}-{last} of {} total]\n", page.total_lines);
+        )
+    } else {
+        let first = page.lines.first().map_or(0, |l| l.id);
+        let last = page.lines.last().map_or(0, |l| l.id);
+        format!("[lines {first}-{last} of {} total]\n", page.total_lines)
+    };
     for line in &page.lines {
         if timestamps {
             let ts = crate::export::format_time_of_day(line.timestamp_ns);
@@ -1194,6 +1194,21 @@ fn render_lines(page: &LinesPage, timestamps: bool) -> String {
             out.push_str(&line.payload);
             out.push('\n');
         }
+    }
+    if let Some(open) = &page.open_line {
+        // A prompt waiting for input, typically. It gets an id only once its
+        // delimiter arrives, so the next read after this page returns it again.
+        out.push_str("[open line, no line ending yet]\n");
+        if timestamps {
+            let ts = crate::export::format_time_of_day(open.timestamp_ns);
+            let _ = writeln!(out, "{ts} {}", open.payload);
+        } else {
+            out.push_str(&open.payload);
+            out.push('\n');
+        }
+    }
+    if page.lines.is_empty() && page.open_line.is_none() {
+        out.pop();
     }
     out
 }

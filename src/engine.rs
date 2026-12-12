@@ -260,6 +260,9 @@ impl CommandEngine {
             RequestPayload::ClosePort { name } => self.close_port(&name).await,
             RequestPayload::ReadLines { port, window } => self.read_lines(&port, window).await,
             RequestPayload::GetStatus { port } => self.status(&port).await,
+            RequestPayload::GetOpenLine { port } => Ok(ResponsePayload::OpenLine(
+                self.port_manager.get_open_line(&port).await?,
+            )),
             RequestPayload::WriteData { port, data, is_hex } => {
                 self.write_data(&port, &data, is_hex).await
             }
@@ -504,9 +507,13 @@ impl CommandEngine {
             .filter(|ms| *ms > 0)
             .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
 
+        // The open line at the start of the wait: a prompt that was already
+        // there is not an answer, a change to it is.
+        let mut first_open = None;
         loop {
             let page = self.read_once(port, window, limit).await?;
-            if !page.lines.is_empty() {
+            let open = first_open.get_or_insert_with(|| page.open_line.clone());
+            if !page.lines.is_empty() || page.open_line != *open {
                 return Ok(ResponsePayload::Lines(page));
             }
             match deadline {
@@ -524,28 +531,40 @@ impl CommandEngine {
         window: ReadWindow,
         limit: u32,
     ) -> Result<LinesPage, EngineError> {
-        self.with_storage(port, move |storage| {
-            let total_lines = storage.line_count()?;
-            let start = resolve_start(&window, storage)?;
-            let lines = if let Some(since) = window.since_ns {
-                storage.read_lines_since(start, since, limit)?
-            } else {
-                storage.read_lines(start, limit)?
-            };
-            let next_after_id = if let Some(line) = lines.last() {
-                line.id
-            } else if let Some(after) = window.after_id {
-                after
-            } else {
-                storage.last_id()?
-            };
-            Ok(LinesPage {
-                lines,
-                total_lines,
-                next_after_id,
+        let mut page = self
+            .with_storage(port, move |storage| {
+                let total_lines = storage.line_count()?;
+                let start = resolve_start(&window, storage)?;
+                let lines = if let Some(since) = window.since_ns {
+                    storage.read_lines_since(start, since, limit)?
+                } else {
+                    storage.read_lines(start, limit)?
+                };
+                let next_after_id = if let Some(line) = lines.last() {
+                    line.id
+                } else if let Some(after) = window.after_id {
+                    after
+                } else {
+                    storage.last_id()?
+                };
+                let at_end = next_after_id >= storage.last_id()?;
+                Ok((
+                    LinesPage {
+                        lines,
+                        total_lines,
+                        next_after_id,
+                        open_line: None,
+                    },
+                    at_end,
+                ))
             })
-        })
-        .await
+            .await?;
+        // Read after the lines, so text that has just become a line is not
+        // shown twice. A port that is not open has nothing in flight.
+        if page.1 {
+            page.0.open_line = self.port_manager.get_open_line(port).await.ok().flatten();
+        }
+        Ok(page.0)
     }
 
     async fn status(&self, port: &str) -> Result<ResponsePayload, EngineError> {
@@ -1526,6 +1545,87 @@ mod tests {
             .await
             .unwrap();
         ctrl
+    }
+
+    #[tokio::test]
+    async fn a_read_at_the_end_carries_the_open_line() {
+        let (engine, _dir) = make_test_engine();
+        let ctrl = open_mock(&engine, "mock_open").await;
+        ctrl.feed_data(b"MikroTik\nPassword: ").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+
+        let read = |window: ReadWindow| {
+            engine.execute(RequestPayload::ReadLines {
+                port: "mock_open".into(),
+                window,
+            })
+        };
+        let ResponsePayload::Lines(page) = read(ReadWindow::default()).await.unwrap() else {
+            panic!("expected Lines");
+        };
+        assert_eq!(payloads(&page.lines), ["MikroTik"]);
+        assert_eq!(page.open_line.expect("open").payload, "Password: ");
+
+        // A page that stops before the end has nothing to say about it.
+        ctrl.feed_data(b"\nsecond\nthird\nmore").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        let ResponsePayload::Lines(page) = read(ReadWindow {
+            start_id: Some(1),
+            limit: Some(2),
+            ..ReadWindow::default()
+        })
+        .await
+        .unwrap() else {
+            panic!("expected Lines");
+        };
+        assert_eq!(page.open_line, None);
+
+        let ResponsePayload::OpenLine(Some(open)) = engine
+            .execute(RequestPayload::GetOpenLine {
+                port: "mock_open".into(),
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected an open line");
+        };
+        assert_eq!(open.payload, "more");
+    }
+
+    #[tokio::test]
+    async fn waiting_ends_when_the_open_line_changes() {
+        let (engine, _dir) = make_test_engine();
+        let ctrl = open_mock(&engine, "mock_wait").await;
+        ctrl.feed_data(b"Login: ").await;
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+
+        let typing = tokio::spawn(async move {
+            tokio::time::sleep(std::time::Duration::from_millis(150)).await;
+            ctrl.feed_data(b"ad").await;
+            ctrl
+        });
+        let started = std::time::Instant::now();
+        let ResponsePayload::Lines(page) = engine
+            .execute(RequestPayload::ReadLines {
+                port: "mock_wait".into(),
+                window: ReadWindow {
+                    after_id: Some(0),
+                    wait_ms: Some(5000),
+                    ..ReadWindow::default()
+                },
+            })
+            .await
+            .unwrap()
+        else {
+            panic!("expected Lines");
+        };
+        assert!(
+            started.elapsed() < std::time::Duration::from_secs(2),
+            "the echo ended the wait"
+        );
+        assert_eq!(page.lines, []);
+        assert_eq!(page.open_line.expect("open").payload, "Login: ad");
+        drop(typing.await);
     }
 
     #[tokio::test]

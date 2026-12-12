@@ -1378,6 +1378,9 @@ pub struct PortMonitorState {
     line_ending: LineEnding,
     show_timestamps: bool,
     hex_view: bool,
+    /// Interpret terminal control codes (cursor moves, screen clears,
+    /// backspace) instead of showing them as received.
+    control_codes: bool,
     /// The filter field takes the cursor in the next frame (Cmd+F).
     focus_filter: bool,
     dtr_state: SignalLine,
@@ -1530,6 +1533,7 @@ impl PortMonitorState {
             line_ending: LineEnding::default(),
             show_timestamps: true,
             hex_view: false,
+            control_codes: true,
             focus_filter: false,
             dtr_state: SignalLine::Unknown,
             rts_state: SignalLine::Unknown,
@@ -4128,6 +4132,10 @@ impl PortMonitorState {
                     crate::export::DISPLAY_ZONE_NOTE
                 ));
             ui.checkbox(&mut self.hex_view, "Hex");
+            ui.checkbox(&mut self.control_codes, "Codes").on_hover_text(
+                "Interpret terminal control codes: remove cursor moves, screen clears and \
+                 colours, apply backspace. Off shows them as received, spelled out as \\x1b.",
+            );
             let mut color_enabled = color::ui_enabled();
             let color_toggle = ui.add_enabled(
                 !color::ui_is_locked(),
@@ -4250,7 +4258,12 @@ impl PortMonitorState {
         } else {
             (0..self.lines.len()).collect()
         };
-        let total_rows = indices.len();
+        // Text received since the last delimiter, such as a prompt, on a row
+        // of its own after the last line until it ends and is stored.
+        let open_line = self.open_line().filter(|open| {
+            !self.filter_active || self.filter.is_empty() || open.payload.contains(&self.filter)
+        });
+        let total_rows = indices.len() + usize::from(open_line.is_some());
 
         let scroll = egui::ScrollArea::vertical()
             .auto_shrink(false)
@@ -4265,10 +4278,11 @@ impl PortMonitorState {
 
         let response = scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
             for row_idx in row_range {
-                let Some(&line_idx) = indices.get(row_idx) else {
-                    continue;
+                let line = match indices.get(row_idx) {
+                    Some(&line_idx) => self.lines.get(line_idx),
+                    None => open_line.as_ref(),
                 };
-                let Some(line) = self.lines.get(line_idx) else {
+                let Some(line) = line else {
                     continue;
                 };
                 ui.horizontal(|ui| {
@@ -4278,7 +4292,8 @@ impl PortMonitorState {
                         ui.add_space(6.0);
                     }
                     let resp = if line.is_sent {
-                        let text = egui::RichText::new(format!(">> {}", line.payload)).monospace();
+                        let shown = self.shown_payload(&line.payload);
+                        let text = egui::RichText::new(format!(">> {shown}")).monospace();
                         let text = if color_enabled {
                             text.color(tone_color(Tone::Sent, ui.visuals().dark_mode))
                         } else {
@@ -4296,7 +4311,7 @@ impl PortMonitorState {
                     } else {
                         ui.add(
                             egui::Label::new(colorize_label(
-                                &line.payload,
+                                &self.shown_payload(&line.payload),
                                 color_enabled,
                                 ui.visuals().dark_mode,
                             ))
@@ -4487,7 +4502,7 @@ impl PortMonitorState {
             let send = ui.button("Send").clicked()
                 || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)));
 
-            if send && !self.input.is_empty() {
+            if send {
                 self.send_input();
                 response.request_focus();
             }
@@ -5150,13 +5165,36 @@ impl PortMonitorState {
         out.flush().map_err(|e| e.to_string())
     }
 
+    /// A payload as the buffer shows it, with control codes interpreted or
+    /// spelled out.
+    fn shown_payload<'a>(&self, payload: &'a str) -> std::borrow::Cow<'a, str> {
+        if self.control_codes {
+            crate::control::interpret(payload)
+        } else {
+            crate::control::visible(payload)
+        }
+    }
+
+    /// The text the port received since its last delimiter, as a row.
+    fn open_line(&self) -> Option<DisplayLine> {
+        let watch = self.keepalive.as_ref()?.open_line();
+        let open = watch.borrow().clone()?;
+        Some(DisplayLine {
+            timestamp: crate::export::format_time_of_day(open.timestamp_ns),
+            timestamp_ns: open.timestamp_ns,
+            payload: open.payload,
+            is_sent: false,
+            id: None,
+        })
+    }
+
     fn send_input(&mut self) {
         let input = self.input.trim().to_string();
-        if input.is_empty() {
-            return;
-        }
 
-        if self.history.last().is_none_or(|last| *last != input) {
+        // An empty line is sent too: Enter alone answers a prompt, wakes a
+        // console or accepts a default, and sends just the line ending. It is
+        // not worth a place in the history.
+        if !input.is_empty() && self.history.last().is_none_or(|last| *last != input) {
             self.history.push(input.clone());
             self.storage.append_send_history(&input).ok();
         }

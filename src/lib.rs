@@ -13,6 +13,7 @@ pub mod assets;
 pub mod cli;
 pub mod color;
 pub mod config;
+pub mod control;
 pub mod engine;
 #[cfg(feature = "esp")]
 pub mod esp;

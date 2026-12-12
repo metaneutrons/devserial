@@ -19,7 +19,8 @@ use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 use crate::config::PortConfig;
 use crate::paths;
 use crate::reader::{
-    ConnectionState, FlushSettings, PortReaderHandle, ReaderFactory, spawn_reader_with_reconnect,
+    ConnectionState, FlushSettings, OpenLine, PortReaderHandle, ReaderFactory,
+    spawn_reader_with_reconnect,
 };
 use crate::storage::SqliteStorage;
 
@@ -78,6 +79,10 @@ enum PortCommand {
     GetConfig {
         name: String,
         reply: oneshot::Sender<Result<PortConfig, PortManagerError>>,
+    },
+    GetOpenLine {
+        name: String,
+        reply: oneshot::Sender<Result<Option<OpenLine>, PortManagerError>>,
     },
     GetStorage {
         name: String,
@@ -239,6 +244,18 @@ impl PortManagerHandle {
     /// Returns error if the port is not open.
     pub async fn get_state(&self, name: &str) -> Result<ConnectionState, PortManagerError> {
         self.request_flat(|reply| PortCommand::GetState {
+            name: name.to_string(),
+            reply,
+        })
+        .await
+    }
+
+    /// The text received on a port since its last delimiter, if any.
+    ///
+    /// # Errors
+    /// Returns error if the port is not open.
+    pub async fn get_open_line(&self, name: &str) -> Result<Option<OpenLine>, PortManagerError> {
+        self.request_flat(|reply| PortCommand::GetOpenLine {
             name: name.to_string(),
             reply,
         })
@@ -675,6 +692,13 @@ async fn handle_command(
                 let result = ports
                     .get(&name)
                     .map(|p| p.reader_handle.state())
+                    .ok_or(PortManagerError::NotOpen(name));
+                reply.send(result).ok();
+            }
+            PortCommand::GetOpenLine { name, reply } => {
+                let result = ports
+                    .get(&name)
+                    .map(|p| p.reader_handle.open_line())
                     .ok_or(PortManagerError::NotOpen(name));
                 reply.send(result).ok();
             }

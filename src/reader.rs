@@ -59,6 +59,20 @@ pub struct IngestedLine {
     pub payload: String,
 }
 
+/// What has arrived on a port since the last delimiter.
+///
+/// A prompt such as `Login: ` ends without a line ending, so it never becomes
+/// a stored line until the next delimiter. Readers show this text in place
+/// of a line that is still being written, and it moves into the capture
+/// unchanged once the delimiter arrives.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize, schemars::JsonSchema)]
+pub struct OpenLine {
+    /// When the first byte of the open line arrived, in nanoseconds since the epoch.
+    pub timestamp_ns: i64,
+    /// The text received so far.
+    pub payload: String,
+}
+
 /// A boxed future that resolves to an optional reader.
 pub type ReconnectFuture<'a> = std::pin::Pin<
     Box<
@@ -86,6 +100,8 @@ impl ReaderFactory for NoReconnect {
 /// Handle to a running port reader actor.
 pub struct PortReaderHandle {
     pub state_rx: watch::Receiver<ConnectionState>,
+    /// The text received since the last delimiter, if any.
+    pub open_rx: watch::Receiver<Option<OpenLine>>,
     shutdown_tx: mpsc::Sender<()>,
 }
 
@@ -99,6 +115,12 @@ impl PortReaderHandle {
     #[must_use]
     pub fn state(&self) -> ConnectionState {
         self.state_rx.borrow().clone()
+    }
+
+    /// The text received since the last delimiter, if any.
+    #[must_use]
+    pub fn open_line(&self) -> Option<OpenLine> {
+        self.open_rx.borrow().clone()
     }
 }
 
@@ -134,6 +156,7 @@ where
     F: ReaderFactory,
 {
     let (state_tx, state_rx) = watch::channel(ConnectionState::Connected);
+    let (open_tx, open_rx) = watch::channel::<Option<OpenLine>>(None);
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
     let (line_tx, mut line_rx) = mpsc::channel::<Vec<IngestedLine>>(100);
     let delimiter = config.delimiter;
@@ -186,8 +209,11 @@ where
                 max_backoff,
                 flush,
             },
-            line_tx,
-            state_tx,
+            Channels {
+                lines: line_tx,
+                state: state_tx,
+                open: open_tx,
+            },
             shutdown_rx,
             factory,
         )
@@ -196,8 +222,16 @@ where
 
     PortReaderHandle {
         state_rx,
+        open_rx,
         shutdown_tx,
     }
+}
+
+/// Where a reader task reports what it sees.
+struct Channels {
+    lines: mpsc::Sender<Vec<IngestedLine>>,
+    state: watch::Sender<ConnectionState>,
+    open: watch::Sender<Option<OpenLine>>,
 }
 
 /// Parameters that stay constant for the lifetime of a reader task.
@@ -212,12 +246,12 @@ struct ReconnectParams {
 async fn reader_with_reconnect<F: ReaderFactory>(
     initial_reader: Box<dyn tokio::io::AsyncRead + Unpin + Send>,
     params: ReconnectParams,
-    line_tx: mpsc::Sender<Vec<IngestedLine>>,
-    state_tx: watch::Sender<ConnectionState>,
+    channels: Channels,
     mut shutdown_rx: mpsc::Receiver<()>,
     factory: F,
 ) {
     let mut reader = initial_reader;
+    let state_tx = &channels.state;
 
     loop {
         // Read until disconnect or shutdown
@@ -225,8 +259,7 @@ async fn reader_with_reconnect<F: ReaderFactory>(
             &mut reader,
             params.delimiter,
             params.flush,
-            &line_tx,
-            &state_tx,
+            &channels,
             &mut shutdown_rx,
         )
         .await;
@@ -276,12 +309,17 @@ async fn reader_loop(
     reader: &mut (dyn tokio::io::AsyncRead + Unpin + Send),
     delimiter: u8,
     flush: FlushSettings,
-    line_tx: &mpsc::Sender<Vec<IngestedLine>>,
-    state_tx: &watch::Sender<ConnectionState>,
+    channels: &Channels,
     shutdown_rx: &mut mpsc::Receiver<()>,
 ) -> bool {
+    let Channels {
+        lines: line_tx,
+        state: state_tx,
+        open: open_tx,
+    } = channels;
     let mut buf = vec![0u8; 4096];
     let mut partial = Vec::new();
+    let mut open_since: i64 = 0;
     let mut batch = Vec::new();
     let flush_interval = flush.interval;
 
@@ -290,6 +328,7 @@ async fn reader_loop(
             biased;
             _ = shutdown_rx.recv() => {
                 flush_batch(&mut batch, &mut partial, line_tx).await;
+                publish_open(open_tx, &partial, open_since);
                 return false;
             }
             result = reader.read(&mut buf) => {
@@ -306,6 +345,7 @@ async fn reader_loop(
                         // ends silently and the port goes on reporting itself
                         // as connected for as long as anyone cares to ask.
                         flush_batch(&mut batch, &mut partial, line_tx).await;
+                        publish_open(open_tx, &partial, open_since);
                         state_tx.send_replace(ConnectionState::Disconnected {
                             since_ms: 0,
                             attempts: 0,
@@ -314,17 +354,31 @@ async fn reader_loop(
                     }
                     Ok(n) => {
                         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                        let was_open = !partial.is_empty();
+                        let before = batch.len();
                         process_bytes(&buf[..n], delimiter, now_ns, &mut partial, &mut batch);
+                        let completed = batch.len() > before;
+                        // The open line starts in this chunk when nothing was
+                        // open before it or a delimiter in it closed the old one.
+                        if !was_open || completed {
+                            open_since = now_ns;
+                        }
 
-                        if batch.len() >= flush.batch_size
+                        // A line that readers have been watching grow is
+                        // written at once, so it does not vanish from view
+                        // for a flush interval between open and stored.
+                        let urgent = was_open && completed;
+                        if (urgent || batch.len() >= flush.batch_size)
                             && line_tx.send(std::mem::take(&mut batch)).await.is_err()
                         {
                             return false;
                         }
+                        publish_open(open_tx, &partial, open_since);
                     }
                     Err(e) => {
                         tracing::warn!("read error: {e}");
                         flush_batch(&mut batch, &mut partial, line_tx).await;
+                        publish_open(open_tx, &partial, open_since);
                         state_tx.send_replace(ConnectionState::Disconnected {
                             since_ms: 0,
                             attempts: 0,
@@ -342,6 +396,22 @@ async fn reader_loop(
             }
         }
     }
+}
+
+/// Tell readers what has arrived since the last delimiter.
+fn publish_open(open_tx: &watch::Sender<Option<OpenLine>>, partial: &[u8], since_ns: i64) {
+    let next = (!partial.is_empty()).then(|| OpenLine {
+        timestamp_ns: since_ns,
+        payload: String::from_utf8_lossy(partial).into_owned(),
+    });
+    open_tx.send_if_modified(|current| {
+        if *current == next {
+            false
+        } else {
+            *current = next;
+            true
+        }
+    });
 }
 
 fn process_bytes(
@@ -412,6 +482,39 @@ mod tests {
         assert_eq!(lines[0].payload, "hello");
         assert_eq!(lines[1].payload, "world");
         assert_eq!(lines[2].payload, "test");
+    }
+
+    #[tokio::test]
+    async fn a_prompt_without_line_ending_is_visible_as_the_open_line() {
+        let (mock, ctrl) = mock_serial(100);
+        let storage = test_storage();
+        let handle = spawn_reader(mock, &storage, &test_config());
+
+        ctrl.feed_data(b"booted\nLogin: ").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        let open = handle.open_line().expect("the prompt is open");
+        assert_eq!(open.payload, "Login: ");
+        assert!(open.timestamp_ns > 0);
+
+        // The echo of what is typed grows the same open line.
+        ctrl.feed_data(b"ad").await;
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        assert_eq!(handle.open_line().expect("still open").payload, "Login: ad");
+        assert_eq!(
+            handle.open_line().unwrap().timestamp_ns,
+            open.timestamp_ns,
+            "the open line keeps the time of its first byte"
+        );
+
+        // The delimiter closes it, and it is stored without waiting for the
+        // flush interval.
+        ctrl.feed_data(b"min\n").await;
+        tokio::time::sleep(Duration::from_millis(30)).await;
+        assert_eq!(handle.open_line(), None);
+        let lines = storage.lock().unwrap().read_lines(1, 10).unwrap();
+        let payloads: Vec<&str> = lines.iter().map(|l| l.payload.as_str()).collect();
+        assert_eq!(payloads, ["booted", "Login: admin"]);
+        handle.shutdown().await;
     }
 
     #[tokio::test]

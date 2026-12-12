@@ -45,6 +45,21 @@ use crate::storage::SqliteStorage;
 #[cfg(any(feature = "monitor", feature = "tui"))]
 const LINK_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(500);
 
+/// How often the open line is read back from the daemon.
+///
+/// The open line is a prompt and the echo of what the user types into it, so
+/// it has to keep up with typing. A tenth of a second does, and a local
+/// socket request is cheap at that rate.
+#[cfg(any(feature = "monitor", feature = "tui"))]
+const OPEN_LINE_POLL_INTERVAL: std::time::Duration = std::time::Duration::from_millis(100);
+
+/// Polls skipped after the daemon refused the open-line request.
+///
+/// A daemon of an older build does not know the request. It goes on being
+/// asked, now and then, because it may be replaced while the surface runs.
+#[cfg(any(feature = "monitor", feature = "tui"))]
+const OPEN_LINE_BACKOFF_TICKS: u32 = 50;
+
 /// Resolve the data directory for an attached session.
 ///
 /// Reads the same configuration the daemon reads, so both agree on where the
@@ -72,7 +87,8 @@ pub(crate) fn gui_data_dir() -> std::path::PathBuf {
 pub struct SessionKeepalive {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     link: tokio::sync::watch::Receiver<ConnectionState>,
-    poller: Mutex<Option<tokio::task::JoinHandle<()>>>,
+    open_line: tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>,
+    pollers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// Keeps the daemon from stopping through idleness while the session
     /// lives (#114). Released when the session ends.
     _lease: crate::ipc::LeaseKeeper,
@@ -82,16 +98,28 @@ pub struct SessionKeepalive {
 impl SessionKeepalive {
     fn new(
         runtime: tokio::runtime::Runtime,
-        link: tokio::sync::watch::Receiver<ConnectionState>,
-        poller: tokio::task::JoinHandle<()>,
+        (link, link_poller): (
+            tokio::sync::watch::Receiver<ConnectionState>,
+            tokio::task::JoinHandle<()>,
+        ),
+        (open_line, open_poller): (
+            tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>,
+            tokio::task::JoinHandle<()>,
+        ),
         lease: crate::ipc::LeaseKeeper,
     ) -> Arc<Self> {
         Arc::new(Self {
             runtime: Mutex::new(Some(runtime)),
             link,
-            poller: Mutex::new(Some(poller)),
+            open_line,
+            pollers: Mutex::new(vec![link_poller, open_poller]),
             _lease: lease,
         })
+    }
+
+    /// Watch on the text the port received since its last delimiter.
+    pub fn open_line(&self) -> tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>> {
+        self.open_line.clone()
     }
 
     /// What the daemon last reported about the hardware.
@@ -128,12 +156,13 @@ impl Drop for SessionKeepalive {
     fn drop(&mut self) {
         // The port stays open on the daemon on purpose. Only this process's
         // view of it ends here.
-        let poller = self
-            .poller
-            .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .take();
-        if let Some(poller) = poller {
+        let pollers = std::mem::take(
+            &mut *self
+                .pollers
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner),
+        );
+        for poller in pollers {
             poller.abort();
         }
         let taken = {
@@ -906,6 +935,52 @@ fn spawn_link_poller(
     (rx, poller)
 }
 
+/// Keep a watch on the open line of a port the daemon holds.
+#[cfg(any(feature = "monitor", feature = "tui"))]
+fn spawn_open_line_poller(
+    port: &str,
+    client: &Arc<IpcClient>,
+    runtime: &tokio::runtime::Handle,
+) -> (
+    tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>,
+    tokio::task::JoinHandle<()>,
+) {
+    let (tx, rx) = tokio::sync::watch::channel(None);
+    let port = port.to_string();
+    let client = Arc::clone(client);
+    let poller = runtime.spawn(async move {
+        let mut ticker = tokio::time::interval(OPEN_LINE_POLL_INTERVAL);
+        ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+        let mut skip = 0u32;
+        loop {
+            ticker.tick().await;
+            if tx.is_closed() {
+                return;
+            }
+            if skip > 0 {
+                skip -= 1;
+                continue;
+            }
+            let payload = RequestPayload::GetOpenLine { port: port.clone() };
+            if let Ok(ResponsePayload::OpenLine(open)) = client.send(payload).await {
+                tx.send_if_modified(|current| {
+                    if *current == open {
+                        false
+                    } else {
+                        *current = open;
+                        true
+                    }
+                });
+            } else {
+                // An older daemon, or a port that has gone: nothing in flight.
+                tx.send_if_modified(|current| current.take().is_some());
+                skip = OPEN_LINE_BACKOFF_TICKS;
+            }
+        }
+    });
+    (rx, poller)
+}
+
 /// Ask the daemon to hold the port, then assemble what a surface needs.
 ///
 /// A port the daemon already holds is left as it is rather than reconfigured.
@@ -982,7 +1057,8 @@ fn attach_session(
             .map_err(|e| format!("failed to open capture database: {e}"))?,
     ));
 
-    let (link, poller) = spawn_link_poller(port, &client, &handle, state);
+    let link = spawn_link_poller(port, &client, &handle, state);
+    let open_line = spawn_open_line_poller(port, &client, &handle);
     let lease = crate::ipc::LeaseKeeper::start((*client).clone(), kind);
 
     Ok(SessionParts {
@@ -991,7 +1067,7 @@ fn attach_session(
         #[cfg(feature = "tui")]
         shared_storage,
         client,
-        keepalive: SessionKeepalive::new(runtime, link, poller, lease),
+        keepalive: SessionKeepalive::new(runtime, link, open_line, lease),
         history,
     })
 }
@@ -1200,6 +1276,7 @@ fn run_tui_attached(
 
     let context = crate::tui::TuiContext {
         link: parts.keepalive.link(),
+        open_line: Some(parts.keepalive.open_line()),
         action: Some(daemon_action(port, &parts.client, runtime.clone())),
         macros: macro_names(config_path),
         toggle: Some(daemon_toggle(port, &parts.client, runtime.clone())),

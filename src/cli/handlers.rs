@@ -175,7 +175,14 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             follow,
             timestamps,
             json,
+            raw,
         } => {
+            let style = output::LineStyle {
+                timestamps,
+                json,
+                color,
+                raw,
+            };
             let window = ReadWindow {
                 start_id: from,
                 after_id: after,
@@ -185,11 +192,14 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
                 wait_ms: Some(wait_ms),
             };
             if follow {
-                follow_port(session, &port, window, timestamps, json, color)
+                follow_port(session, &port, window, style)
             } else {
                 let page = read_page(session, &port, window)?;
                 for line in &page.lines {
-                    output::print_line(line, timestamps, json, color);
+                    output::print_line(line, style);
+                }
+                if let Some(open) = &page.open_line {
+                    output::print_open_line(open, style);
                 }
                 Ok(())
             }
@@ -838,11 +848,9 @@ fn follow_port(
     session: &Session,
     port: &str,
     window: ReadWindow,
-    timestamps: bool,
-    json: bool,
-    color: bool,
+    style: output::LineStyle,
 ) -> Result<(), CliError> {
-    follow_until(session, port, window, (timestamps, json, color), async {
+    follow_until(session, port, window, style, async {
         let _ = tokio::signal::ctrl_c().await;
     })
 }
@@ -852,9 +860,13 @@ fn follow_until(
     session: &Session,
     port: &str,
     window: ReadWindow,
-    (timestamps, json, color): (bool, bool, bool),
+    style: output::LineStyle,
     stop: impl std::future::Future<Output = ()>,
 ) -> Result<(), CliError> {
+    // The open line is drawn in place and redrawn as it grows, which only a
+    // terminal can show. A pipe or JSON gets each line once, when it ends.
+    let live = !style.json && std::io::IsTerminal::is_terminal(&std::io::stdout());
+    let mut shown_open: Option<String> = None;
     // Seed from the requested window, then continue by id.
     let initial = ReadWindow {
         tail: window.tail.or(Some(20)),
@@ -863,7 +875,10 @@ fn follow_until(
     };
     let mut page = read_page(session, port, initial)?;
     for line in &page.lines {
-        output::print_line(line, timestamps, json, color);
+        output::print_line(line, style);
+    }
+    if live {
+        redraw_open(&mut shown_open, &[], page.open_line.as_ref(), style);
     }
     let mut last_id = page.next_after_id;
 
@@ -894,8 +909,12 @@ fn follow_until(
                     let ResponsePayload::Lines(next) = response else {
                         return Err(unexpected(&response));
                     };
-                    for line in &next.lines {
-                        output::print_line(line, timestamps, json, color);
+                    if live {
+                        redraw_open(&mut shown_open, &next.lines, next.open_line.as_ref(), style);
+                    } else {
+                        for line in &next.lines {
+                            output::print_line(line, style);
+                        }
                     }
                     if !next.lines.is_empty() {
                         last_id = next.next_after_id;
@@ -907,6 +926,41 @@ fn follow_until(
     })?;
     let _ = page;
     Ok(())
+}
+
+/// Print new lines and the open line on a terminal.
+///
+/// The open line stands on the last row without a line ending. Before
+/// anything else is printed it is erased, so a prompt that has become a
+/// stored line, or has grown, is not shown twice.
+fn redraw_open(
+    shown: &mut Option<String>,
+    lines: &[crate::storage::StoredLine],
+    open: Option<&crate::reader::OpenLine>,
+    style: output::LineStyle,
+) {
+    use std::io::Write as _;
+
+    let next = open.map(|open| output::format_open_line(open, style));
+    if lines.is_empty() && next == *shown {
+        return;
+    }
+    let mut stdout = std::io::stdout().lock();
+    if shown.take().is_some() {
+        // Back to the start of the row and clear it.
+        let _ = write!(stdout, "\r\x1b[2K");
+    }
+    for line in lines {
+        let _ = stdout.flush();
+        drop(stdout);
+        output::print_line(line, style);
+        stdout = std::io::stdout().lock();
+    }
+    if let Some(text) = &next {
+        let _ = write!(stdout, "{text}");
+    }
+    let _ = stdout.flush();
+    *shown = next;
 }
 
 fn write(
@@ -1034,7 +1088,15 @@ fn flash(
 
     if monitor {
         println!("\n━━━ Following serial output (Ctrl+C to exit) ━━━\n");
-        return follow_port(session, port, ReadWindow::default(), false, false, color);
+        return follow_port(
+            session,
+            port,
+            ReadWindow::default(),
+            output::LineStyle {
+                color,
+                ..output::LineStyle::default()
+            },
+        );
     }
     Ok(())
 }
@@ -1140,7 +1202,7 @@ mod tests {
                 &session,
                 "mock_follow",
                 ReadWindow::default(),
-                (false, false, false),
+                output::LineStyle::default(),
                 async {
                     let _ = stopped.await;
                 },

@@ -290,6 +290,12 @@ pub struct LinesPage {
     pub total_lines: u64,
     /// Id to pass as `after_id` for the next read.
     pub next_after_id: i64,
+    /// Text received after the last stored line and not yet ended by a
+    /// delimiter, such as a prompt. Present only when the page reaches the
+    /// end of the capture. It is not a line yet: it has no id, and it moves
+    /// into the capture once the delimiter arrives.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub open_line: Option<crate::reader::OpenLine>,
 }
 
 /// How a search query is interpreted.
@@ -453,6 +459,8 @@ pub enum RequestPayload {
     ReadLines { port: String, window: ReadWindow },
     /// Connection state and buffer statistics of a port.
     GetStatus { port: String },
+    /// The text received on a port since its last delimiter.
+    GetOpenLine { port: String },
     /// Write data to a serial port (UTF-8 text or hex).
     WriteData {
         port: String,
@@ -613,6 +621,7 @@ impl RequestPayload {
             | Self::ClosePort { name } => Some(name),
             Self::ReadLines { port, .. }
             | Self::GetStatus { port }
+            | Self::GetOpenLine { port }
             | Self::WriteData { port, .. }
             | Self::SendBreak { port, .. }
             | Self::SendFile { port, .. }
@@ -669,6 +678,8 @@ pub enum ResponsePayload {
     PortClosed { name: String },
     /// Lines retrieved from port buffer.
     Lines(LinesPage),
+    /// The text received since the last delimiter, if any.
+    OpenLine(Option<crate::reader::OpenLine>),
     /// Connection state and buffer statistics.
     Status {
         name: String,
@@ -801,12 +812,25 @@ mod tests {
                 }],
                 total_lines: 1,
                 next_after_id: 1,
+                open_line: Some(crate::reader::OpenLine {
+                    timestamp_ns: 2_000_000,
+                    payload: "Login: ".to_string(),
+                }),
             })),
         };
 
         let json = serde_json::to_string(&resp).unwrap();
         let deserialized: RpcResponse = serde_json::from_str(&json).unwrap();
         assert_eq!(resp, deserialized);
+    }
+
+    #[test]
+    fn a_page_from_an_older_daemon_has_no_open_line() {
+        let json = r#"{"lines":[],"total_lines":0,"next_after_id":0}"#;
+        let page: LinesPage = serde_json::from_str(json).unwrap();
+        assert_eq!(page.open_line, None);
+        // And a page without one leaves the field out for older clients.
+        assert!(!serde_json::to_string(&page).unwrap().contains("open_line"));
     }
 
     #[test]
