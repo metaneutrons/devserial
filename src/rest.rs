@@ -13,9 +13,10 @@
 //! down where it is made: the bind happens inside the request that asked for
 //! it, so the answer says what happened; a request to loopback needs no token
 //! while a bind to anything else refuses to start without one and without TLS
-//! (see [`tls`] for why both); and flashing,
-//! the one operation too slow to answer inside a request, is handed to a job
-//! whose output is a stream.
+//! (both, since a token sent over plain HTTP can be read and replayed by
+//! every host on the path; the `tls` module says more); and flashing, the one
+//! operation too slow to answer inside a request, is handed to a job whose
+//! output is a stream.
 
 // A handler's error is an `axum::Response`, which is 128 bytes, and clippy
 // calls that a large `Err`. Boxing it would mean every handler wrapping and
