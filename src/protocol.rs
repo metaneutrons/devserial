@@ -377,6 +377,11 @@ pub enum LeaseKind {
     Mcp,
     /// `devserial read --follow`.
     Follow,
+    /// The daemon's own SSH server (`[ssh_server]`), which holds it for as
+    /// long as it listens: a daemon that stopped through idleness would take
+    /// the only way in from another machine with it.
+    #[serde(rename = "ssh-server")]
+    SshServer,
 }
 
 impl fmt::Display for LeaseKind {
@@ -386,6 +391,7 @@ impl fmt::Display for LeaseKind {
             Self::Tui => "TUI",
             Self::Mcp => "MCP",
             Self::Follow => "read --follow",
+            Self::SshServer => "SSH server",
         })
     }
 }

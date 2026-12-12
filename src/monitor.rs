@@ -1400,11 +1400,13 @@ impl PortConfigDialogState {
     /// cause this window brings about itself.
     #[must_use]
     pub fn explain_failure(&self, error: &str) -> String {
+        // A devserial:// target explains its own host key failures; this is
+        // about the machine's ssh.
         let strict = self
             .target()
             .ok()
             .and_then(|target| target.remote)
-            .is_some_and(|_| self.discovered_destination.is_some());
+            .is_some_and(|remote| !remote.is_builtin() && self.discovered_destination.is_some());
         if strict && error.to_ascii_lowercase().contains("host key") {
             format!(
                 "{error}\n\nA daemon found on the network is only reached if ssh already knows \
@@ -1444,7 +1446,9 @@ impl PortConfigDialogState {
                 )
                 .on_hover_text(
                     "Empty for the daemon on this machine. Otherwise an SSH destination: host, \
-                     user@host or ssh://user@host:port, as with --remote.",
+                     user@host or ssh://user@host:port, as with --remote. A daemon with its own \
+                     SSH server is devserial://host; paste the link from `devserial remote \
+                     invite` there once to pair.",
                 );
             response.context_menu(|ui| {
                 text_edit_context_menu(ui, &mut self.remote_input);

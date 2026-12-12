@@ -1,0 +1,209 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Fabian Schmieder
+
+//! The daemon's own SSH server, for machines without one, and the client
+//! that reaches it.
+//!
+//! `--remote host` goes through the `ssh` of this machine to the SSH server of
+//! the other one. Where that machine has no SSH server (Windows, mostly), its
+//! daemon can listen itself (`[ssh_server] enabled = true`), and a client
+//! reaches it as `devserial://host[:port]`. It is still SSH: the same
+//! protocol, host keys and public keys, with devserial keeping its own
+//! `known_hosts` and its own list of allowed keys, and offering nothing but
+//! the devserial bridge.
+//!
+//! Getting two machines to know each other takes one step: `devserial remote
+//! invite` on the daemon's machine prints a link with its host key and a
+//! one-time token, and the client uses the link once (see [`link`] and
+//! [`invite`]). A key that is already set up can be allowed directly with
+//! `devserial remote allow`.
+
+pub mod link;
+
+#[cfg(feature = "ssh")]
+pub mod client;
+#[cfg(feature = "ssh")]
+pub mod invite;
+#[cfg(feature = "ssh")]
+pub mod keys;
+#[cfg(feature = "ssh")]
+pub mod server;
+
+/// The server and the client together, over a real TCP connection, against
+/// a daemon of the test's own.
+#[cfg(all(test, feature = "ssh"))]
+mod tests {
+    use std::sync::{Arc, Mutex};
+    use std::time::Duration;
+
+    use super::client::{ClientOptions, exchange_with, forget};
+    use super::keys::{self, ClientKeyStore};
+    use super::{invite, link, server};
+    use crate::ipc::{IpcClient, IpcServer};
+    use crate::protocol::{RequestPayload, ResponsePayload, RpcRequest, RpcResponse};
+    use crate::remote::RemoteTarget;
+
+    struct Bench {
+        dir: tempfile::TempDir,
+        port: u16,
+        fingerprint: String,
+        stop: tokio::sync::broadcast::Sender<()>,
+    }
+
+    impl Bench {
+        fn state(&self) -> std::path::PathBuf {
+            keys::state_dir(self.dir.path())
+        }
+
+        fn target(&self, fragment: Option<&str>) -> RemoteTarget {
+            let mut spec = format!("devserial://127.0.0.1:{}", self.port);
+            if let Some(fragment) = fragment {
+                spec.push('#');
+                spec.push_str(fragment);
+            }
+            RemoteTarget::parse(&spec, None).expect("target")
+        }
+
+        fn invitation(&self) -> RemoteTarget {
+            let token = invite::create(&self.state(), invite::DEFAULT_VALIDITY).expect("invite");
+            let link = link::link("127.0.0.1", self.port, &self.fingerprint, Some(&token));
+            RemoteTarget::parse(&link, None).expect("link")
+        }
+    }
+
+    async fn bench() -> Bench {
+        let dir = tempfile::tempdir().expect("dir");
+        let endpoint = dir.path().join("d.sock");
+        let mut config = crate::config::Config::default();
+        config.global.data_dir = dir.path().to_path_buf();
+        config.global.archive_dir = dir.path().join("archive");
+        let engine = crate::engine::CommandEngine::new(
+            crate::port_manager::PortManagerHandle::new(),
+            Arc::new(Mutex::new(
+                crate::state::StateDb::open_memory().expect("state"),
+            )),
+            Arc::new(config),
+        );
+        let daemon = IpcServer::new(engine, endpoint.clone(), dir.path().join("d.pid"));
+        let (stop, stopped) = tokio::sync::broadcast::channel::<()>(1);
+        tokio::spawn(async move {
+            let _ = daemon.run(stopped).await;
+        });
+        let client = IpcClient::new(endpoint).with_timeout(Duration::from_secs(5));
+        while !client.is_alive().await {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let state = keys::state_dir(dir.path());
+        let host_key = keys::host_key(&state).expect("host key");
+        let fingerprint = keys::fingerprint(host_key.public_key());
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let shared = Arc::new(server::Shared { dir: state, client });
+        let mut until = stop.subscribe();
+        tokio::spawn(async move {
+            let _ = server::serve(listener, host_key, shared, async move {
+                let _ = until.recv().await;
+            })
+            .await;
+        });
+        Bench {
+            dir,
+            port,
+            fingerprint,
+            stop,
+        }
+    }
+
+    /// A client machine: its own state, its own key, nothing from `~/.ssh`
+    /// or an agent.
+    fn machine(dir: &tempfile::TempDir, name: &str) -> ClientOptions {
+        let state = dir.path().join(name);
+        ClientOptions {
+            store: ClientKeyStore::File(state.clone()),
+            dir: state,
+            agent: false,
+            ssh_dir: None,
+        }
+    }
+
+    async fn ping(target: &RemoteTarget, options: &ClientOptions) -> Result<(), String> {
+        let mut line = serde_json::to_vec(&RpcRequest {
+            id: 7,
+            payload: RequestPayload::Ping,
+        })
+        .expect("encode");
+        line.push(b'\n');
+        let answer = exchange_with(target, &line, options).await?;
+        let response: RpcResponse = serde_json::from_slice(&answer).expect("decode");
+        assert_eq!(response.id, 7);
+        match response.result {
+            Ok(ResponsePayload::Pong) => Ok(()),
+            other => Err(format!("unexpected answer {other:?}")),
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_pairs_a_machine_once_and_only_known_keys_get_in() {
+        let bench = bench().await;
+        let clients = tempfile::tempdir().expect("dir");
+        let laptop = machine(&clients, "laptop");
+        let other = machine(&clients, "other");
+
+        // Unknown host, no link: refused before logging in.
+        let plain = bench.target(None);
+        let refused = ping(&plain, &laptop).await.expect_err("an unknown host");
+        assert!(refused.contains("not known yet"), "{refused}");
+
+        // The invitation pairs the laptop, and records both sides.
+        let invitation = bench.invitation();
+        ping(&invitation, &laptop).await.expect("paired");
+        assert_eq!(keys::allowed_keys(&bench.state()).expect("keys").len(), 1);
+        forget(&plain, &laptop);
+        ping(&plain, &laptop).await.expect("known from now on");
+
+        // The same invitation does nothing for a second machine. That one
+        // still learns the host key from the fingerprint in the link.
+        let refused = ping(&invitation, &other).await.expect_err("a used token");
+        assert!(refused.contains("refused the invitation"), "{refused}");
+        let refused = ping(&plain, &other).await.expect_err("not allowed");
+        assert!(
+            refused.contains("allows none of this machine's keys"),
+            "{refused}"
+        );
+
+        // Allowing its key by hand lets it in.
+        let key = other
+            .store
+            .load()
+            .expect("load")
+            .expect("made while pairing");
+        keys::allow(&bench.state(), &[key.public_key().clone()]).expect("allow");
+        ping(&plain, &other).await.expect("allowed");
+
+        // A revoked key gets no new connection.
+        keys::revoke(&bench.state(), &keys::fingerprint(key.public_key())).expect("revoke");
+        forget(&plain, &other);
+        assert!(ping(&plain, &other).await.is_err());
+
+        let _ = bench.stop.send(());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_link_for_another_machine_sends_nothing() {
+        let bench = bench().await;
+        let clients = tempfile::tempdir().expect("dir");
+        let laptop = machine(&clients, "laptop");
+        let token = invite::create(&bench.state(), invite::DEFAULT_VALIDITY).expect("invite");
+        let forged = format!("fp=SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU&pair={token}");
+        let refused = ping(&bench.target(Some(&forged)), &laptop)
+            .await
+            .expect_err("another host key");
+        assert!(refused.contains("but the link names"), "{refused}");
+        // The token was never presented, so it still works.
+        assert!(invite::consume(&bench.state(), &token));
+        let _ = bench.stop.send(());
+    }
+}

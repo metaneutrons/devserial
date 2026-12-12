@@ -37,6 +37,179 @@ pub fn ipc_bridge(socket: Option<PathBuf>, config: Option<PathBuf>) -> Result<()
         .map_err(CliError::Message)
 }
 
+/// `devserial remote …`: the keys of the daemon's own SSH server on this
+/// machine, and pairing this machine with another daemon.
+///
+/// # Errors
+/// Returns a readable reason when the configuration, a key or a link cannot
+/// be used, or the pairing fails.
+#[cfg(feature = "ssh")]
+pub fn remote_keys(
+    action: crate::cli::RemoteAction,
+    config_path: Option<&std::path::Path>,
+) -> Result<(), CliError> {
+    use crate::cli::RemoteAction;
+
+    let config = crate::config::load_config(config_path)?;
+    let dir = crate::ssh::keys::state_dir(&config.global.data_dir);
+    match action {
+        RemoteAction::Key => remote_key(),
+        RemoteAction::Allow { key } => remote_allow(&dir, key, &config),
+        RemoteAction::Revoke { key } => {
+            let removed = crate::ssh::keys::revoke(&dir, &key).map_err(CliError::Message)?;
+            if removed == 0 {
+                return Err(CliError::msg("no allowed key matches"));
+            }
+            println!("{removed} key(s) removed. Connections already open stay until they end.");
+            Ok(())
+        }
+        RemoteAction::List => remote_list(&dir, &config),
+        RemoteAction::Invite { host, valid } => remote_invite(&dir, host, valid, &config),
+        RemoteAction::Pair { link } => remote_pair(&link),
+    }
+}
+
+/// `devserial remote key`.
+#[cfg(feature = "ssh")]
+fn remote_key() -> Result<(), CliError> {
+    let options = crate::ssh::client::ClientOptions::for_user();
+    let key = options.store.load_or_create().map_err(CliError::Message)?;
+    let line = key
+        .public_key()
+        .to_openssh()
+        .map_err(|e| CliError::msg(e.to_string()))?;
+    println!("{line}");
+    eprintln!(
+        "Kept in {}. On the other machine: devserial remote allow \"{line}\"",
+        options.store.describe()
+    );
+    Ok(())
+}
+
+/// `devserial remote allow`.
+#[cfg(feature = "ssh")]
+fn remote_allow(
+    dir: &std::path::Path,
+    key: String,
+    config: &crate::config::Config,
+) -> Result<(), CliError> {
+    use crate::ssh::keys;
+    let text = if key == "-" {
+        let mut text = String::new();
+        std::io::stdin().read_to_string(&mut text)?;
+        text
+    } else if std::path::Path::new(&key).is_file() {
+        std::fs::read_to_string(&key)
+            .map_err(|e| CliError::msg(format!("cannot read {key}: {e}")))?
+    } else {
+        key
+    };
+    let given = keys::parse_public_keys(&text).map_err(CliError::Message)?;
+    let added = keys::allow(dir, &given).map_err(CliError::Message)?;
+    for key in &given {
+        println!("{}  {}", keys::fingerprint(key), key.comment());
+    }
+    println!(
+        "{added} key(s) added, {} already allowed.",
+        given.len() - added
+    );
+    if !config.ssh_server.enabled {
+        println!("{}", ssh_server_off_hint());
+    }
+    Ok(())
+}
+
+/// `devserial remote list`.
+#[cfg(feature = "ssh")]
+fn remote_list(dir: &std::path::Path, config: &crate::config::Config) -> Result<(), CliError> {
+    use crate::ssh::keys;
+    let host = keys::host_key(dir).map_err(CliError::Message)?;
+    println!("Host key: {}", keys::fingerprint(host.public_key()));
+    if config.ssh_server.enabled {
+        println!(
+            "SSH server: on, {}:{}",
+            config.ssh_server.bind, config.ssh_server.port
+        );
+    } else {
+        println!("SSH server: off. {}", ssh_server_off_hint());
+    }
+    let allowed = keys::allowed_keys(dir).map_err(CliError::Message)?;
+    if allowed.is_empty() {
+        println!("No key is allowed yet.");
+    } else {
+        println!("Allowed keys:");
+        for key in &allowed {
+            println!("  {}  {}", keys::fingerprint(key), key.comment());
+        }
+    }
+    Ok(())
+}
+
+/// `devserial remote invite`.
+#[cfg(feature = "ssh")]
+fn remote_invite(
+    dir: &std::path::Path,
+    host: Option<String>,
+    valid: crate::lifecycle::IdleTimeout,
+    config: &crate::config::Config,
+) -> Result<(), CliError> {
+    use crate::ssh::{invite, keys};
+    if valid.0.is_zero() {
+        return Err(CliError::msg("an invitation has to be valid for some time"));
+    }
+    let host = match host {
+        Some(host) => host,
+        None => crate::discovery::local_host_label()
+            .map(|label| format!("{label}.local"))
+            .ok_or_else(|| {
+                CliError::msg("this machine's name is unusable in a link; give --host")
+            })?,
+    };
+    let host_key = keys::host_key(dir).map_err(CliError::Message)?;
+    let token = invite::create(dir, valid.0).map_err(CliError::Message)?;
+    let fingerprint = keys::fingerprint(host_key.public_key());
+    println!(
+        "{}",
+        crate::ssh::link::link(&host, config.ssh_server.port, &fingerprint, Some(&token))
+    );
+    eprintln!(
+        "Works once, for {}. On the other machine: devserial remote pair '<link>'",
+        crate::lifecycle::format_remaining(valid.0.as_secs())
+    );
+    if !config.ssh_server.enabled {
+        eprintln!("{}", ssh_server_off_hint());
+    }
+    Ok(())
+}
+
+/// `devserial remote pair`.
+#[cfg(feature = "ssh")]
+fn remote_pair(link: &str) -> Result<(), CliError> {
+    let target = crate::remote::RemoteTarget::parse(link, None).map_err(CliError::Message)?;
+    if !target.is_builtin() || target.pairing().is_none() {
+        return Err(CliError::msg(
+            "that is not a link from `devserial remote invite` (devserial://…#fp=…)",
+        ));
+    }
+    let spec = target.spec();
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let client = IpcClient::new(paths::default_socket_path()).with_remote(Some(target));
+    match runtime.block_on(client.send(RequestPayload::Ping))? {
+        ResponsePayload::Pong => {
+            println!("Paired. Reach that daemon with --remote {spec}");
+            Ok(())
+        }
+        other => Err(CliError::msg(format!("unexpected answer: {other:?}"))),
+    }
+}
+
+#[cfg(feature = "ssh")]
+const fn ssh_server_off_hint() -> &'static str {
+    "This machine's SSH server is off; set `[ssh_server] enabled = true` and restart the daemon."
+}
+
 /// Polling interval while following a port.
 const FOLLOW_INTERVAL: Duration = Duration::from_millis(50);
 /// Lines requested per poll while following.
@@ -475,6 +648,11 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
         | Command::Discover { .. }
         | Command::Skill { .. }
         | Command::IpcBridge => Err(CliError::msg("command is not a remote operation")),
+
+        #[cfg(feature = "ssh")]
+        Command::Remote { .. } | Command::SshServer => {
+            Err(CliError::msg("command is not a remote operation"))
+        }
 
         // Handled before reaching this router: it decides for itself whether
         // to start a daemon, which this router always does.

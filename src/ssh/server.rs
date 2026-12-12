@@ -1,0 +1,453 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Fabian Schmieder
+
+//! The daemon's own SSH server.
+//!
+//! It runs as a child process of the daemon (`devserial ssh-server`), not
+//! inside it. The daemon holds the serial ports, and the SSH server is the
+//! part that talks to the network before anybody has logged in: the SSH
+//! library had several advisories in 2026 for allocations an unauthenticated
+//! peer could drive (all fixed in the version used). Should such a fault
+//! recur, it ends the child, which the daemon starts again, and not the
+//! process that holds the devices.
+//!
+//! What it serves is exactly what `ssh host devserial ipc-bridge` serves: one
+//! request line per channel, answered by the daemon and sent back. Nothing
+//! else is offered. Public keys are the only way to log in, there is no shell,
+//! no forwarding and no subsystem, and a channel that asks for a command
+//! other than the bridge is refused, so a stock `ssh -p 2222 host devserial
+//! ipc-bridge` works and nothing more does.
+//!
+//! The server holds a lease on the daemon (`SSH server` in `daemon
+//! --status`), since a daemon that stopped through idleness would take the
+//! only way in from another machine with it. It also notices when the daemon
+//! is gone and ends itself.
+
+use std::net::SocketAddr;
+use std::path::PathBuf;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::Duration;
+
+use russh::server::{Auth, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
+use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
+use tokio::net::TcpListener;
+use tokio::sync::Semaphore;
+
+use super::{invite, keys};
+use crate::ipc::IpcClient;
+
+/// The user name a client presents with a pairing token: `pair-<token>`.
+pub const PAIR_USER_PREFIX: &str = "pair-";
+
+/// Connections served at once. More wait for a free place.
+const MAX_CONNECTIONS: usize = 16;
+
+/// Channels one connection may have open at once.
+const MAX_CHANNELS: usize = 32;
+
+/// How long a connection may take to log in before it is dropped.
+const LOGIN_DEADLINE: Duration = Duration::from_secs(30);
+
+/// How long an idle connection is kept.
+const IDLE: Duration = Duration::from_mins(10);
+
+/// What every connection needs.
+pub struct Shared {
+    /// The SSH state directory: host key, allowed keys, invitations.
+    pub dir: PathBuf,
+    /// The daemon the requests go to.
+    pub client: IpcClient,
+}
+
+/// The library's configuration for this server.
+fn config(host_key: russh::keys::PrivateKey) -> russh::server::Config {
+    russh::server::Config {
+        methods: MethodSet::from(&[MethodKind::PublicKey][..]),
+        auth_rejection_time: Duration::from_secs(1),
+        // OpenSSH asks with "none" first to learn the methods; answering that
+        // at once costs nothing and tells nobody anything.
+        auth_rejection_time_initial: Some(Duration::ZERO),
+        keys: vec![host_key],
+        max_auth_attempts: 6,
+        inactivity_timeout: Some(IDLE),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        nodelay: true,
+        ..russh::server::Config::default()
+    }
+}
+
+/// Serve connections from `listener` until `shutdown` resolves.
+///
+/// # Errors
+/// Returns a readable reason when accepting connections fails for good.
+pub async fn serve(
+    listener: TcpListener,
+    host_key: russh::keys::PrivateKey,
+    shared: Arc<Shared>,
+    shutdown: impl std::future::Future<Output = ()>,
+) -> Result<(), String> {
+    let config = Arc::new(config(host_key));
+    let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    tokio::pin!(shutdown);
+    loop {
+        let permit = tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            permit = Arc::clone(&places).acquire_owned() => {
+                permit.map_err(|_| "the connection limit closed".to_string())?
+            }
+        };
+        let (stream, peer) = tokio::select! {
+            () = &mut shutdown => return Ok(()),
+            accepted = listener.accept() => match accepted {
+                Ok(accepted) => accepted,
+                Err(e) => {
+                    // A peer that resets before the accept completes is not
+                    // a reason to stop listening.
+                    tracing::debug!(error = %e, "accept failed");
+                    continue;
+                }
+            },
+        };
+        let _ = stream.set_nodelay(true);
+        let config = Arc::clone(&config);
+        let shared = Arc::clone(&shared);
+        tokio::spawn(async move {
+            let _permit = permit;
+            connection(config, stream, peer, shared).await;
+        });
+    }
+}
+
+/// One connection, from the version exchange to the end.
+async fn connection(
+    config: Arc<russh::server::Config>,
+    stream: tokio::net::TcpStream,
+    peer: SocketAddr,
+    shared: Arc<Shared>,
+) {
+    let logged_in = Arc::new(AtomicBool::new(false));
+    let handler = Connection {
+        shared,
+        peer,
+        logged_in: Arc::clone(&logged_in),
+        channels: Arc::new(Semaphore::new(MAX_CHANNELS)),
+    };
+    let session = match russh::server::start_stream(config, stream, handler).await {
+        Ok((_handle, session)) => session,
+        Err(e) => {
+            tracing::debug!(%peer, error = %e, "SSH handshake failed");
+            return;
+        }
+    };
+    tokio::pin!(session);
+    let deadline = tokio::time::sleep(LOGIN_DEADLINE);
+    tokio::pin!(deadline);
+    let ended = tokio::select! {
+        ended = &mut session => Some(ended),
+        () = &mut deadline => None,
+    };
+    let ended = match ended {
+        Some(ended) => ended,
+        // Dropping the session closes the connection.
+        None if !logged_in.load(Ordering::Acquire) => {
+            tracing::info!(%peer, "dropped a connection that did not log in in time");
+            return;
+        }
+        None => session.await,
+    };
+    if let Err(e) = ended {
+        tracing::debug!(%peer, error = %e, "SSH connection ended with an error");
+    }
+}
+
+/// The server's side of one connection.
+struct Connection {
+    shared: Arc<Shared>,
+    peer: SocketAddr,
+    logged_in: Arc<AtomicBool>,
+    channels: Arc<Semaphore>,
+}
+
+impl Connection {
+    /// Whether the key is allowed, or brings a valid invitation in `user`. A
+    /// key let in by an invitation is added to the allowed keys first, so the
+    /// next connection needs none.
+    fn admit(&self, user: &str, key: &russh::keys::PublicKey) -> bool {
+        if keys::is_allowed(&self.shared.dir, key) {
+            return true;
+        }
+        let Some(token) = user.strip_prefix(PAIR_USER_PREFIX) else {
+            return false;
+        };
+        if !invite::consume(&self.shared.dir, token) {
+            tracing::warn!(
+                peer = %self.peer,
+                key = %keys::fingerprint(key),
+                "refused a pairing: the invitation is unknown, used or expired"
+            );
+            return false;
+        }
+        let mut paired = key.clone();
+        paired.set_comment(format!(
+            "paired {} from {}",
+            chrono::Local::now().format("%Y-%m-%d %H:%M"),
+            self.peer.ip()
+        ));
+        match keys::allow(&self.shared.dir, &[paired]) {
+            Ok(_) => {
+                tracing::info!(
+                    peer = %self.peer,
+                    key = %keys::fingerprint(key),
+                    "paired a new client key"
+                );
+                true
+            }
+            Err(e) => {
+                tracing::warn!(error = %e, "could not record a paired key");
+                false
+            }
+        }
+    }
+}
+
+// The trait's methods are async; these answer without waiting.
+#[allow(clippy::unused_async_trait_impl)]
+impl russh::server::Handler for Connection {
+    type Error = russh::Error;
+
+    async fn auth_publickey_offered(
+        &mut self,
+        user: &str,
+        offer: PublicKeyOffer<'_>,
+    ) -> Result<Auth, Self::Error> {
+        // A key that could be let in proceeds to the signature; any other is
+        // turned down before the client has to sign anything.
+        let could = keys::is_allowed(&self.shared.dir, offer.public_key)
+            || user.starts_with(PAIR_USER_PREFIX);
+        Ok(if could { Auth::Accept } else { Auth::reject() })
+    }
+
+    async fn auth_publickey(
+        &mut self,
+        user: &str,
+        key: VerifiedPublicKey<'_>,
+    ) -> Result<Auth, Self::Error> {
+        if self.admit(user, key.public_key) {
+            self.logged_in.store(true, Ordering::Release);
+            tracing::debug!(peer = %self.peer, key = %keys::fingerprint(key.public_key), "logged in");
+            Ok(Auth::Accept)
+        } else {
+            tracing::info!(
+                peer = %self.peer,
+                key = %keys::fingerprint(key.public_key),
+                "refused a key that is not allowed"
+            );
+            Ok(Auth::reject())
+        }
+    }
+
+    async fn channel_open_session(
+        &mut self,
+        channel: Channel<Msg>,
+        reply: russh::server::ChannelOpenHandle,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        let Ok(place) = Arc::clone(&self.channels).try_acquire_owned() else {
+            reply
+                .reject(russh::ChannelOpenFailure::ResourceShortage)
+                .await;
+            return Ok(());
+        };
+        reply.accept().await;
+        let shared = Arc::clone(&self.shared);
+        tokio::spawn(async move {
+            let _place = place;
+            serve_channel(channel, &shared).await;
+        });
+        Ok(())
+    }
+
+    async fn exec_request(
+        &mut self,
+        channel: ChannelId,
+        data: &[u8],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        if is_bridge_command(data) {
+            session.channel_success(channel)?;
+        } else {
+            session.channel_failure(channel)?;
+            session.close(channel)?;
+        }
+        Ok(())
+    }
+
+    async fn shell_request(
+        &mut self,
+        channel: ChannelId,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)?;
+        session.close(channel)
+    }
+
+    async fn subsystem_request(
+        &mut self,
+        channel: ChannelId,
+        _name: &str,
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)?;
+        session.close(channel)
+    }
+
+    #[allow(clippy::too_many_arguments)] // the library's signature
+    async fn pty_request(
+        &mut self,
+        channel: ChannelId,
+        _term: &str,
+        _col_width: u32,
+        _row_height: u32,
+        _pix_width: u32,
+        _pix_height: u32,
+        _modes: &[(russh::Pty, u32)],
+        session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        session.channel_failure(channel)
+    }
+}
+
+/// Whether an exec request asks for the bridge: `ipc-bridge` alone, or after
+/// a program name as `ssh host devserial ipc-bridge` sends it.
+fn is_bridge_command(command: &[u8]) -> bool {
+    std::str::from_utf8(command).is_ok_and(|command| {
+        let words: Vec<&str> = command.split_whitespace().collect();
+        matches!(words.as_slice(), ["ipc-bridge"] | [_, "ipc-bridge"])
+    })
+}
+
+/// Read one request line from a channel, answer it, and close the channel.
+async fn serve_channel(mut channel: Channel<Msg>, shared: &Shared) {
+    let limit = crate::remote::max_frame_bytes();
+    let mut line = Vec::new();
+    while let Some(message) = channel.wait().await {
+        match message {
+            ChannelMsg::Data { data } => {
+                line.extend_from_slice(&data);
+                if line.len() > limit {
+                    let _ = channel
+                        .extended_data_bytes(1, b"request too large\n".to_vec())
+                        .await;
+                    let _ = channel.exit_status(1).await;
+                    let _ = channel.close().await;
+                    return;
+                }
+                if line.contains(&b'\n') {
+                    break;
+                }
+            }
+            ChannelMsg::Eof => break,
+            _ => {}
+        }
+    }
+    let Some(end) = line.iter().position(|b| *b == b'\n').or_else(|| {
+        // A request without the final newline still counts at end of input.
+        (!line.is_empty()).then_some(line.len())
+    }) else {
+        let _ = channel.close().await;
+        return;
+    };
+    let status = match crate::remote::answer(&shared.client, &line[..end], false).await {
+        Ok(answer) => {
+            let _ = channel.data_bytes(answer).await;
+            0
+        }
+        Err(e) => {
+            let _ = channel
+                .extended_data_bytes(1, format!("{e}\n").into_bytes())
+                .await;
+            1
+        }
+    };
+    let _ = channel.exit_status(status).await;
+    let _ = channel.eof().await;
+    let _ = channel.close().await;
+}
+
+/// Run the server process for the daemon at `socket`: the `ssh-server`
+/// command, which the daemon starts.
+///
+/// # Errors
+/// Returns a readable reason when the state cannot be read, the port cannot
+/// be bound, or the daemon does not answer.
+pub async fn run(socket: PathBuf, config: &crate::config::Config) -> Result<(), String> {
+    let dir = keys::state_dir(&config.global.data_dir);
+    let host_key = keys::host_key(&dir)?;
+    let client = IpcClient::new(socket).with_timeout(Duration::from_secs(5));
+
+    // The daemon starts this process before its own endpoint is up.
+    let mut waited = Duration::ZERO;
+    while !client.is_alive().await {
+        if waited >= Duration::from_secs(30) {
+            return Err("the daemon did not answer".to_string());
+        }
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        waited += Duration::from_millis(200);
+    }
+
+    let address = format!("{}:{}", config.ssh_server.bind, config.ssh_server.port);
+    let listener = TcpListener::bind(&address)
+        .await
+        .map_err(|e| format!("cannot listen on {address}: {e}"))?;
+    tracing::info!(
+        %address,
+        host_key = %keys::fingerprint(host_key.public_key()),
+        "SSH server listening"
+    );
+
+    let _lease =
+        crate::ipc::LeaseKeeper::start(client.clone(), crate::protocol::LeaseKind::SshServer);
+    let shared = Arc::new(Shared {
+        dir,
+        client: client.clone(),
+    });
+    serve(listener, host_key, shared, daemon_gone(client)).await
+}
+
+/// Resolves once the daemon has stopped answering for a while, so the server
+/// ends with it rather than serving a daemon that is no longer there.
+async fn daemon_gone(client: IpcClient) {
+    let mut missed = 0u32;
+    loop {
+        tokio::time::sleep(Duration::from_secs(10)).await;
+        if client.is_alive().await {
+            missed = 0;
+        } else {
+            missed += 1;
+            if missed >= 3 {
+                tracing::info!("the daemon is gone, stopping the SSH server");
+                return;
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn only_the_bridge_runs() {
+        assert!(is_bridge_command(b"ipc-bridge"));
+        assert!(is_bridge_command(b"devserial ipc-bridge"));
+        assert!(is_bridge_command(
+            b"/opt/homebrew/bin/devserial ipc-bridge\n"
+        ));
+        assert!(!is_bridge_command(b"sh -c 'devserial ipc-bridge'"));
+        assert!(!is_bridge_command(b"devserial ipc-bridge; rm -rf /"));
+        assert!(!is_bridge_command(b"ls"));
+        assert!(!is_bridge_command(&[0xff, 0xfe]));
+    }
+}

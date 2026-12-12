@@ -7,7 +7,9 @@
 //! `_devserial._tcp` over mDNS. The announcement is a hint and nothing more:
 //! it names the machine and the port of its SSH server, and a client that
 //! picks it up connects the way `--remote` always has, through `ssh host
-//! devserial ipc-bridge`. devserial opens no listener of its own for this.
+//! devserial ipc-bridge`. The announcement opens no listener. A daemon that
+//! runs its own SSH server (`[ssh_server]`) announces that one instead, as
+//! transport `devserial`, and a client reaches it as `devserial://host:port`.
 //!
 //! # What an announcement carries
 //!
@@ -23,7 +25,9 @@
 //! announcement would connect to whatever host it names, so the client does
 //! not believe it: a discovered target is reached with
 //! `StrictHostKeyChecking=yes`, which refuses a host whose key `ssh` does not
-//! already know, whatever the user's own configuration says. A forged entry
+//! already know, whatever the user's own configuration says. A `devserial://`
+//! target is held to the same rule by devserial's own client, which knows a
+//! host only from a pairing link or an earlier connection. A forged entry
 //! naming an unknown machine fails before a byte of devserial's protocol is
 //! sent. A forged entry naming a known machine at another address meets that
 //! machine's recorded key and fails the same way. What remains is that a
@@ -54,8 +58,10 @@ pub const MAX_FOUND: usize = 64;
 const TXT_VERSION: &str = "version";
 /// TXT key for how the daemon is reached.
 const TXT_TRANSPORT: &str = "transport";
-/// The one transport there is.
+/// Reached through the SSH server of the machine.
 const TRANSPORT_SSH: &str = "ssh";
+/// Reached through the daemon's own SSH server.
+const TRANSPORT_DEVSERIAL: &str = "devserial";
 
 /// Longest instance name kept, the length of one DNS label.
 const MAX_NAME_CHARS: usize = 63;
@@ -72,12 +78,14 @@ pub struct Advertisement {
 }
 
 impl Advertisement {
-    /// Start announcing this daemon.
+    /// Start announcing this daemon. `own_server` is the port of the
+    /// daemon's own SSH server when it runs one; that one is announced then,
+    /// and the machine's SSH server otherwise.
     ///
     /// # Errors
     /// Returns a readable reason when the host name cannot be read, the mDNS
     /// responder cannot start, or the announcement is refused.
-    pub fn start(config: &DiscoveryConfig) -> Result<Self, String> {
+    pub fn start(config: &DiscoveryConfig, own_server: Option<u16>) -> Result<Self, String> {
         let host = local_host_label()
             .ok_or("the host name of this machine cannot be used in an mDNS name")?;
         let name = clean_name(if config.name.trim().is_empty() {
@@ -86,20 +94,23 @@ impl Advertisement {
             &config.name
         })
         .ok_or("the discovery name is empty after removing control characters")?;
-        if config.ssh_port == 0 {
-            return Err("[discovery] ssh_port cannot be 0".to_string());
+        let (transport, port) = own_server.map_or((TRANSPORT_SSH, config.ssh_port), |port| {
+            (TRANSPORT_DEVSERIAL, port)
+        });
+        if port == 0 {
+            return Err("the announced SSH port cannot be 0".to_string());
         }
 
         let properties = [
             (TXT_VERSION, env!("CARGO_PKG_VERSION")),
-            (TXT_TRANSPORT, TRANSPORT_SSH),
+            (TXT_TRANSPORT, transport),
         ];
         let info = ServiceInfo::new(
             SERVICE_TYPE,
             &name,
             &format!("{host}.local."),
             (),
-            config.ssh_port,
+            port,
             &properties[..],
         )
         .map_err(|e| format!("cannot build the announcement: {e}"))?
@@ -134,8 +145,10 @@ pub struct Found {
     pub name: String,
     /// The mDNS host name, without the trailing dot.
     pub host: String,
-    /// Port of that machine's SSH server.
+    /// Port of that machine's SSH server, or of the daemon's own.
     pub ssh_port: u16,
+    /// Whether the port is the daemon's own SSH server.
+    pub own_server: bool,
     /// The devserial version it reports.
     pub version: String,
     /// The addresses the announcement resolved to, for display.
@@ -156,7 +169,12 @@ impl Found {
         addresses: Vec<IpAddr>,
         property: impl Fn(&str) -> Option<String>,
     ) -> Option<Self> {
-        if property(TXT_TRANSPORT).as_deref() != Some(TRANSPORT_SSH) || port == 0 {
+        let own_server = match property(TXT_TRANSPORT).as_deref() {
+            Some(TRANSPORT_SSH) => false,
+            Some(TRANSPORT_DEVSERIAL) => true,
+            _ => return None,
+        };
+        if port == 0 {
             return None;
         }
         let host = host.strip_suffix('.').unwrap_or(host);
@@ -179,6 +197,7 @@ impl Found {
             name,
             host: host.to_string(),
             ssh_port: port,
+            own_server,
             version,
             addresses,
         })
@@ -187,6 +206,14 @@ impl Found {
     /// The SSH destination as `--remote` takes it.
     #[must_use]
     pub fn destination(&self) -> String {
+        if self.own_server {
+            return format!(
+                "{}{}:{}",
+                crate::ssh::link::SCHEME,
+                self.host,
+                self.ssh_port
+            );
+        }
         if self.ssh_port == 22 {
             self.host.clone()
         } else {
@@ -260,7 +287,7 @@ pub fn browse(window: Duration) -> Result<Vec<Found>, String> {
 ///
 /// The first label only: a name such as `bench.example.org` is announced as
 /// `bench.local`, which is what mDNS resolves.
-fn local_host_label() -> Option<String> {
+pub(crate) fn local_host_label() -> Option<String> {
     let full = gethostname::gethostname().to_string_lossy().into_owned();
     let label = full.split('.').next().unwrap_or_default();
     is_host_name(label).then(|| label.to_string())
@@ -369,7 +396,22 @@ mod tests {
     }
 
     #[test]
-    fn only_ssh_announcements_count() {
+    fn a_daemons_own_server_becomes_a_devserial_target() {
+        let found = announced(
+            "lab._devserial._tcp.local.",
+            "lab.local.",
+            2222,
+            &[(TXT_TRANSPORT, TRANSPORT_DEVSERIAL)],
+        )
+        .expect("usable");
+        assert_eq!(found.destination(), "devserial://lab.local:2222");
+        let target = found.target().expect("target");
+        assert!(target.is_builtin());
+        assert!(target.pairing().is_none());
+    }
+
+    #[test]
+    fn only_known_transports_count() {
         assert!(announced("n._devserial._tcp.local.", "n.local.", 22, &[]).is_none());
         assert!(
             announced(
@@ -431,7 +473,7 @@ mod tests {
             name: format!("devserial-test-{}", std::process::id()),
             ssh_port: 22,
         };
-        let advert = Advertisement::start(&config).expect("announce");
+        let advert = Advertisement::start(&config, None).expect("announce");
         let found = browse(Duration::from_secs(5)).expect("browse");
         drop(advert);
         assert!(found.iter().any(|f| f.name == config.name), "{found:?}");

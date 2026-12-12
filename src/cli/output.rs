@@ -164,10 +164,18 @@ pub fn print_discovered(found: &[crate::discovery::Found], json: bool) -> Result
             f.version
         );
     }
-    println!(
-        "\nA discovered machine is only reached if ssh already knows its host key. \
-         Connect once with `ssh <host>` to accept it."
-    );
+    if found.iter().any(|f| !f.own_server) {
+        println!(
+            "\nA machine reached over ssh needs its host key known to ssh. \
+             Connect once with `ssh <host>` to accept it."
+        );
+    }
+    if found.iter().any(|f| f.own_server) {
+        println!(
+            "\nA devserial:// machine needs pairing once: `devserial remote invite` there, \
+             then `devserial remote pair <link>` here."
+        );
+    }
     Ok(())
 }
 

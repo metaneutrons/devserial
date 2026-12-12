@@ -39,6 +39,7 @@ pub mod remote;
 pub mod rest;
 pub mod serial_params;
 pub mod server;
+pub mod ssh;
 pub mod standalone;
 pub mod state;
 pub mod storage;

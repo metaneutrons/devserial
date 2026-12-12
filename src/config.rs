@@ -32,6 +32,8 @@ pub struct Config {
     pub daemon: DaemonConfig,
     /// Whether the daemon announces itself on the local network.
     pub discovery: DiscoveryConfig,
+    /// The daemon's own SSH server, for machines without one.
+    pub ssh_server: SshServerConfig,
     /// Per-port configurations keyed by port path.
     pub ports: HashMap<String, PortConfig>,
     /// User-defined macros keyed by name.
@@ -171,6 +173,37 @@ impl Default for DiscoveryConfig {
             advertise: false,
             name: String::new(),
             ssh_port: 22,
+        }
+    }
+}
+
+/// The daemon's own SSH server.
+///
+/// For a machine that has no SSH server of its own, typically Windows: the
+/// daemon then listens itself and answers only devserial requests, from keys
+/// it was given (`devserial remote allow`) or paired with (`devserial remote
+/// invite`). Off unless set, since it opens a port. A machine that runs an
+/// SSH server already needs none of this; `--remote` uses that one.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct SshServerConfig {
+    /// Listen while the daemon runs.
+    pub enabled: bool,
+    /// Address to bind.
+    pub bind: String,
+    /// Port to listen on.
+    pub port: u16,
+}
+
+/// The port the daemon's SSH server listens on unless configured otherwise.
+pub const DEFAULT_SSH_SERVER_PORT: u16 = 2222;
+
+impl Default for SshServerConfig {
+    fn default() -> Self {
+        Self {
+            enabled: false,
+            bind: "0.0.0.0".to_string(),
+            port: DEFAULT_SSH_SERVER_PORT,
         }
     }
 }
@@ -627,6 +660,22 @@ steps = [
         assert_eq!(config.discovery.ssh_port, 2222);
 
         assert!(toml::from_str::<Config>("[discovery]\nadvertize = true\n").is_err());
+    }
+
+    #[test]
+    fn the_ssh_server_is_off_unless_asked_for() {
+        let config: Config = toml::from_str("").unwrap();
+        assert_eq!(config.ssh_server, SshServerConfig::default());
+        assert!(!config.ssh_server.enabled);
+
+        let config: Config =
+            toml::from_str("[ssh_server]\nenabled = true\nbind = \"192.0.2.7\"\nport = 2200\n")
+                .unwrap();
+        assert!(config.ssh_server.enabled);
+        assert_eq!(config.ssh_server.bind, "192.0.2.7");
+        assert_eq!(config.ssh_server.port, 2200);
+
+        assert!(toml::from_str::<Config>("[ssh_server]\nenable = true\n").is_err());
     }
 
     #[test]
