@@ -127,13 +127,7 @@ pub async fn exchange_with(
     options: &ClientOptions,
 ) -> Result<Vec<u8>, String> {
     let name = key_of(target, options);
-    let cached = connections()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .get(&name)
-        .filter(|handle| !handle.is_closed())
-        .cloned();
-    if let Some(handle) = cached {
+    if let Some(handle) = cached(&name) {
         match request(&handle, line).await {
             Ok(answer) => return Ok(answer),
             // A shared connection that broke since its last use is replaced
@@ -141,19 +135,61 @@ pub async fn exchange_with(
             // could not be opened, so sending it again is safe.
             Err(Failure::NoChannel(e)) => {
                 tracing::debug!(target = %name, error = %e, "shared SSH connection is gone");
+                let mut shared = connections().lock().unwrap_or_else(PoisonError::into_inner);
+                if shared
+                    .get(&name)
+                    .is_some_and(|now| Arc::ptr_eq(now, &handle))
+                {
+                    shared.remove(&name);
+                }
             }
             Err(Failure::Answer(e)) => return Err(format!("{}: {e}", target.describe())),
         }
     }
-    let handle = Arc::new(connect(target, options).await?);
-    connections()
-        .lock()
-        .unwrap_or_else(PoisonError::into_inner)
-        .insert(name, Arc::clone(&handle));
+    // One connection attempt per target at a time. Two requests that start
+    // together with a pairing link would otherwise both present the token,
+    // and the one that comes second is refused although the pairing worked.
+    let gate = connect_gate(&name);
+    let connecting = gate.lock().await;
+    let handle = if let Some(handle) = cached(&name) {
+        // Made by the request this one waited for.
+        handle
+    } else {
+        let handle = Arc::new(connect(target, options).await?);
+        connections()
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .insert(name, Arc::clone(&handle));
+        handle
+    };
+    drop(connecting);
     request(&handle, line).await.map_err(|failure| {
         let (Failure::NoChannel(e) | Failure::Answer(e)) = failure;
         format!("{}: {e}", target.describe())
     })
+}
+
+/// The shared connection to a target, if there is one still open.
+fn cached(name: &str) -> Option<Connected> {
+    connections()
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .get(name)
+        .filter(|handle| !handle.is_closed())
+        .cloned()
+}
+
+/// The lock that lets one request at a time connect to a target.
+fn connect_gate(name: &str) -> Arc<tokio::sync::Mutex<()>> {
+    static GATES: OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Mutex<()>>>>> = OnceLock::new();
+    Arc::clone(
+        GATES
+            .get_or_init(Mutex::default)
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .entry(name.to_string())
+            .or_default(),
+    )
 }
 
 /// Drop the shared connection to a target, for tests and after a change of

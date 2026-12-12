@@ -192,6 +192,87 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn requests_that_start_together_share_one_pairing() {
+        let bench = bench().await;
+        let clients = tempfile::tempdir().expect("dir");
+        let laptop = machine(&clients, "laptop");
+        let invitation = bench.invitation();
+        let (a, b, c) = tokio::join!(
+            ping(&invitation, &laptop),
+            ping(&invitation, &laptop),
+            ping(&invitation, &laptop)
+        );
+        a.expect("first");
+        b.expect("second");
+        c.expect("third");
+        assert_eq!(keys::allowed_keys(&bench.state()).expect("keys").len(), 1);
+        let _ = bench.stop.send(());
+    }
+
+    /// A client that trusts any host key, to talk to the server directly.
+    struct Blind;
+
+    #[allow(clippy::unused_async_trait_impl)]
+    impl russh::client::Handler for Blind {
+        type Error = russh::Error;
+
+        async fn check_server_key(
+            &mut self,
+            _key: &russh::keys::PublicKeyOrCertificate,
+        ) -> Result<bool, Self::Error> {
+            Ok(true)
+        }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_channel_that_never_asks_for_the_bridge_gets_no_answer() {
+        let bench = bench().await;
+        let key = keys::generate("raw@bench").expect("key");
+        keys::allow(&bench.state(), &[key.public_key().clone()]).expect("allow");
+        let config = Arc::new(russh::client::Config::default());
+        let mut handle = russh::client::connect(config, ("127.0.0.1", bench.port), Blind)
+            .await
+            .expect("connect");
+        let logged_in = handle
+            .authenticate_publickey(
+                "devserial",
+                russh::keys::PrivateKeyWithHashAlg::new(Arc::new(key), None),
+            )
+            .await
+            .expect("auth");
+        assert!(logged_in.success());
+
+        let request = b"{\"id\":1,\"payload\":{\"action\":\"Ping\"}}\n".to_vec();
+        // Data without any exec request.
+        let silent = handle.channel_open_session().await.expect("channel");
+        silent.data_bytes(request.clone()).await.expect("data");
+        silent.eof().await.expect("eof");
+        // A refused command followed by the request.
+        let refused = handle.channel_open_session().await.expect("channel");
+        refused.exec(false, "ls").await.expect("exec");
+        refused.data_bytes(request).await.expect("data");
+        refused.eof().await.expect("eof");
+
+        for mut channel in [silent, refused] {
+            let answered = tokio::time::timeout(Duration::from_secs(2), async {
+                while let Some(message) = channel.wait().await {
+                    if matches!(message, russh::ChannelMsg::Data { .. }) {
+                        return true;
+                    }
+                }
+                false
+            })
+            .await
+            .unwrap_or(false);
+            assert!(
+                !answered,
+                "the daemon answered a channel without the bridge"
+            );
+        }
+        let _ = bench.stop.send(());
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_link_for_another_machine_sends_nothing() {
         let bench = bench().await;
         let clients = tempfile::tempdir().expect("dir");

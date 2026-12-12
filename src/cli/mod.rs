@@ -692,6 +692,14 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
     if matches!(cli.command, Some(Command::SshServer)) {
         return daemon::run_ssh_server(cli.socket, config_path.as_deref());
     }
+    // `remote` manages this machine's keys and pairs it, whatever daemon
+    // DEVSERIAL_REMOTE points at; an explicit --remote is still refused below.
+    #[cfg(feature = "ssh")]
+    if cli.remote.is_none()
+        && let Some(Command::Remote { action }) = cli.command
+    {
+        return handlers::remote_keys(action, config_path.as_deref());
+    }
     let remote = remote_target(&cli)?;
     #[cfg(any(feature = "monitor", feature = "tui"))]
     let target = surface_target(&cli, remote.clone());

@@ -148,7 +148,21 @@ impl RemoteTarget {
                 let (host, after) = bracketed
                     .split_once(']')
                     .ok_or_else(|| format!("unclosed `[` in {spec}"))?;
-                (host, after.strip_prefix(':'))
+                if after.is_empty() {
+                    (host, None)
+                } else {
+                    let port = after
+                        .strip_prefix(':')
+                        .ok_or_else(|| format!("`{after}` after `]` in {spec} is not a port"))?;
+                    (host, Some(port))
+                }
+            }
+            // An IPv6 address has to be in brackets, or its last group would
+            // be taken for the port.
+            None if address.matches(':').count() > 1 => {
+                return Err(format!(
+                    "{spec}: write an IPv6 address in brackets, as devserial://[{address}]:port"
+                ));
             }
             None => match address.rsplit_once(':') {
                 Some((host, port)) => (host, Some(port)),
@@ -573,6 +587,13 @@ mod tests {
         assert!(RemoteTarget::parse("devserial://root@bench", None).is_err());
         assert!(RemoteTarget::parse("devserial://bench:0", None).is_err());
         assert!(RemoteTarget::parse("devserial://", None).is_err());
+
+        // Unbracketed, the last group of an IPv6 address would be the port.
+        assert!(RemoteTarget::parse("devserial://fe80::1", None).is_err());
+        assert!(RemoteTarget::parse("devserial://::1", None).is_err());
+        assert!(RemoteTarget::parse("devserial://[::1]x", None).is_err());
+        let t = RemoteTarget::parse("devserial://[::1]", None).expect("parse");
+        assert_eq!((t.destination(), t.port()), ("::1", Some(2222)));
     }
 
     #[test]

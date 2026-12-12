@@ -81,7 +81,7 @@ fn remote_key() -> Result<(), CliError> {
     println!("{line}");
     eprintln!(
         "Kept in {}. On the other machine: devserial remote allow \"{line}\"",
-        options.store.describe()
+        options.store.location()
     );
     Ok(())
 }

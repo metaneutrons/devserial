@@ -138,7 +138,7 @@ fn create_private_file(path: &Path) -> std::io::Result<std::fs::File> {
 }
 
 /// A new Ed25519 key with a comment.
-fn generate(comment: &str) -> Result<PrivateKey, String> {
+pub(crate) fn generate(comment: &str) -> Result<PrivateKey, String> {
     let mut key = PrivateKey::random(&mut rand::rng(), Algorithm::Ed25519)
         .map_err(|e| format!("cannot generate a key: {e}"))?;
     key.set_comment(comment);
@@ -397,6 +397,17 @@ impl ClientKeyStore {
             Self::System(_) if cfg!(target_os = "macos") => "the login keychain".to_string(),
             Self::System(_) => "the Credential Manager".to_string(),
             Self::File(dir) => dir.join(CLIENT_KEY_FILE).display().to_string(),
+        }
+    }
+
+    /// Where the key actually is: the credential store when it holds it,
+    /// the file otherwise, since the store falls back to the file when it
+    /// cannot be reached.
+    #[must_use]
+    pub fn location(&self) -> String {
+        match self {
+            Self::System(_) if matches!(system_store::load(), Ok(Some(_))) => self.describe(),
+            Self::System(_) | Self::File(_) => self.file().display().to_string(),
         }
     }
 

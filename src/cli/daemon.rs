@@ -120,15 +120,30 @@ async fn supervise_ssh_server(socket: PathBuf, config_path: Option<PathBuf>) {
                 if let Some(config) = &config_path {
                     command.arg("--config").arg(config);
                 }
+                // The child's stdin is a pipe this process keeps open: when
+                // the daemon ends in any way, kill -9 included, the system
+                // closes it and the child sees end of input and stops. It
+                // never outlives the daemon to hold the port for the next one.
                 command
-                    .stdin(std::process::Stdio::null())
+                    .stdin(std::process::Stdio::piped())
                     .stdout(std::process::Stdio::null())
                     .kill_on_drop(true);
+                // A daemon started in the background has no console, and a
+                // console program started from it would get a window of its
+                // own, which closing would end.
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    command.creation_flags(CREATE_NO_WINDOW);
+                }
                 match command.spawn() {
-                    Ok(mut child) => match child.wait().await {
-                        Ok(status) => tracing::warn!(%status, "the SSH server ended"),
-                        Err(e) => tracing::warn!(error = %e, "lost track of the SSH server"),
-                    },
+                    Ok(mut child) => {
+                        let _lifeline = child.stdin.take();
+                        match child.wait().await {
+                            Ok(status) => tracing::warn!(%status, "the SSH server ended"),
+                            Err(e) => tracing::warn!(error = %e, "lost track of the SSH server"),
+                        }
+                    }
                     Err(e) => tracing::warn!(error = %e, "cannot start the SSH server"),
                 }
             }
@@ -153,10 +168,13 @@ pub fn run_ssh_server(socket: Option<PathBuf>, config_path: Option<&Path>) -> Re
     let startup = bootstrap::start(config_path, "ssh-server")?;
     let endpoint = socket.unwrap_or_else(paths::default_socket_path);
     let config = Arc::clone(&startup.config);
-    startup
+    let ended = startup
         .runtime
-        .block_on(crate::ssh::server::run(endpoint, &config))
-        .map_err(CliError::Message)
+        .block_on(crate::ssh::server::run(endpoint, &config));
+    // Reading stdin occupies a blocking thread that a plain drop of the
+    // runtime would wait for, which is forever while the daemon still runs.
+    startup.runtime.shutdown_background();
+    ended.map_err(CliError::Message)
 }
 
 /// Stop the daemon once it has been idle for its idle period (#114).

@@ -20,9 +20,12 @@
 //!
 //! The server holds a lease on the daemon (`SSH server` in `daemon
 //! --status`), since a daemon that stopped through idleness would take the
-//! only way in from another machine with it. It also notices when the daemon
-//! is gone and ends itself.
+//! only way in from another machine with it. It ends with the daemon that
+//! started it: its stdin is a pipe from the daemon, which the system closes
+//! however the daemon ends. As a second line it also stops when the daemon
+//! stops answering.
 
+use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -32,7 +35,7 @@ use std::time::Duration;
 use russh::server::{Auth, Msg, PublicKeyOffer, Session, VerifiedPublicKey};
 use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::net::TcpListener;
-use tokio::sync::Semaphore;
+use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use super::{invite, keys};
 use crate::ipc::IpcClient;
@@ -104,8 +107,11 @@ pub async fn serve(
                 Ok(accepted) => accepted,
                 Err(e) => {
                     // A peer that resets before the accept completes is not
-                    // a reason to stop listening.
-                    tracing::debug!(error = %e, "accept failed");
+                    // a reason to stop listening. Out of file descriptors is
+                    // not either, but it fails again at once: the pause keeps
+                    // that from spinning.
+                    tracing::warn!(error = %e, "accept failed");
+                    tokio::time::sleep(Duration::from_millis(100)).await;
                     continue;
                 }
             },
@@ -133,6 +139,7 @@ async fn connection(
         peer,
         logged_in: Arc::clone(&logged_in),
         channels: Arc::new(Semaphore::new(MAX_CHANNELS)),
+        opened: HashMap::new(),
     };
     let session = match russh::server::start_stream(config, stream, handler).await {
         Ok((_handle, session)) => session,
@@ -168,6 +175,9 @@ struct Connection {
     peer: SocketAddr,
     logged_in: Arc<AtomicBool>,
     channels: Arc<Semaphore>,
+    /// Channels opened and not yet asked for the bridge. Nothing is read
+    /// from one before that: what a client sends ahead waits in the channel.
+    opened: HashMap<ChannelId, (Channel<Msg>, OwnedSemaphorePermit)>,
 }
 
 impl Connection {
@@ -260,12 +270,8 @@ impl russh::server::Handler for Connection {
                 .await;
             return Ok(());
         };
+        self.opened.insert(channel.id(), (channel, place));
         reply.accept().await;
-        let shared = Arc::clone(&self.shared);
-        tokio::spawn(async move {
-            let _place = place;
-            serve_channel(channel, &shared).await;
-        });
         Ok(())
     }
 
@@ -275,13 +281,22 @@ impl russh::server::Handler for Connection {
         data: &[u8],
         session: &mut Session,
     ) -> Result<(), Self::Error> {
-        if is_bridge_command(data) {
-            session.channel_success(channel)?;
-        } else {
-            session.channel_failure(channel)?;
-            session.close(channel)?;
+        // Only a channel that asks for the bridge, once, is served.
+        match self.opened.remove(&channel) {
+            Some((opened, place)) if is_bridge_command(data) => {
+                session.channel_success(channel)?;
+                let shared = Arc::clone(&self.shared);
+                tokio::spawn(async move {
+                    let _place = place;
+                    serve_channel(opened, &shared).await;
+                });
+                Ok(())
+            }
+            _ => {
+                session.channel_failure(channel)?;
+                session.close(channel)
+            }
         }
-        Ok(())
     }
 
     async fn shell_request(
@@ -289,6 +304,7 @@ impl russh::server::Handler for Connection {
         channel: ChannelId,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.opened.remove(&channel);
         session.channel_failure(channel)?;
         session.close(channel)
     }
@@ -299,8 +315,18 @@ impl russh::server::Handler for Connection {
         _name: &str,
         session: &mut Session,
     ) -> Result<(), Self::Error> {
+        self.opened.remove(&channel);
         session.channel_failure(channel)?;
         session.close(channel)
+    }
+
+    async fn channel_close(
+        &mut self,
+        channel: ChannelId,
+        _session: &mut Session,
+    ) -> Result<(), Self::Error> {
+        self.opened.remove(&channel);
+        Ok(())
     }
 
     #[allow(clippy::too_many_arguments)] // the library's signature
@@ -413,7 +439,28 @@ pub async fn run(socket: PathBuf, config: &crate::config::Config) -> Result<(), 
         dir,
         client: client.clone(),
     });
-    serve(listener, host_key, shared, daemon_gone(client)).await
+    serve(listener, host_key, shared, async move {
+        tokio::select! {
+            () = parent_gone() => {}
+            () = daemon_gone(client) => {}
+        }
+    })
+    .await
+}
+
+/// Resolves when stdin ends: the pipe from the daemon that started this
+/// process is closed, because that daemon has ended.
+async fn parent_gone() {
+    use tokio::io::AsyncReadExt as _;
+    let mut stdin = tokio::io::stdin();
+    let mut buf = [0u8; 64];
+    loop {
+        match stdin.read(&mut buf).await {
+            Ok(0) | Err(_) => break,
+            Ok(_) => {}
+        }
+    }
+    tracing::info!("the daemon that started the SSH server has ended, stopping it");
 }
 
 /// Resolves once the daemon has stopped answering for a while, so the server
