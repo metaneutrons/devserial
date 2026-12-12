@@ -51,6 +51,11 @@ pub const ROUTES: &[&str] = &[
     "POST /v1/ports/{port}/signals",
     "POST /v1/ports/{port}/macros/{name}",
     "POST /v1/ports/{port}/transfers",
+    "GET /v1/ports/{port}/terminal",
+    "POST /v1/ports/{port}/terminal/keys",
+    "POST /v1/ports/{port}/terminal/wait",
+    "DELETE /v1/ports/{port}/terminal/keyboard",
+    "PUT /v1/ports/{port}/terminal/size",
     #[cfg(feature = "esp")]
     "GET /v1/ports/{port}/esp",
     #[cfg(feature = "esp")]
@@ -381,6 +386,17 @@ fn router(guards: &Guards) -> axum::Router {
         .route("/v1/ports/{port}/signals", post(set_signals))
         .route("/v1/ports/{port}/macros/{name}", post(run_macro))
         .route("/v1/ports/{port}/transfers", post(transfer))
+        .route("/v1/ports/{port}/terminal", get(terminal_screen))
+        .route("/v1/ports/{port}/terminal/keys", post(terminal_keys))
+        .route("/v1/ports/{port}/terminal/wait", post(terminal_wait))
+        .route(
+            "/v1/ports/{port}/terminal/keyboard",
+            axum::routing::delete(terminal_release),
+        )
+        .route(
+            "/v1/ports/{port}/terminal/size",
+            axum::routing::put(terminal_resize),
+        )
         .route("/v1/openapi.json", get(openapi));
 
     #[cfg(feature = "esp")]
@@ -812,6 +828,154 @@ async fn write_data(
     Ok(axum::Json(
         serde_json::json!({ "bytes_written": bytes_written }),
     ))
+}
+
+// The terminal of a port: its screen, keys typed into it, and waiting for
+// what it shows. The screen is the one the monitors draw.
+
+/// The client an HTTP caller types as: the name it gives, or `http`.
+fn http_client(name: Option<String>) -> crate::terminal::TermClient {
+    crate::terminal::TermClient {
+        id: name
+            .filter(|n| !n.trim().is_empty())
+            .unwrap_or_else(|| "http".to_string()),
+        kind: crate::terminal::TermClientKind::Http,
+    }
+}
+
+/// The screen as it is, or once it changed after a generation.
+async fn terminal_screen(
+    axum::extract::State(engine): Engine,
+    axum::extract::Path(port): axum::extract::Path<String>,
+    axum::extract::Query(view): axum::extract::Query<crate::terminal::TermView>,
+) -> Reply {
+    use crate::protocol::{RequestPayload, ResponsePayload};
+
+    let ResponsePayload::Terminal(screen) =
+        run(&engine, RequestPayload::TermScreen { port, view }).await?
+    else {
+        return Err(unexpected());
+    };
+    Ok(axum::Json(serde_json::to_value(screen).unwrap_or_default()))
+}
+
+/// Type text and keys into the terminal.
+///
+/// A keyboard someone else holds is a conflict rather than a bad request:
+/// the request was fine, the moment was not.
+async fn terminal_keys(
+    axum::extract::State(engine): Engine,
+    axum::extract::Path(port): axum::extract::Path<String>,
+    axum::Json(body): axum::Json<KeysBody>,
+) -> Reply {
+    use crate::protocol::{RequestPayload, ResponsePayload};
+
+    let answer = engine
+        .execute(RequestPayload::TermKeys {
+            port,
+            client: http_client(body.client),
+            input: body.input,
+            take: body.take,
+        })
+        .await;
+    let response = match answer {
+        Ok(response) => response,
+        Err(crate::engine::EngineError::Keyboard(busy)) => {
+            return Err(problem(
+                axum::http::StatusCode::CONFLICT,
+                "keyboard-held",
+                &busy.to_string(),
+            ));
+        }
+        Err(e) => {
+            return Err(problem(
+                axum::http::StatusCode::BAD_REQUEST,
+                "operation-failed",
+                &e.to_string(),
+            ));
+        }
+    };
+    let ResponsePayload::TermKeysSent {
+        bytes_written,
+        generation,
+        keyboard,
+    } = response
+    else {
+        return Err(unexpected());
+    };
+    Ok(axum::Json(serde_json::json!({
+        "bytes_written": bytes_written,
+        "generation": generation,
+        "keyboard": keyboard,
+    })))
+}
+
+/// Wait for a pattern on the screen, for quiet, or both.
+async fn terminal_wait(
+    axum::extract::State(engine): Engine,
+    axum::extract::Path(port): axum::extract::Path<String>,
+    axum::Json(until): axum::Json<crate::terminal::TermWaitFor>,
+) -> Reply {
+    use crate::protocol::{RequestPayload, ResponsePayload};
+
+    let ResponsePayload::TermWaited {
+        matched,
+        matched_text,
+        screen,
+    } = run(&engine, RequestPayload::TermWait { port, until }).await?
+    else {
+        return Err(unexpected());
+    };
+    Ok(axum::Json(serde_json::json!({
+        "matched": matched,
+        "matched_text": matched_text,
+        "screen": screen,
+    })))
+}
+
+/// Give the keyboard up.
+async fn terminal_release(
+    axum::extract::State(engine): Engine,
+    axum::extract::Path(port): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<KeyboardQuery>,
+) -> Reply {
+    use crate::protocol::{RequestPayload, ResponsePayload};
+
+    let ResponsePayload::TermReleased { released } = run(
+        &engine,
+        RequestPayload::TermRelease {
+            port,
+            client: http_client(query.client).id,
+        },
+    )
+    .await?
+    else {
+        return Err(unexpected());
+    };
+    Ok(axum::Json(serde_json::json!({ "released": released })))
+}
+
+/// Change the size of the terminal.
+async fn terminal_resize(
+    axum::extract::State(engine): Engine,
+    axum::extract::Path(port): axum::extract::Path<String>,
+    axum::Json(body): axum::Json<SizeBody>,
+) -> Reply {
+    use crate::protocol::{RequestPayload, ResponsePayload};
+
+    let ResponsePayload::Terminal(screen) = run(
+        &engine,
+        RequestPayload::TermResize {
+            port,
+            rows: body.rows,
+            cols: body.cols,
+        },
+    )
+    .await?
+    else {
+        return Err(unexpected());
+    };
+    Ok(axum::Json(serde_json::to_value(screen).unwrap_or_default()))
 }
 
 /// Hold the line in the break condition.
@@ -1377,6 +1541,17 @@ fn describe(route: &str) -> &'static str {
         "POST /v1/ports/{port}/signals" => "Set DTR, RTS or both.",
         "POST /v1/ports/{port}/macros/{name}" => "Run a macro from the configuration.",
         "POST /v1/ports/{port}/transfers" => "Send or receive a file with a modem protocol.",
+        "GET /v1/ports/{port}/terminal" => {
+            "The terminal screen of the port, at once or after the next change."
+        }
+        "POST /v1/ports/{port}/terminal/keys" => {
+            "Type text and named keys into the terminal, taking the keyboard."
+        }
+        "POST /v1/ports/{port}/terminal/wait" => {
+            "Wait until the screen shows a pattern, the device is quiet, or both."
+        }
+        "DELETE /v1/ports/{port}/terminal/keyboard" => "Give up the keyboard of the terminal.",
+        "PUT /v1/ports/{port}/terminal/size" => "Change the size of the terminal.",
         "GET /v1/openapi.json" => "This description.",
         #[cfg(feature = "esp")]
         "GET /v1/ports/{port}/esp" => "What the attached board says about itself.",
@@ -1415,6 +1590,11 @@ fn shapes(route: &str) -> (Option<serde_json::Value>, Option<serde_json::Value>)
         "POST /v1/ports/{port}/break" => body(schema_of::<BreakBody>()),
         "POST /v1/ports/{port}/signals" => body(schema_of::<SignalsBody>()),
         "POST /v1/ports/{port}/transfers" => body(schema_of::<TransferBody>()),
+        "GET /v1/ports/{port}/terminal" => query(schema_of::<crate::terminal::TermView>()),
+        "POST /v1/ports/{port}/terminal/keys" => body(schema_of::<KeysBody>()),
+        "POST /v1/ports/{port}/terminal/wait" => body(schema_of::<crate::terminal::TermWaitFor>()),
+        "DELETE /v1/ports/{port}/terminal/keyboard" => query(schema_of::<KeyboardQuery>()),
+        "PUT /v1/ports/{port}/terminal/size" => body(schema_of::<SizeBody>()),
         #[cfg(feature = "esp")]
         "GET /v1/ports/{port}/esp" => query(schema_of::<EspResetQuery>()),
         #[cfg(feature = "esp")]
@@ -1613,6 +1793,28 @@ fn action_response_schema(route: &str) -> serde_json::Value {
             }),
             &["bytes_transferred", "file_name", "protocol", "path"],
         ),
+        "GET /v1/ports/{port}/terminal" | "PUT /v1/ports/{port}/terminal/size" => {
+            schema_of::<crate::terminal::TermScreen>()
+        }
+        "POST /v1/ports/{port}/terminal/keys" => object_schema(
+            json!({
+                "bytes_written": unsigned(),
+                "generation": unsigned(),
+                "keyboard": schema_of::<Option<crate::terminal::KeyboardHolder>>(),
+            }),
+            &["bytes_written", "generation", "keyboard"],
+        ),
+        "POST /v1/ports/{port}/terminal/wait" => object_schema(
+            json!({
+                "matched": { "type": "boolean" },
+                "matched_text": { "type": ["string", "null"] },
+                "screen": schema_of::<crate::terminal::TermScreen>(),
+            }),
+            &["matched", "matched_text", "screen"],
+        ),
+        "DELETE /v1/ports/{port}/terminal/keyboard" => {
+            object_schema(json!({ "released": { "type": "boolean" } }), &["released"])
+        }
         "GET /v1/openapi.json" => json!({ "type": "object" }),
         #[cfg(feature = "esp")]
         "GET /v1/ports/{port}/esp"
@@ -1768,6 +1970,33 @@ struct WriteBody {
     /// Read `data` as hex even when it carries no prefix.
     #[serde(default)]
     hex: bool,
+}
+
+/// `POST /v1/ports/{port}/terminal/keys`
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct KeysBody {
+    /// Text and named keys, in order, such as `["admin", {"key": "Enter"}]`.
+    input: Vec<crate::terminal::TermInput>,
+    /// Take the keyboard even if someone else holds it.
+    #[serde(default)]
+    take: bool,
+    /// A name for this caller, so two HTTP callers do not share the keyboard.
+    /// `http` when left out.
+    client: Option<String>,
+}
+
+/// `DELETE /v1/ports/{port}/terminal/keyboard`
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct KeyboardQuery {
+    /// The name the keys were sent under; `http` when left out.
+    client: Option<String>,
+}
+
+/// `PUT /v1/ports/{port}/terminal/size`
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+struct SizeBody {
+    rows: u16,
+    cols: u16,
 }
 
 /// `POST /v1/ports/{port}/break`
@@ -2368,6 +2597,11 @@ mod tests {
                 "deleting the lines around a line is a person's decision, made in the window or on the command line",
             ),
             R::Search { .. } => Ok(&["GET /v1/ports/{port}/search"]),
+            R::TermScreen { .. } => Ok(&["GET /v1/ports/{port}/terminal"]),
+            R::TermKeys { .. } => Ok(&["POST /v1/ports/{port}/terminal/keys"]),
+            R::TermWait { .. } => Ok(&["POST /v1/ports/{port}/terminal/wait"]),
+            R::TermRelease { .. } => Ok(&["DELETE /v1/ports/{port}/terminal/keyboard"]),
+            R::TermResize { .. } => Ok(&["PUT /v1/ports/{port}/terminal/size"]),
             R::Export { .. } => Ok(&["POST /v1/ports/{port}/export"]),
 
             R::Shutdown => Err(
@@ -2497,6 +2731,31 @@ mod tests {
                 dry_run: None,
             },
             R::GetStats { port: port() },
+            R::TermScreen {
+                port: port(),
+                view: crate::terminal::TermView::default(),
+            },
+            R::TermKeys {
+                port: port(),
+                client: crate::terminal::TermClient::this_process(
+                    crate::terminal::TermClientKind::Http,
+                ),
+                input: Vec::new(),
+                take: false,
+            },
+            R::TermWait {
+                port: port(),
+                until: crate::terminal::TermWaitFor::default(),
+            },
+            R::TermRelease {
+                port: port(),
+                client: "c".into(),
+            },
+            R::TermResize {
+                port: port(),
+                rows: 24,
+                cols: 80,
+            },
             R::RestStatus,
             R::RestEnable {
                 bind: None,

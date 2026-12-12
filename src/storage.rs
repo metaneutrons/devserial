@@ -106,6 +106,11 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS lines (
         id INTEGER PRIMARY KEY AUTOINCREMENT,
         timestamp_ns INTEGER NOT NULL,
         command TEXT NOT NULL
+    );
+    CREATE TABLE IF NOT EXISTS raw_chunks (
+        id INTEGER PRIMARY KEY AUTOINCREMENT,
+        timestamp_ns INTEGER NOT NULL,
+        data BLOB NOT NULL
     );";
 
 /// SQLite-backed storage for a single port's serial data.
@@ -264,6 +269,100 @@ impl SqliteStorage {
             }
         }
         tx.commit()?;
+        drop(conn);
+        Ok(())
+    }
+
+    /// Append chunks of bytes as they arrived, in a single transaction.
+    ///
+    /// The raw log beside the lines. A line is decoded and loses its
+    /// delimiter, and with it the cursor moves and screen clears that made it;
+    /// the terminal of a port can only be rebuilt from the bytes themselves.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn insert_chunks(&self, chunks: &[(i64, &[u8])]) -> Result<(), StorageError> {
+        if chunks.is_empty() {
+            return Ok(());
+        }
+        let conn = self
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let tx = conn.unchecked_transaction()?;
+        {
+            let mut stmt =
+                tx.prepare_cached("INSERT INTO raw_chunks (timestamp_ns, data) VALUES (?1, ?2)")?;
+            for &(ts, data) in chunks {
+                stmt.execute(params![ts, data])?;
+            }
+        }
+        tx.commit()?;
+        drop(conn);
+        Ok(())
+    }
+
+    /// The newest raw chunks that together stay within `max_bytes`, oldest
+    /// first.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn raw_tail(&self, max_bytes: u64) -> Result<Vec<Vec<u8>>, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limit = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let mut stmt = conn.prepare(
+            "SELECT data FROM (
+                 SELECT id, data, SUM(LENGTH(data)) OVER (ORDER BY id DESC) AS total
+                 FROM raw_chunks)
+             WHERE total <= ?1 ORDER BY id",
+        )?;
+        let chunks = stmt
+            .query_map(params![limit], |row| row.get::<_, Vec<u8>>(0))?
+            .collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+        Ok(chunks)
+    }
+
+    /// Bytes held in the raw log.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn raw_bytes(&self) -> Result<u64, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let total = conn.query_row(
+            "SELECT COALESCE(SUM(LENGTH(data)), 0) FROM raw_chunks",
+            [],
+            |r| r.get::<_, i64>(0),
+        )?;
+        drop(conn);
+        count_as_u64(total)
+    }
+
+    /// Drop the oldest raw chunks until the log fits in `max_bytes`.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn trim_raw(&self, max_bytes: u64) -> Result<(), StorageError> {
+        let conn = self
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let limit = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        conn.execute(
+            "DELETE FROM raw_chunks WHERE id <= (
+                 SELECT id FROM (
+                     SELECT id, SUM(LENGTH(data)) OVER (ORDER BY id DESC) AS total
+                     FROM raw_chunks)
+                 WHERE total > ?1 ORDER BY id DESC LIMIT 1)",
+            params![limit],
+        )?;
         drop(conn);
         Ok(())
     }
@@ -432,7 +531,7 @@ impl SqliteStorage {
             Self::archive_to(&conn, archive)?;
         }
 
-        conn.execute_batch("DELETE FROM lines; VACUUM;")?;
+        conn.execute_batch("DELETE FROM lines; DELETE FROM raw_chunks; VACUUM;")?;
         drop(conn);
         Ok(())
     }
@@ -508,6 +607,7 @@ impl SqliteStorage {
             Self::archive_to(&conn, archive)?;
         }
 
+        Self::delete_raw_around(&conn, bound, through)?;
         let (condition, parameters) = bound.clause(through);
         let deleted = conn.execute(
             &format!("DELETE FROM lines WHERE {condition}"),
@@ -519,6 +619,51 @@ impl SqliteStorage {
         let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         drop(conn);
         count_as_u64(i64::try_from(deleted).unwrap_or(i64::MAX))
+    }
+
+    /// Delete the raw bytes on the side of a line that its lines are deleted
+    /// from.
+    ///
+    /// Chunks do not map onto lines: one chunk can end one line and start the
+    /// next. The cut is therefore made by time and errs towards deleting, so
+    /// the chunk that completed the line kept goes too. That costs the
+    /// rebuilt screen a little of that line; the other way round, text the
+    /// person deleted would survive in the raw log.
+    fn delete_raw_around(
+        conn: &rusqlite::Connection,
+        bound: LineBound,
+        through: Option<i64>,
+    ) -> Result<(), StorageError> {
+        let at = |id: i64| -> Result<Option<i64>, StorageError> {
+            Ok(conn
+                .query_row(
+                    "SELECT timestamp_ns FROM lines WHERE id = ?1",
+                    params![id],
+                    |r| r.get(0),
+                )
+                .optional()?)
+        };
+        let Some(anchor) = at(bound.id())? else {
+            return Ok(());
+        };
+        match (bound, through) {
+            (LineBound::Above(_), _) => conn.execute(
+                "DELETE FROM raw_chunks WHERE timestamp_ns <= ?1",
+                params![anchor],
+            )?,
+            (LineBound::Below(_), Some(last)) => {
+                let end = at(last)?.unwrap_or(i64::MAX);
+                conn.execute(
+                    "DELETE FROM raw_chunks WHERE timestamp_ns >= ?1 AND timestamp_ns <= ?2",
+                    params![anchor, end],
+                )?
+            }
+            (LineBound::Below(_), None) => conn.execute(
+                "DELETE FROM raw_chunks WHERE timestamp_ns >= ?1",
+                params![anchor],
+            )?,
+        };
+        Ok(())
     }
 
     /// Scan lines from `start_id` upwards, keeping those the predicate accepts.
@@ -1135,5 +1280,50 @@ mod tests {
             !contains(&on_disk(&path)),
             "the deleted text is still in the file or the log"
         );
+    }
+
+    #[test]
+    fn the_raw_log_keeps_bytes_as_they_came_and_trims_from_the_oldest() {
+        let storage = make_storage();
+        storage
+            .insert_chunks(&[
+                (1, b"\x1b[2J".as_slice()),
+                (2, &[0xff, 0x00, b'a']),
+                (3, b"bc"),
+            ])
+            .unwrap();
+        assert_eq!(storage.raw_bytes().unwrap(), 9);
+        assert_eq!(
+            storage.raw_tail(u64::MAX).unwrap(),
+            [b"\x1b[2J".to_vec(), vec![0xff, 0x00, b'a'], b"bc".to_vec()]
+        );
+        // Whole chunks only, the newest that fit.
+        assert_eq!(
+            storage.raw_tail(5).unwrap(),
+            [vec![0xff, 0x00, b'a'], b"bc".to_vec()]
+        );
+        storage.trim_raw(5).unwrap();
+        assert_eq!(storage.raw_bytes().unwrap(), 5);
+        storage.trim_raw(0).unwrap();
+        assert_eq!(storage.raw_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn clearing_and_deleting_lines_take_the_raw_bytes_with_them() {
+        let storage = make_storage();
+        storage
+            .insert_lines(&[(10, "old"), (20, "kept"), (30, "new")])
+            .unwrap();
+        storage
+            .insert_chunks(&[(10, b"old\n".as_slice()), (20, b"kept\n"), (30, b"new\n")])
+            .unwrap();
+        storage
+            .delete_around(LineBound::Below(2), None, None)
+            .unwrap();
+        // The chunk that completed the kept line goes as well: the cut errs
+        // towards deleting.
+        assert_eq!(storage.raw_tail(u64::MAX).unwrap(), [b"old\n".to_vec()]);
+        storage.clear(None).unwrap();
+        assert_eq!(storage.raw_bytes().unwrap(), 0);
     }
 }

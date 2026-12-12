@@ -13,19 +13,49 @@ use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
 
-use tokio::io::{AsyncRead, ReadBuf};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
 
 use crate::config::PortConfig;
 use crate::paths;
 use crate::reader::{
-    ConnectionState, FlushSettings, OpenLine, PortReaderHandle, ReaderFactory,
+    ConnectionState, FlushSettings, OpenLine, PortReaderHandle, ReaderFactory, TerminalSink,
     spawn_reader_with_reconnect,
 };
 use crate::storage::SqliteStorage;
+use crate::terminal::Terminal;
 
 /// A boxed async reader that can be sent across threads.
 type BoxedReader = Box<dyn AsyncRead + Unpin + Send>;
+
+/// A boxed async writer that can be sent across threads.
+pub type BoxedWriter = Box<dyn AsyncWrite + Unpin + Send>;
+
+/// Where bytes for the device go: the serial port, or for a port that is not
+/// hardware, whatever stands in for its transmit line.
+#[derive(Clone)]
+enum PortWriter {
+    Serial(SerialPortHandle),
+    Stream(Arc<tokio::sync::Mutex<BoxedWriter>>),
+}
+
+impl PortWriter {
+    async fn write_all(&self, data: &[u8]) -> Result<(), PortManagerError> {
+        let result = match self {
+            Self::Serial(port) => port.lock().await.write_all(data).await,
+            Self::Stream(stream) => {
+                let mut guard = stream.lock().await;
+                let written = match guard.write_all(data).await {
+                    Ok(()) => guard.flush().await,
+                    Err(e) => Err(e),
+                };
+                drop(guard);
+                written
+            }
+        };
+        result.map_err(|e| PortManagerError::Serial(e.to_string()))
+    }
+}
 
 /// Handle to the underlying serial port for write/signal operations.
 pub type SerialPortHandle = Arc<tokio::sync::Mutex<serial2_tokio::SerialPort>>;
@@ -35,6 +65,9 @@ struct ManagedPort {
     reader_handle: PortReaderHandle,
     storage: Arc<std::sync::Mutex<SqliteStorage>>,
     serial_port: Option<SerialPortHandle>,
+    /// Where writes go; the serial port for hardware.
+    writer: Option<PortWriter>,
+    terminal: Arc<Terminal>,
     config: PortConfig,
 }
 
@@ -57,6 +90,7 @@ enum PortCommand {
     OpenMock {
         name: String,
         reader: BoxedReader,
+        writer: Option<BoxedWriter>,
         config: PortConfig,
         storage: Arc<std::sync::Mutex<SqliteStorage>>,
         reply: oneshot::Sender<Result<(), PortManagerError>>,
@@ -83,6 +117,10 @@ enum PortCommand {
     GetOpenLine {
         name: String,
         reply: oneshot::Sender<Result<Option<OpenLine>, PortManagerError>>,
+    },
+    GetTerminal {
+        name: String,
+        reply: oneshot::Sender<Result<Arc<Terminal>, PortManagerError>>,
     },
     GetStorage {
         name: String,
@@ -200,6 +238,31 @@ impl PortManagerHandle {
         self.request_flat(|reply| PortCommand::OpenMock {
             name,
             reader: Box::new(reader),
+            writer: None,
+            config,
+            storage,
+            reply,
+        })
+        .await
+    }
+
+    /// Open a port with any `AsyncRead` source and an `AsyncWrite` sink that
+    /// stands in for its transmit line (for testing).
+    ///
+    /// # Errors
+    /// Returns error if the port is already managed.
+    pub async fn open_with_writer(
+        &self,
+        name: String,
+        reader: impl AsyncRead + Unpin + Send + 'static,
+        writer: impl AsyncWrite + Unpin + Send + 'static,
+        config: PortConfig,
+        storage: Arc<std::sync::Mutex<SqliteStorage>>,
+    ) -> Result<(), PortManagerError> {
+        self.request_flat(|reply| PortCommand::OpenMock {
+            name,
+            reader: Box::new(reader),
+            writer: Some(Box::new(writer)),
             config,
             storage,
             reply,
@@ -256,6 +319,18 @@ impl PortManagerHandle {
     /// Returns error if the port is not open.
     pub async fn get_open_line(&self, name: &str) -> Result<Option<OpenLine>, PortManagerError> {
         self.request_flat(|reply| PortCommand::GetOpenLine {
+            name: name.to_string(),
+            reply,
+        })
+        .await
+    }
+
+    /// The terminal the daemon keeps for a port.
+    ///
+    /// # Errors
+    /// Returns error if the port is not open.
+    pub async fn get_terminal(&self, name: &str) -> Result<Arc<Terminal>, PortManagerError> {
+        self.request_flat(|reply| PortCommand::GetTerminal {
             name: name.to_string(),
             reply,
         })
@@ -625,6 +700,7 @@ async fn handle_command(
             PortCommand::OpenMock {
                 name,
                 reader,
+                writer,
                 config,
                 storage,
                 reply,
@@ -634,17 +710,23 @@ async fn handle_command(
                         Err(PortManagerError::AlreadyManaged(entry.key().clone()))
                     }
                     std::collections::hash_map::Entry::Vacant(entry) => {
+                        let writer = writer
+                            .map(|w| PortWriter::Stream(Arc::new(tokio::sync::Mutex::new(w))));
+                        let (terminal, sink) = port_terminal(&storage, &config, writer.clone());
                         let reader_handle = spawn_reader_with_reconnect(
                             reader,
                             &storage,
                             &config,
                             flush,
                             crate::reader::NoReconnect,
+                            Some(sink),
                         );
                         entry.insert(ManagedPort {
                             reader_handle,
                             storage,
                             serial_port: None,
+                            writer,
+                            terminal,
                             config,
                         });
                         Ok(())
@@ -709,6 +791,13 @@ async fn handle_command(
                     .ok_or(PortManagerError::NotOpen(name));
                 reply.send(result).ok();
             }
+            PortCommand::GetTerminal { name, reply } => {
+                let result = ports
+                    .get(&name)
+                    .map(|p| Arc::clone(&p.terminal))
+                    .ok_or(PortManagerError::NotOpen(name));
+                reply.send(result).ok();
+            }
             PortCommand::GetStorage { name, reply } => {
                 let result = ports
                     .get(&name)
@@ -728,22 +817,15 @@ async fn handle_command(
                 reply.send(result).ok();
             }
             PortCommand::Write { name, data, reply } => {
-                let handle = match ports.get(&name) {
+                let writer = match ports.get(&name) {
                     Some(port) => port
-                        .serial_port
-                        .as_ref()
-                        .map(Arc::clone)
+                        .writer
+                        .clone()
                         .ok_or(PortManagerError::NoHardware(name)),
                     None => Err(PortManagerError::NotOpen(name)),
                 };
-                let result = match handle {
-                    Ok(sp) => {
-                        let guard = sp.lock().await;
-                        guard
-                            .write_all(&data)
-                            .await
-                            .map_err(|e| PortManagerError::Serial(e.to_string()))
-                    }
+                let result = match writer {
+                    Ok(writer) => writer.write_all(&data).await,
                     Err(e) => Err(e),
                 };
                 reply.send(result).ok();
@@ -784,7 +866,10 @@ fn open_real_port(
 
     let factory = SerialReconnectFactory::new(name, &config, Arc::clone(&port_handle));
 
-    let reader_handle = spawn_reader_with_reconnect(shared, &storage, &config, flush, factory);
+    let writer = PortWriter::Serial(Arc::clone(&port_handle));
+    let (terminal, sink) = port_terminal(&storage, &config, Some(writer.clone()));
+    let reader_handle =
+        spawn_reader_with_reconnect(shared, &storage, &config, flush, factory, Some(sink));
 
     ports.insert(
         name.to_string(),
@@ -792,10 +877,52 @@ fn open_real_port(
             reader_handle,
             storage,
             serial_port: Some(port_handle),
+            writer: Some(writer),
+            terminal,
             config,
         },
     );
     Ok(())
+}
+
+/// The terminal of a port being opened, rebuilt from its raw log, and the
+/// sink its reader feeds.
+///
+/// What the terminal answers the device goes out through `writer` on a task
+/// of its own, so a slow port never holds up the reader. A port without a
+/// writer cannot answer; the screen still works.
+fn port_terminal(
+    storage: &Arc<std::sync::Mutex<SqliteStorage>>,
+    config: &PortConfig,
+    writer: Option<PortWriter>,
+) -> (Arc<Terminal>, TerminalSink) {
+    let terminal = Arc::new(Terminal::new(config.terminal));
+    let replay = config
+        .terminal
+        .raw_log_bytes
+        .min(crate::terminal::REPLAY_BYTES);
+    if replay > 0 {
+        let chunks = storage
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .raw_tail(replay);
+        match chunks {
+            Ok(chunks) => terminal.replay(chunks.iter().map(Vec::as_slice)),
+            Err(e) => {
+                tracing::warn!(error = %e, "could not read the raw log to rebuild the screen");
+            }
+        }
+    }
+    let (replies, mut pending) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+    tokio::spawn(async move {
+        while let Some(reply) = pending.recv().await {
+            let Some(writer) = &writer else { continue };
+            if let Err(e) = writer.write_all(&reply).await {
+                tracing::debug!(error = %e, "could not answer the device");
+            }
+        }
+    });
+    (Arc::clone(&terminal), TerminalSink { terminal, replies })
 }
 
 async fn reconfigure_managed(

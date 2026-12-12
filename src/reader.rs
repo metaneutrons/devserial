@@ -73,6 +73,32 @@ pub struct OpenLine {
     pub payload: String,
 }
 
+/// What the reader hands its writer task: the lines completed and the raw
+/// chunks received since the last hand-over.
+#[derive(Debug, Default)]
+struct Batch {
+    lines: Vec<IngestedLine>,
+    chunks: Vec<(i64, Vec<u8>)>,
+}
+
+impl Batch {
+    const fn is_empty(&self) -> bool {
+        self.lines.is_empty() && self.chunks.is_empty()
+    }
+}
+
+/// Raw bytes that force a hand-over, so a device drawing a screen without
+/// ever sending a delimiter still reaches the raw log in good time.
+const RAW_BATCH_BYTES: usize = 64 * 1024;
+
+/// Where the reader sends the bytes for the terminal of its port.
+pub struct TerminalSink {
+    /// The terminal fed with every chunk.
+    pub terminal: Arc<crate::terminal::Terminal>,
+    /// What the terminal answers, to be written back to the device.
+    pub replies: mpsc::UnboundedSender<Vec<u8>>,
+}
+
 /// A boxed future that resolves to an optional reader.
 pub type ReconnectFuture<'a> = std::pin::Pin<
     Box<
@@ -140,16 +166,21 @@ where
         config,
         FlushSettings::default(),
         NoReconnect,
+        None,
     )
 }
 
 /// Spawn a reader with reconnect support.
+///
+/// With a terminal sink, every chunk also goes to the terminal of the port
+/// and into the raw log, as far as the port's terminal settings keep one.
 pub fn spawn_reader_with_reconnect<R, F>(
     reader: R,
     storage: &Arc<std::sync::Mutex<SqliteStorage>>,
     config: &PortConfig,
     flush: FlushSettings,
     factory: F,
+    terminal: Option<TerminalSink>,
 ) -> PortReaderHandle
 where
     R: tokio::io::AsyncRead + Unpin + Send + 'static,
@@ -158,12 +189,17 @@ where
     let (state_tx, state_rx) = watch::channel(ConnectionState::Connected);
     let (open_tx, open_rx) = watch::channel::<Option<OpenLine>>(None);
     let (shutdown_tx, shutdown_rx) = mpsc::channel::<()>(1);
-    let (line_tx, mut line_rx) = mpsc::channel::<Vec<IngestedLine>>(100);
+    let (line_tx, mut line_rx) = mpsc::channel::<Batch>(100);
     let delimiter = config.delimiter;
     let auto_reconnect = config.auto_reconnect;
     let base_interval_ms = config.reconnect_interval_ms;
     let max_backoff = config.reconnect_max_backoff();
     let max_buffer_lines = config.max_buffer_lines;
+    let raw_log_bytes = if terminal.is_some() {
+        config.terminal.raw_log_bytes
+    } else {
+        0
+    };
 
     // Writer task: receives batches and writes to storage
     let writer_storage = Arc::clone(storage);
@@ -171,25 +207,39 @@ where
         let mut batches_since_trim: u32 = 0;
         while let Some(batch) = line_rx.recv().await {
             let storage = Arc::clone(&writer_storage);
-            let trim = if max_buffer_lines > 0 {
-                batches_since_trim = batches_since_trim.wrapping_add(1);
-                batches_since_trim.is_multiple_of(BATCHES_PER_TRIM)
-            } else {
-                false
-            };
+            batches_since_trim = batches_since_trim.wrapping_add(1);
+            let trim = batches_since_trim.is_multiple_of(BATCHES_PER_TRIM);
             tokio::task::spawn_blocking(move || {
                 let s = storage
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner);
                 let lines: Vec<(i64, &str)> = batch
+                    .lines
                     .iter()
                     .map(|l| (l.timestamp_ns, l.payload.as_str()))
                     .collect();
-                if let Err(e) = s.insert_lines(&lines) {
+                if !lines.is_empty()
+                    && let Err(e) = s.insert_lines(&lines)
+                {
                     tracing::error!("storage insert error: {e}");
                 }
+                if raw_log_bytes > 0 {
+                    let chunks: Vec<(i64, &[u8])> = batch
+                        .chunks
+                        .iter()
+                        .map(|(ts, data)| (*ts, data.as_slice()))
+                        .collect();
+                    if let Err(e) = s.insert_chunks(&chunks) {
+                        tracing::error!("raw log insert error: {e}");
+                    }
+                }
                 if trim {
-                    s.trim_lines(max_buffer_lines).ok();
+                    if max_buffer_lines > 0 {
+                        s.trim_lines(max_buffer_lines).ok();
+                    }
+                    if raw_log_bytes > 0 {
+                        s.trim_raw(raw_log_bytes).ok();
+                    }
                 }
             })
             .await
@@ -213,6 +263,8 @@ where
                 lines: line_tx,
                 state: state_tx,
                 open: open_tx,
+                terminal,
+                raw_log: raw_log_bytes > 0,
             },
             shutdown_rx,
             factory,
@@ -229,9 +281,12 @@ where
 
 /// Where a reader task reports what it sees.
 struct Channels {
-    lines: mpsc::Sender<Vec<IngestedLine>>,
+    lines: mpsc::Sender<Batch>,
     state: watch::Sender<ConnectionState>,
     open: watch::Sender<Option<OpenLine>>,
+    terminal: Option<TerminalSink>,
+    /// Whether raw chunks go to storage.
+    raw_log: bool,
 }
 
 /// Parameters that stay constant for the lifetime of a reader task.
@@ -316,11 +371,14 @@ async fn reader_loop(
         lines: line_tx,
         state: state_tx,
         open: open_tx,
+        terminal,
+        raw_log,
     } = channels;
     let mut buf = vec![0u8; 4096];
     let mut partial = Vec::new();
     let mut open_since: i64 = 0;
-    let mut batch = Vec::new();
+    let mut batch = Batch::default();
+    let mut raw_pending: usize = 0;
     let flush_interval = flush.interval;
 
     loop {
@@ -354,10 +412,21 @@ async fn reader_loop(
                     }
                     Ok(n) => {
                         let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+                        let chunk = &buf[..n];
+                        if let Some(sink) = terminal {
+                            let replies = sink.terminal.feed(chunk);
+                            if !replies.is_empty() {
+                                sink.replies.send(replies).ok();
+                            }
+                        }
+                        if *raw_log {
+                            batch.chunks.push((now_ns, chunk.to_vec()));
+                            raw_pending += n;
+                        }
                         let was_open = !partial.is_empty();
-                        let before = batch.len();
-                        process_bytes(&buf[..n], delimiter, now_ns, &mut partial, &mut batch);
-                        let completed = batch.len() > before;
+                        let before = batch.lines.len();
+                        process_bytes(chunk, delimiter, now_ns, &mut partial, &mut batch.lines);
+                        let completed = batch.lines.len() > before;
                         // The open line starts in this chunk when nothing was
                         // open before it or a delimiter in it closed the old one.
                         if !was_open || completed {
@@ -368,10 +437,14 @@ async fn reader_loop(
                         // written at once, so it does not vanish from view
                         // for a flush interval between open and stored.
                         let urgent = was_open && completed;
-                        if (urgent || batch.len() >= flush.batch_size)
-                            && line_tx.send(std::mem::take(&mut batch)).await.is_err()
+                        if urgent
+                            || batch.lines.len() >= flush.batch_size
+                            || raw_pending >= RAW_BATCH_BYTES
                         {
-                            return false;
+                            raw_pending = 0;
+                            if line_tx.send(std::mem::take(&mut batch)).await.is_err() {
+                                return false;
+                            }
                         }
                         publish_open(open_tx, &partial, open_since);
                     }
@@ -388,6 +461,7 @@ async fn reader_loop(
                 }
             }
             () = tokio::time::sleep(flush_interval) => {
+                raw_pending = 0;
                 if !batch.is_empty()
                     && line_tx.send(std::mem::take(&mut batch)).await.is_err()
                 {
@@ -435,14 +509,10 @@ fn process_bytes(
     }
 }
 
-async fn flush_batch(
-    batch: &mut Vec<IngestedLine>,
-    partial: &mut Vec<u8>,
-    line_tx: &mpsc::Sender<Vec<IngestedLine>>,
-) {
+async fn flush_batch(batch: &mut Batch, partial: &mut Vec<u8>, line_tx: &mpsc::Sender<Batch>) {
     if !partial.is_empty() {
         let payload = String::from_utf8_lossy(partial).into_owned();
-        batch.push(IngestedLine {
+        batch.lines.push(IngestedLine {
             timestamp_ns: chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0),
             payload,
         });
@@ -673,8 +743,14 @@ mod tests {
             issued: std::sync::Mutex::new(Vec::new()),
         };
 
-        let handle =
-            spawn_reader_with_reconnect(mock, &storage, &config, FlushSettings::default(), factory);
+        let handle = spawn_reader_with_reconnect(
+            mock,
+            &storage,
+            &config,
+            FlushSettings::default(),
+            factory,
+            None,
+        );
 
         // Trigger disconnect
         ctrl.simulate_disconnect();
@@ -685,6 +761,42 @@ mod tests {
         assert_eq!(handle.state(), ConnectionState::Connected);
         assert!(connect_count.load(Ordering::SeqCst) >= 2);
 
+        handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn the_terminal_sees_every_byte_and_its_answers_go_back() {
+        let (mock, ctrl) = mock_serial(100);
+        let storage = test_storage();
+        let terminal = Arc::new(crate::terminal::Terminal::new(
+            crate::terminal::TerminalConfig::default(),
+        ));
+        let (replies, mut answered) = mpsc::unbounded_channel();
+        let handle = spawn_reader_with_reconnect(
+            mock,
+            &storage,
+            &test_config(),
+            FlushSettings::default(),
+            NoReconnect,
+            Some(TerminalSink {
+                terminal: Arc::clone(&terminal),
+                replies,
+            }),
+        );
+
+        ctrl.feed_data(b"\x1b[2J\x1b[HLogin: \x1b[6n").await;
+        let reply = tokio::time::timeout(Duration::from_secs(2), answered.recv())
+            .await
+            .expect("an answer")
+            .expect("open channel");
+        assert_eq!(reply, b"\x1b[1;8R");
+        let screen = terminal.snapshot(&crate::terminal::TermView::default());
+        assert_eq!(screen.lines[0], "Login:");
+
+        // The bytes reach the raw log exactly as they came.
+        tokio::time::sleep(Duration::from_millis(300)).await;
+        let raw: Vec<u8> = storage.lock().unwrap().raw_tail(u64::MAX).unwrap().concat();
+        assert_eq!(raw, b"\x1b[2J\x1b[HLogin: \x1b[6n");
         handle.shutdown().await;
     }
 }
