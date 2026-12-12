@@ -483,6 +483,31 @@ pub enum Keychain {
     Use,
 }
 
+/// The system a surface runs on, as far as the credential store goes.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum System {
+    MacOs,
+    Windows,
+    Other,
+}
+
+/// What a surface may do with the credential store.
+///
+/// On macOS the window (`interactive`) reads a key kept in the keychain,
+/// since a person is there to answer the dialog macOS may show. The CLI, the
+/// MCP server and the HTTP interface touch the keychain only when the user
+/// opted in with [`ENV_KEYCHAIN`]. On Windows the Credential Manager shows no
+/// dialog and is the store for every surface. Elsewhere there is only the
+/// file.
+const fn keychain_for(system: System, interactive: bool, opted_in: bool) -> Keychain {
+    match system {
+        System::Windows => Keychain::Use,
+        System::MacOs if opted_in => Keychain::Use,
+        System::MacOs if interactive => Keychain::Read,
+        System::MacOs | System::Other => Keychain::Off,
+    }
+}
+
 #[derive(Debug, Clone)]
 enum Backend {
     Os,
@@ -512,15 +537,18 @@ impl ClientKeyStore {
     #[must_use]
     pub fn for_platform(dir: PathBuf) -> Self {
         let opted_in = std::env::var(ENV_KEYCHAIN).is_ok_and(|value| value.trim() == "1");
-        let keychain = if cfg!(windows) || (cfg!(target_os = "macos") && opted_in) {
-            Keychain::Use
-        } else if cfg!(target_os = "macos")
-            && INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed)
-        {
-            Keychain::Read
+        let system = if cfg!(windows) {
+            System::Windows
+        } else if cfg!(target_os = "macos") {
+            System::MacOs
         } else {
-            Keychain::Off
+            System::Other
         };
+        let keychain = keychain_for(
+            system,
+            INTERACTIVE.load(std::sync::atomic::Ordering::Relaxed),
+            opted_in,
+        );
         Self::new(dir, keychain)
     }
 
@@ -1014,6 +1042,71 @@ mod tests {
             made[0],
             "the marker names another key than the store"
         );
+    }
+
+    #[test]
+    fn each_surface_gets_the_keychain_use_of_the_rule() {
+        // macOS: the window reads, the other surfaces stay with the file
+        // unless the user opted in, and then all of them use the keychain.
+        let window = keychain_for(System::MacOs, true, false);
+        let cli_mcp_http = keychain_for(System::MacOs, false, false);
+        assert_eq!(window, Keychain::Read);
+        assert_eq!(cli_mcp_http, Keychain::Off);
+        assert_eq!(keychain_for(System::MacOs, false, true), Keychain::Use);
+        assert_eq!(keychain_for(System::MacOs, true, true), Keychain::Use);
+        // Windows has no dialog to answer; elsewhere there is no store.
+        for interactive in [false, true] {
+            assert_eq!(
+                keychain_for(System::Windows, interactive, false),
+                Keychain::Use
+            );
+            assert_eq!(
+                keychain_for(System::Other, interactive, true),
+                Keychain::Off
+            );
+        }
+    }
+
+    #[test]
+    fn the_window_and_the_cli_share_one_identity_made_by_the_window() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (window, memory) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Read);
+        let made = window.load_or_create().expect("window key");
+        // The window keeps a new key in the file, not the keychain.
+        assert!(memory.lock().expect("memory").is_none());
+        let cli = ClientKeyStore::file_only(dir.path().into());
+        let seen = cli.load().expect("load").expect("the CLI finds the key");
+        assert_eq!(
+            seen.public_key().to_bytes().expect("bytes"),
+            made.public_key().to_bytes().expect("bytes")
+        );
+    }
+
+    #[test]
+    fn the_key_file_wins_over_a_differing_keychain_entry() {
+        let dir = tempfile::tempdir().expect("dir");
+        let (keychain, _memory) = ClientKeyStore::with_memory(dir.path().into(), Keychain::Use);
+        let in_store = keychain.load_or_create().expect("keychain key");
+        // Somebody puts another key into the file afterwards.
+        let other = generate("other").expect("key");
+        let text = other.to_openssh(LineEnding::LF).expect("encode");
+        assert!(install_private(&keychain.file(), text.as_bytes()).expect("install"));
+        for surface in [Keychain::Use, Keychain::Read, Keychain::Off] {
+            let store = ClientKeyStore {
+                keychain: surface,
+                ..keychain.clone()
+            };
+            let used = store.load().expect("load").expect("a key");
+            assert_eq!(
+                used.public_key().to_bytes().expect("bytes"),
+                other.public_key().to_bytes().expect("bytes"),
+                "{surface:?} did not take the file"
+            );
+            assert_ne!(
+                used.public_key().to_bytes().expect("bytes"),
+                in_store.public_key().to_bytes().expect("bytes")
+            );
+        }
     }
 
     #[test]
