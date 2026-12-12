@@ -40,6 +40,9 @@ pub struct RemoteTarget {
     destination: String,
     port: Option<u16>,
     program: String,
+    /// Refuse a host whose key is not already known, whatever the user's
+    /// `~/.ssh/config` says. Set for a target found through discovery.
+    strict_host_keys: bool,
 }
 
 impl RemoteTarget {
@@ -103,7 +106,44 @@ impl RemoteTarget {
             destination,
             port,
             program,
+            strict_host_keys: false,
         })
+    }
+
+    /// Only connect to a host whose key `ssh` already knows.
+    ///
+    /// A target taken from an mDNS announcement is a claim anyone on the
+    /// segment can make. `BatchMode` already refuses to ask about an unknown
+    /// key, but a user's configuration can say `StrictHostKeyChecking
+    /// accept-new` or `no`, and then a forged announcement would be trusted on
+    /// first sight. A command-line option outranks the configuration, so this
+    /// one closes that path: the first connection to a discovered machine has
+    /// to be made by hand, once, where the user sees the key.
+    #[must_use]
+    pub const fn with_strict_host_keys(mut self) -> Self {
+        self.strict_host_keys = true;
+        self
+    }
+
+    /// The SSH destination, as given to `ssh`.
+    #[must_use]
+    pub fn destination(&self) -> &str {
+        &self.destination
+    }
+
+    /// The destination in the form [`Self::parse`] reads back.
+    #[must_use]
+    pub fn spec(&self) -> String {
+        self.port.map_or_else(
+            || self.destination.clone(),
+            |port| {
+                if self.destination.contains(':') && !self.destination.contains('@') {
+                    format!("ssh://[{}]:{port}", self.destination)
+                } else {
+                    format!("ssh://{}:{port}", self.destination)
+                }
+            },
+        )
     }
 
     /// The target from `--remote`, else from [`ENV_REMOTE`], or `None` for the
@@ -142,6 +182,9 @@ impl RemoteTarget {
     fn command(&self) -> tokio::process::Command {
         let mut cmd = tokio::process::Command::new("ssh");
         cmd.arg("-T").args(["-o", "BatchMode=yes"]);
+        if self.strict_host_keys {
+            cmd.args(["-o", "StrictHostKeyChecking=yes"]);
+        }
         #[cfg(unix)]
         {
             cmd.args(["-o", "ControlMaster=auto"])
@@ -316,6 +359,44 @@ mod tests {
     fn an_empty_program_falls_back_to_the_default() {
         let t = RemoteTarget::parse("h", Some("  ".into())).expect("parse");
         assert_eq!(t.program, "devserial");
+    }
+
+    #[test]
+    fn a_spec_reads_back_as_the_same_target() {
+        for spec in [
+            "macmini",
+            "ci@build.lan",
+            "ssh://build.lan:2222",
+            "ssh://[fe80::1]:22",
+        ] {
+            let t = RemoteTarget::parse(spec, None).expect("parse");
+            assert_eq!(RemoteTarget::parse(&t.spec(), None).expect("reparse"), t);
+        }
+    }
+
+    #[test]
+    fn a_discovered_target_never_trusts_an_unknown_key() {
+        fn args(t: &RemoteTarget) -> Vec<String> {
+            t.command()
+                .as_std()
+                .get_args()
+                .map(|a| a.to_string_lossy().into_owned())
+                .collect()
+        }
+        let plain = RemoteTarget::parse("bench", None).expect("parse");
+        assert!(
+            !args(&plain)
+                .iter()
+                .any(|a| a.starts_with("StrictHostKeyChecking"))
+        );
+        let strict = plain.with_strict_host_keys();
+        let args = args(&strict);
+        let at = args
+            .iter()
+            .position(|a| a == "StrictHostKeyChecking=yes")
+            .expect("the option is passed");
+        // Before the destination, where ssh reads options.
+        assert!(at < args.iter().position(|a| a == "--").expect("separator"));
     }
 
     #[test]

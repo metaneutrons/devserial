@@ -468,13 +468,16 @@ pub fn run_monitor(port_name: &str, db_path: &Path, port_info: &str) -> Result<(
     let storage = crate::storage::SqliteStorage::open(db_path)
         .map_err(|e| format!("failed to open capture database: {e}"))?;
     let history = storage.load_send_history(500).unwrap_or_default();
-    run_monitor_inner(PortMonitorState::new(
-        port_name.to_string(),
-        port_info.to_string(),
-        storage,
-        history,
-        None,
-    ))
+    run_monitor_inner(
+        PortMonitorState::new(
+            port_name.to_string(),
+            port_info.to_string(),
+            storage,
+            history,
+            None,
+        ),
+        crate::standalone::DaemonTarget::default(),
+    )
 }
 
 /// Block until the parent process closes our stdin.
@@ -499,8 +502,14 @@ fn wait_for_parent() {
 ///
 /// # Errors
 /// Returns an error if the window fails.
-pub fn run_monitor_with_state(state: PortMonitorState) -> Result<(), String> {
-    run_monitor_inner(state)
+///
+/// `target` is the daemon the window's connection form starts on, so a second
+/// port opened from it comes from the same daemon as the first.
+pub fn run_monitor_with_state(
+    state: PortMonitorState,
+    target: crate::standalone::DaemonTarget,
+) -> Result<(), String> {
+    run_monitor_inner(state, target)
 }
 
 /// Publish the current edit state to the native menu.
@@ -729,7 +738,7 @@ fn start_socket_server(
 ///
 /// # Errors
 /// Returns an error if the window cannot be initialized.
-pub fn run_monitor_gui() -> Result<(), String> {
+pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), String> {
     init_platform_app();
 
     let ctx_holder: Arc<std::sync::Mutex<Option<egui::Context>>> =
@@ -738,7 +747,7 @@ pub fn run_monitor_gui() -> Result<(), String> {
     let (tx, rx) = std::sync::mpsc::channel();
     let socket_server = start_socket_server(tx, &ctx_holder, &open_ports);
 
-    let mut config_dialog = PortConfigDialogState::new();
+    let mut config_dialog = PortConfigDialogState::for_target(target);
     config_dialog.is_open = true;
 
     let app = MultiMonitorApp {
@@ -778,7 +787,10 @@ pub fn run_monitor_gui() -> Result<(), String> {
     .map_err(|e| format!("eframe error: {e}"))
 }
 
-fn run_monitor_inner(initial: PortMonitorState) -> Result<(), String> {
+fn run_monitor_inner(
+    initial: PortMonitorState,
+    target: crate::standalone::DaemonTarget,
+) -> Result<(), String> {
     init_platform_app();
 
     let port_name = initial.port_name.clone();
@@ -799,7 +811,7 @@ fn run_monitor_inner(initial: PortMonitorState) -> Result<(), String> {
         open_ports,
         _socket_server: socket_server,
         icon_texture: None,
-        config_dialog: PortConfigDialogState::new(),
+        config_dialog: PortConfigDialogState::for_target(target),
         connect_view_height: 0.0,
         grown_for_monitor: false,
         last_zoom: stored_zoom().unwrap_or(1.0),
@@ -988,6 +1000,35 @@ impl<'a> MacosDialogButtons<'a> {
 ///
 /// Compares devices rather than strings, so the second device node of the same
 /// hardware is recognised too.
+/// Ask the daemon of another machine for its serial ports, on a thread of its
+/// own so the window keeps drawing while SSH connects.
+fn list_remote_ports(
+    target: crate::standalone::DaemonTarget,
+) -> std::sync::mpsc::Receiver<Result<Vec<String>, String>> {
+    let (tx, rx) = std::sync::mpsc::channel();
+    std::thread::spawn(move || {
+        let answer = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .map_err(|e| format!("cannot start the runtime: {e}"))
+            .and_then(|runtime| {
+                runtime.block_on(async {
+                    match target
+                        .client()
+                        .send(crate::protocol::RequestPayload::ListHardware)
+                        .await
+                    {
+                        Ok(crate::protocol::ResponsePayload::HardwarePorts(ports)) => Ok(ports),
+                        Ok(other) => Err(format!("unexpected answer: {other:?}")),
+                        Err(e) => Err(e.to_string()),
+                    }
+                })
+            });
+        let _ = tx.send(answer);
+    });
+    rx
+}
+
 fn is_active(active_ports: &[String], port: &str) -> bool {
     active_ports
         .iter()
@@ -1139,7 +1180,10 @@ fn framing_controls(ui: &mut egui::Ui, id: &str, config: &mut PortConfig) {
 
 // --- Port Configuration & Connection Dialog State ---
 
-#[derive(Clone)]
+/// An answer that arrives from a worker thread, for a dialog that keeps
+/// drawing while it waits.
+type Pending<T> = Option<std::sync::mpsc::Receiver<Result<T, String>>>;
+
 pub struct PortConfigDialogState {
     pub available_ports: Vec<String>,
     pub selected_port: String,
@@ -1150,11 +1194,42 @@ pub struct PortConfigDialogState {
     pub custom_baud: String,
     pub is_open: bool,
     pub error_message: Option<String>,
+    /// The daemon the window was started for: `--socket`, `--config` and,
+    /// with `--remote`, the machine it named.
+    pub default_target: crate::standalone::DaemonTarget,
+    /// SSH destination of another machine's daemon. Empty means this machine.
+    pub remote_input: String,
+    /// The destination last taken from a discovered daemon. As long as the
+    /// field still holds it, the connection refuses a host key `ssh` does not
+    /// already know, because an announcement is a claim anyone can make.
+    discovered_destination: Option<String>,
+    /// Daemons the last search found.
+    pub found: Vec<crate::discovery::Found>,
+    /// A search running off the interface thread.
+    search: Pending<Vec<crate::discovery::Found>>,
+    /// A port listing of another machine running off the interface thread,
+    /// with the ports open in windows when it started.
+    listing: Pending<Vec<String>>,
+    listing_active: Vec<String>,
+    /// What the last search or listing said, and whether it is a failure.
+    daemon_note: Option<(String, bool)>,
+    /// `ssh host` of the machine the port list belongs to, `None` for this one.
+    listed_label: Option<String>,
 }
 
 impl PortConfigDialogState {
     #[must_use]
     pub fn new() -> Self {
+        Self::for_target(crate::standalone::DaemonTarget::default())
+    }
+
+    /// The dialog for a window started for `target`.
+    #[must_use]
+    pub fn for_target(target: crate::standalone::DaemonTarget) -> Self {
+        let remote_input = target
+            .remote
+            .as_ref()
+            .map_or_else(String::new, crate::remote::RemoteTarget::spec);
         let mut state = Self {
             available_ports: Vec::new(),
             selected_port: String::new(),
@@ -1164,9 +1239,47 @@ impl PortConfigDialogState {
             custom_baud: DEFAULT_BAUD.to_string(),
             is_open: false,
             error_message: None,
+            default_target: target,
+            remote_input,
+            discovered_destination: None,
+            found: Vec::new(),
+            search: None,
+            listing: None,
+            listing_active: Vec::new(),
+            daemon_note: None,
+            listed_label: None,
         };
         state.rescan(&[]);
         state
+    }
+
+    /// The daemon a port opened now would belong to.
+    ///
+    /// # Errors
+    /// Returns the reason the typed destination cannot be used.
+    pub fn target(&self) -> Result<crate::standalone::DaemonTarget, String> {
+        let input = self.remote_input.trim();
+        let here = self.default_target.clone().with_remote(None);
+        if input.is_empty() {
+            return Ok(here);
+        }
+        if let Some(remote) = &self.default_target.remote
+            && remote.spec() == input
+        {
+            return Ok(self.default_target.clone());
+        }
+        let program = std::env::var(crate::remote::ENV_REMOTE_PROGRAM).ok();
+        let mut remote = crate::remote::RemoteTarget::parse(input, program)?;
+        if self.discovered_destination.as_deref() == Some(input) {
+            remote = remote.with_strict_host_keys();
+        }
+        Ok(here.with_remote(Some(remote)))
+    }
+
+    /// `ssh host` for the machine the dialog is pointed at, `None` for this one.
+    #[must_use]
+    pub fn remote_label(&self) -> Option<String> {
+        self.target().ok().and_then(|target| target.remote_label())
     }
 
     /// Refresh the list of offered ports.
@@ -1174,9 +1287,38 @@ impl PortConfigDialogState {
     /// Ports already shown in a window are skipped when choosing what to
     /// preselect. Landing on one of them opened the dialog in a state nobody
     /// asked for: a warning, and a primary button that cannot be pressed.
+    ///
+    /// The ports of another machine come from its daemon, over SSH, which can
+    /// take a second or fail, so that question runs off the interface thread
+    /// and its answer is taken up by [`Self::poll_jobs`].
     pub fn rescan(&mut self, active_ports: &[String]) {
+        self.listed_label = self.remote_label();
+        match self.target() {
+            Ok(target) if target.remote.is_some() => {
+                self.available_ports.clear();
+                self.listing_active = active_ports.to_vec();
+                self.listing = Some(list_remote_ports(target));
+                self.daemon_note = Some(("Asking the daemon for its ports…".to_string(), false));
+                return;
+            }
+            Ok(_) => {
+                self.listing = None;
+                self.daemon_note = None;
+            }
+            Err(e) => {
+                self.available_ports.clear();
+                self.listing = None;
+                self.daemon_note = Some((e, true));
+                return;
+            }
+        }
         self.available_ports = crate::port_manager::available_ports();
+        self.preselect(active_ports);
+    }
 
+    /// Keep the chosen port when it can still be opened, else offer the first
+    /// one that can.
+    fn preselect(&mut self, active_ports: &[String]) {
         let selection_still_works = !self.selected_port.is_empty()
             && self.available_ports.contains(&self.selected_port)
             && !is_active(active_ports, &self.selected_port);
@@ -1190,6 +1332,175 @@ impl PortConfigDialogState {
             .find(|port| !is_active(active_ports, port))
             .cloned()
             .unwrap_or_default();
+    }
+
+    /// Start looking for daemons that announce themselves.
+    pub fn start_search(&mut self) {
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = tx.send(crate::discovery::browse(
+                crate::discovery::DEFAULT_BROWSE_WINDOW,
+            ));
+        });
+        self.search = Some(rx);
+        self.daemon_note = Some(("Looking for daemons on this network…".to_string(), false));
+    }
+
+    /// Take up whatever a search or a port listing has answered.
+    ///
+    /// Returns whether one is still running, so the caller keeps redrawing
+    /// until it has an answer to show.
+    pub fn poll_jobs(&mut self) -> bool {
+        if let Some(rx) = &self.search {
+            match rx.try_recv() {
+                Ok(Ok(found)) => {
+                    self.daemon_note = Some(if found.is_empty() {
+                        (
+                            "No daemon answered. A daemon announces itself only with \
+                             [discovery] advertise = true, and mDNS stays within one network \
+                             segment: enter any other machine by hand."
+                                .to_string(),
+                            false,
+                        )
+                    } else {
+                        (format!("{} found.", found.len()), false)
+                    });
+                    self.found = found;
+                    self.search = None;
+                }
+                Ok(Err(e)) => {
+                    self.daemon_note = Some((e, true));
+                    self.search = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.search = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        if let Some(rx) = &self.listing {
+            match rx.try_recv() {
+                Ok(Ok(ports)) => {
+                    self.available_ports = ports;
+                    let active = std::mem::take(&mut self.listing_active);
+                    self.preselect(&active);
+                    self.daemon_note = None;
+                    self.listing = None;
+                }
+                Ok(Err(e)) => {
+                    self.daemon_note = Some((self.explain_failure(&e), true));
+                    self.listing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.listing = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.search.is_some() || self.listing.is_some()
+    }
+
+    /// A failure to reach another machine, with what to do about the one
+    /// cause this window brings about itself.
+    #[must_use]
+    pub fn explain_failure(&self, error: &str) -> String {
+        let strict = self
+            .target()
+            .ok()
+            .and_then(|target| target.remote)
+            .is_some_and(|_| self.discovered_destination.is_some());
+        if strict && error.to_ascii_lowercase().contains("host key") {
+            format!(
+                "{error}\n\nA daemon found on the network is only reached if ssh already knows \
+                 that machine's host key. Connect once with `ssh {}` in a terminal, check the \
+                 key and accept it, then try again.",
+                self.remote_input.trim()
+            )
+        } else {
+            error.to_string()
+        }
+    }
+
+    /// Point the dialog at a daemon and list its ports.
+    fn choose_daemon(&mut self, destination: String, discovered: bool, active_ports: &[String]) {
+        self.discovered_destination = discovered.then(|| destination.clone());
+        self.remote_input = destination;
+        self.selected_port.clear();
+        self.error_message = None;
+        self.rescan(active_ports);
+    }
+
+    /// Which daemon the port comes from: this machine, one typed by hand, or
+    /// one that announced itself.
+    fn render_daemon_picker(&mut self, ui: &mut egui::Ui, active_ports: &[String]) {
+        if self.poll_jobs() {
+            ui.ctx()
+                .request_repaint_after(std::time::Duration::from_millis(150));
+        }
+
+        ui.label(egui::RichText::new("Daemon:").strong());
+        ui.horizontal(|ui| {
+            let response = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.remote_input)
+                        .desired_width(260.0)
+                        .hint_text("this machine, or user@host over SSH"),
+                )
+                .on_hover_text(
+                    "Empty for the daemon on this machine. Otherwise an SSH destination: host, \
+                     user@host or ssh://user@host:port, as with --remote.",
+                );
+            response.context_menu(|ui| {
+                text_edit_context_menu(ui, &mut self.remote_input);
+            });
+            // A destination typed by hand is taken up when the field is left,
+            // and only if it names another daemon than the list shows.
+            if response.lost_focus() && self.remote_label() != self.listed_label {
+                let typed = self.remote_input.trim().to_string();
+                let discovered = self.discovered_destination.as_deref() == Some(typed.as_str());
+                self.choose_daemon(typed, discovered, active_ports);
+            }
+            if ui
+                .add_enabled(self.search.is_none(), egui::Button::new("🔍 Find"))
+                .on_hover_text(
+                    "Look for daemons that announce themselves on this network over mDNS",
+                )
+                .clicked()
+            {
+                self.start_search();
+            }
+        });
+
+        let here = self.remote_input.trim().is_empty();
+        let mut chosen = None;
+        ui.horizontal_wrapped(|ui| {
+            if ui.selectable_label(here, "This machine").clicked() && !here {
+                chosen = Some((String::new(), false));
+            }
+            for found in &self.found {
+                let destination = found.destination();
+                let selected = self.remote_input.trim() == destination;
+                if ui
+                    .selectable_label(selected, &found.name)
+                    .on_hover_text(format!(
+                        "--remote {destination}\ndevserial {}",
+                        found.version
+                    ))
+                    .clicked()
+                    && !selected
+                {
+                    chosen = Some((destination, true));
+                }
+            }
+        });
+        if let Some((destination, discovered)) = chosen {
+            self.choose_daemon(destination, discovered, active_ports);
+        }
+
+        if let Some((note, failed)) = &self.daemon_note {
+            let color = if *failed {
+                egui::Color32::from_rgb(255, 90, 90)
+            } else {
+                egui::Color32::from_rgb(170, 170, 180)
+            };
+            ui.add(egui::Label::new(egui::RichText::new(note).color(color).size(11.5)).wrap());
+        }
     }
 
     #[must_use]
@@ -1249,10 +1560,18 @@ impl PortConfigDialogState {
     ) -> Option<bool> {
         ui.add_space(4.0);
 
+        self.render_daemon_picker(ui, active_ports);
+        ui.add_space(8.0);
+        ui.separator();
+        ui.add_space(8.0);
+
         // Port selection
         ui.label(egui::RichText::new("Serial Port / Device:").strong());
         ui.horizontal(|ui| {
-            if self.available_ports.is_empty() || self.use_custom_port {
+            if self.listing.is_some() {
+                ui.add(egui::Spinner::new());
+                ui.label("Listing the ports of the other machine…");
+            } else if self.available_ports.is_empty() || self.use_custom_port {
                 let resp = ui.add(
                     egui::TextEdit::singleline(&mut self.custom_port)
                         .desired_width(260.0)
@@ -1460,6 +1779,8 @@ pub struct PortMonitorState {
     pub config_file: Option<std::path::PathBuf>,
     /// Set when the daemon is another build than this window (#115).
     pub build_warning: Option<String>,
+    /// `ssh host` when the port belongs to the daemon of another machine.
+    pub remote: Option<String>,
     show_daemon_dialog: bool,
     daemon_view: Option<crate::standalone::DaemonView>,
     daemon_idle: String,
@@ -1495,6 +1816,33 @@ pub struct PortMonitorState {
 }
 
 impl PortMonitorState {
+    /// What tells this window apart from every other: the port, and the
+    /// machine when it is not this one. Two machines can each have a
+    /// `/dev/ttyUSB0`, and egui would otherwise give both windows one id.
+    #[must_use]
+    pub fn view_key(&self) -> String {
+        self.remote.as_ref().map_or_else(
+            || self.port_name.clone(),
+            |remote| format!("{} @ {remote}", self.port_name),
+        )
+    }
+
+    /// The port as a person reads it: `/dev/ttyUSB0 (ssh bench.local)` for a
+    /// port on another machine.
+    #[must_use]
+    pub fn display_name(&self) -> String {
+        self.remote.as_ref().map_or_else(
+            || self.port_name.clone(),
+            |remote| format!("{} ({remote})", self.port_name),
+        )
+    }
+
+    /// Whether this window shows `port` of the daemon `remote` names.
+    #[must_use]
+    pub fn shows(&self, port: &str, remote: Option<&str>) -> bool {
+        self.remote.as_deref() == remote && crate::port_manager::same_device(&self.port_name, port)
+    }
+
     #[must_use]
     pub fn new(
         port_name: String,
@@ -1589,6 +1937,7 @@ impl PortMonitorState {
             on_quit: crate::config::OnQuit::Ask,
             config_file: None,
             build_warning: None,
+            remote: None,
             show_daemon_dialog: false,
             daemon_view: None,
             daemon_idle: String::new(),
@@ -1648,6 +1997,10 @@ impl PortMonitorState {
             ));
             return;
         };
+        if let Some(remote) = &self.remote {
+            self.flash.outcome = Some((crate::standalone::remote_flash_refusal(remote), true));
+            return;
+        }
 
         let (path, baud) = match check_flash_request(&self.flash.path, &self.flash.baud, erase) {
             Ok(request) => request,
@@ -2094,12 +2447,12 @@ impl PortMonitorState {
         self.poll_filter_shortcut(ui);
 
         // Toolbar (top)
-        egui::Panel::top(format!("toolbar_{}", self.port_name)).show(ui, |ui| {
+        egui::Panel::top(format!("toolbar_{}", self.view_key())).show(ui, |ui| {
             self.render_toolbar(ui);
         });
 
         // Input bar (bottom), or the keyboard bar of the terminal view
-        egui::Panel::bottom(format!("input_panel_{}", self.port_name)).show(ui, |ui| {
+        egui::Panel::bottom(format!("input_panel_{}", self.view_key())).show(ui, |ui| {
             if self.terminal_view {
                 self.render_terminal_bar(ui);
             } else {
@@ -2108,7 +2461,7 @@ impl PortMonitorState {
         });
 
         // Status bar (bottom)
-        egui::Panel::bottom(format!("status_bar_{}", self.port_name))
+        egui::Panel::bottom(format!("status_bar_{}", self.view_key()))
             .max_size(22.0)
             .show(ui, |ui| {
                 self.render_status(ui);
@@ -2166,14 +2519,14 @@ impl PortMonitorState {
                     .cursor
                     .char_range()
                     .is_some_and(|r| r.primary != r.secondary);
-                let not_empty = if fid == egui::Id::unique(format!("input_text_{}", self.port_name))
-                {
-                    !self.input.is_empty()
-                } else if fid == egui::Id::unique(format!("filter_text_{}", self.port_name)) {
-                    !self.filter.is_empty()
-                } else {
-                    true
-                };
+                let not_empty =
+                    if fid == egui::Id::unique(format!("input_text_{}", self.view_key())) {
+                        !self.input.is_empty()
+                    } else if fid == egui::Id::unique(format!("filter_text_{}", self.view_key())) {
+                        !self.filter.is_empty()
+                    } else {
+                        true
+                    };
                 (true, has_sel, not_empty)
             } else {
                 (false, false, false)
@@ -2483,18 +2836,16 @@ impl MultiMonitorApp {
         match command {
             GuiCommand::Ping => {}
             GuiCommand::OpenPort(request) => self.open_requested_port(request),
+            // Another invocation speaks of this machine's ports, never of a
+            // port of the same name on another one.
             GuiCommand::FocusPort { port_name } => {
-                if let Some(monitor) = self
-                    .monitors
-                    .iter_mut()
-                    .find(|m| crate::port_manager::same_device(&m.port_name, &port_name))
+                if let Some(monitor) = self.monitors.iter_mut().find(|m| m.shows(&port_name, None))
                 {
                     monitor.is_open = true;
                 }
             }
             GuiCommand::ClosePort { port_name } => {
-                self.monitors
-                    .retain(|m| !crate::port_manager::same_device(&m.port_name, &port_name));
+                self.monitors.retain(|m| !m.shows(&port_name, None));
             }
         }
     }
@@ -2511,13 +2862,18 @@ impl MultiMonitorApp {
         self.config_dialog.error_message = None;
     }
 
-    /// Ports currently shown in a window.
-    fn active_ports(&self) -> Vec<String> {
+    /// Ports of the daemon `remote` names that are shown in a window.
+    fn active_ports_on(&self, remote: Option<&str>) -> Vec<String> {
         self.monitors
             .iter()
-            .filter(|m| m.is_open)
+            .filter(|m| m.is_open && m.remote.as_deref() == remote)
             .map(|m| m.port_name.clone())
             .collect()
+    }
+
+    /// Ports shown in a window, of the daemon the connection form points at.
+    fn dialog_active_ports(&self) -> Vec<String> {
+        self.active_ports_on(self.config_dialog.remote_label().as_deref())
     }
 
     /// Open the connection form and offer a port that can actually be opened.
@@ -2526,7 +2882,7 @@ impl MultiMonitorApp {
     /// did not know which ports were taken.
     fn open_connect_dialog(&mut self) {
         self.config_dialog.is_open = true;
-        let active = self.active_ports();
+        let active = self.dialog_active_ports();
         self.config_dialog.rescan(&active);
     }
 
@@ -2539,7 +2895,7 @@ impl MultiMonitorApp {
         if let Some(monitor) = self
             .monitors
             .iter_mut()
-            .find(|m| crate::port_manager::same_device(&m.port_name, &request.port_name))
+            .find(|m| m.shows(&request.port_name, None))
         {
             monitor.is_open = true;
             self.dismiss_connect_dialog();
@@ -2559,7 +2915,13 @@ impl MultiMonitorApp {
                     flow_control: settings.flow_control.unwrap_or_default(),
                     ..PortConfig::default()
                 };
-                match crate::standalone::open_standalone_session(&request.port_name, &config) {
+                // Only an invocation on the default daemon hands a port over.
+                let target = crate::standalone::DaemonTarget::default();
+                match crate::standalone::open_standalone_session(
+                    &request.port_name,
+                    &config,
+                    &target,
+                ) {
                     Ok(state) => {
                         self.monitors.push(state);
                         self.dismiss_connect_dialog();
@@ -2592,19 +2954,32 @@ impl MultiMonitorApp {
     fn publish_open_ports(&self) {
         if let Ok(mut ports) = self.open_ports.lock() {
             ports.clear();
-            ports.extend(self.monitors.iter().map(|m| m.port_name.clone()));
+            ports.extend(
+                self.monitors
+                    .iter()
+                    .filter(|m| m.remote.is_none())
+                    .map(|m| m.port_name.clone()),
+            );
         }
     }
 
     /// Open a port from the connection dialog.
     fn connect_from_dialog(&mut self) {
         let port = self.config_dialog.effective_port();
+        let target = match self.config_dialog.target() {
+            Ok(target) => target,
+            Err(e) => {
+                self.config_dialog.error_message = Some(e);
+                return;
+            }
+        };
+        let remote = target.remote_label();
         // The same hardware may be named by either of its device nodes, so an
         // existing window is matched by device and simply raised.
         if let Some(index) = self
             .monitors
             .iter()
-            .position(|m| crate::port_manager::same_device(&m.port_name, &port))
+            .position(|m| m.shows(&port, remote.as_deref()))
         {
             self.monitors[index].is_open = true;
             if !self.monitors[index].connected {
@@ -2618,13 +2993,16 @@ impl MultiMonitorApp {
         match crate::standalone::open_standalone_session(
             &port,
             &self.config_dialog.effective_config(),
+            &target,
         ) {
             Ok(state) => {
                 self.monitors.push(state);
                 self.config_dialog.is_open = false;
                 self.config_dialog.error_message = None;
             }
-            Err(e) => self.config_dialog.error_message = Some(e),
+            Err(e) => {
+                self.config_dialog.error_message = Some(self.config_dialog.explain_failure(&e));
+            }
         }
     }
 }
@@ -2779,12 +3157,7 @@ impl eframe::App for MultiMonitorApp {
 
             let mut connect_req = false;
 
-            let active_ports: Vec<String> = self
-                .monitors
-                .iter()
-                .filter(|m| m.is_open)
-                .map(|m| m.port_name.clone())
-                .collect();
+            let active_ports = self.dialog_active_ports();
 
             egui::CentralPanel::default().show(ui, |ui| {
                 // The window may be resized below the height of the form. Without
@@ -2892,7 +3265,7 @@ impl eframe::App for MultiMonitorApp {
         };
 
         // Render root viewport for the primary open monitor
-        let primary_port_name = self.monitors[p_idx].port_name.clone();
+        let primary_port_name = self.monitors[p_idx].display_name();
         let primary_port_info = self.monitors[p_idx].port_info.clone();
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::Title(format!(
@@ -2928,12 +3301,7 @@ impl eframe::App for MultiMonitorApp {
             let mut connect_req = false;
             let mut close_req = false;
 
-            let active_ports: Vec<String> = self
-                .monitors
-                .iter()
-                .filter(|m| m.is_open)
-                .map(|m| m.port_name.clone())
-                .collect();
+            let active_ports = self.dialog_active_ports();
 
             egui::Window::new("Connect Serial Port")
                 .open(&mut is_open)
@@ -2968,9 +3336,9 @@ impl eframe::App for MultiMonitorApp {
             if i == p_idx || !mon.is_open {
                 continue;
             }
-            let port_name = mon.port_name.clone();
+            let port_name = mon.display_name();
             let port_info = mon.port_info.clone();
-            let viewport_id = egui::ViewportId::from_hash_of(&port_name);
+            let viewport_id = egui::ViewportId::from_hash_of(mon.view_key());
             let icon_tex_ref = icon_tex.clone();
 
             ui.ctx().show_viewport_immediate(
@@ -3034,9 +3402,10 @@ impl PortMonitorState {
                 ui.add_space(8.0);
 
                 ui.label(egui::RichText::new("Baud Rate:").strong());
+                let key = self.view_key();
                 baud_controls(
                     ui,
-                    &self.port_name,
+                    &key,
                     &mut self.config.baudrate,
                     &mut self.settings_custom_baud,
                 );
@@ -3046,7 +3415,7 @@ impl PortMonitorState {
                 ui.add_space(8.0);
 
                 ui.label(egui::RichText::new("Framing & Flow Control:").strong());
-                framing_controls(ui, &self.port_name, &mut self.config);
+                framing_controls(ui, &key, &mut self.config);
 
                 if let Some((ref status_msg, is_err)) = self.settings_status {
                     ui.add_space(8.0);
@@ -3131,11 +3500,19 @@ impl PortMonitorState {
                 ui.label(
                     "Transfer files directly over the serial port using standard modem protocols.",
                 );
+                // The daemon reads and writes the file, so on another machine
+                // the path is one of that machine's.
+                if let Some(remote) = &self.remote {
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 180, 60),
+                        format!("ℹ The path is on {remote}, where the daemon runs."),
+                    );
+                }
                 ui.add_space(6.0);
 
                 ui.horizontal(|ui| {
                     ui.label("Protocol:");
-                    egui::ComboBox::from_id_salt(format!("proto_combo_{}", self.port_name))
+                    egui::ComboBox::from_id_salt(format!("proto_combo_{}", self.view_key()))
                         .selected_text(self.transfer_proto.label())
                         .show_ui(ui, |ui| {
                             // From the shared list, so the terminal offers the
@@ -4257,7 +4634,7 @@ impl PortMonitorState {
 
             // Group 7: Instant Filter
             ui.label("Filter:");
-            let filter_id = egui::Id::unique(format!("filter_text_{}", self.port_name));
+            let filter_id = egui::Id::unique(format!("filter_text_{}", self.view_key()));
             if std::mem::take(&mut self.focus_filter) {
                 focus_text_field(ui.ctx(), filter_id, &self.filter);
             }
@@ -4548,7 +4925,7 @@ impl PortMonitorState {
             cell_w * f32::from(screen.cols),
             cell_h * f32::from(screen.rows),
         );
-        let id = egui::Id::unique(format!("terminal_screen_{}", self.port_name));
+        let id = egui::Id::unique(format!("terminal_screen_{}", self.view_key()));
         egui::ScrollArea::both().auto_shrink(false).show(ui, |ui| {
             let (rect, _) = ui.allocate_exact_size(size, egui::Sense::hover());
             let response = ui.interact(rect, id, egui::Sense::click());
@@ -4647,7 +5024,7 @@ impl PortMonitorState {
 
     fn render_input(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
-            let input_id = egui::Id::unique(format!("input_text_{}", self.port_name));
+            let input_id = egui::Id::unique(format!("input_text_{}", self.view_key()));
             let response = ui.add(
                 egui::TextEdit::singleline(&mut self.input)
                     .id(input_id)
@@ -4660,7 +5037,7 @@ impl PortMonitorState {
                 text_edit_context_menu(ui, &mut self.input);
             });
 
-            egui::ComboBox::from_id_salt(format!("line_ending_{}", self.port_name))
+            egui::ComboBox::from_id_salt(format!("line_ending_{}", self.view_key()))
                 .selected_text(self.line_ending.label())
                 .width(55.0)
                 .show_ui(ui, |ui| {
@@ -4725,6 +5102,14 @@ impl PortMonitorState {
                 egui::RichText::new(format!("({})", self.port_info))
                     .color(egui::Color32::from_rgb(160, 160, 160)),
             );
+            if let Some(remote) = &self.remote {
+                ui.separator();
+                ui.label(egui::RichText::new(format!("on {remote}")).strong())
+                    .on_hover_text(
+                        "The port belongs to the daemon of another machine, reached over SSH. \
+                         This window shows a local copy of its newest lines.",
+                    );
+            }
 
             ui.separator();
             ui.label(format!("Lines: {}", self.lines.len()));
@@ -6652,7 +7037,7 @@ mod delete_lines_tests {
             monitor.delete_lines.as_mut().unwrap().archive = archive;
             monitor.confirm_delete_lines();
             assert_eq!(
-                asked.lock().unwrap().last().cloned(),
+                asked.lock().unwrap().last().copied(),
                 Some(CaptureRequest::Delete {
                     side: LineSide::Above(4),
                     through: None,

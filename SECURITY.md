@@ -48,3 +48,9 @@ may drive every port the daemon holds. On Unix the socket is created with mode
 0600 and the peer's uid is checked against the socket owner; on Windows the pipe
 rejects remote clients. A user who is already able to open the port directly is
 not a privilege boundary devserial claims to defend.
+
+The mDNS announcement (`[discovery] advertise`) is a hint, not a way in: it opens
+no listener, and a client reaches an announced daemon only over SSH, with a host
+key `ssh` already knows. A way to make a client trust a forged announcement, or
+an announcement that carries more than the instance name, the version and the
+transport, is in scope.

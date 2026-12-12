@@ -106,6 +106,16 @@ pub enum Capability {
     TerminalView,
     /// Show who holds the terminal keyboard, take it over and let it go.
     TerminalKeyboard,
+    /// Work with a port of another machine's daemon, reached over SSH, and
+    /// say which machine it is.
+    ///
+    /// The window picks the machine in its connection form, from daemons that
+    /// announce themselves or typed by hand. The terminal takes it from
+    /// `--remote`, as it takes the port from its command line, and a daemon
+    /// that announces itself is found with `devserial discover`. That is the
+    /// same capability reached the way each surface reaches everything else:
+    /// the terminal has no connection form for anything.
+    RemoteDaemon,
 }
 
 impl Capability {
@@ -141,6 +151,7 @@ impl Capability {
         Self::BuildMismatchNotice,
         Self::TerminalView,
         Self::TerminalKeyboard,
+        Self::RemoteDaemon,
     ];
 }
 
@@ -184,6 +195,7 @@ pub const GUI: &[(Capability, &str)] = &[
     (Capability::BuildMismatchNotice, "other daemon build"),
     (Capability::TerminalView, "fn render_terminal("),
     (Capability::TerminalKeyboard, "\"Take keyboard\""),
+    (Capability::RemoteDaemon, "fn render_daemon_picker"),
 ];
 
 /// What the terminal interface offers, with the same kind of proof.
@@ -222,6 +234,7 @@ pub const TUI: &[(Capability, &str)] = &[
     ),
     (Capability::TerminalView, "fn render_terminal_screen"),
     (Capability::TerminalKeyboard, "t take keyboard"),
+    (Capability::RemoteDaemon, "fn port_label"),
 ];
 
 /// Capabilities the terminal interface does not have yet, and why.

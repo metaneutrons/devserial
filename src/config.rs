@@ -30,6 +30,8 @@ pub struct Config {
     pub rest: RestConfig,
     /// When the daemon stops by itself, and what quitting a monitor does.
     pub daemon: DaemonConfig,
+    /// Whether the daemon announces itself on the local network.
+    pub discovery: DiscoveryConfig,
     /// Per-port configurations keyed by port path.
     pub ports: HashMap<String, PortConfig>,
     /// User-defined macros keyed by name.
@@ -144,6 +146,33 @@ pub struct DaemonConfig {
     pub idle_timeout: crate::lifecycle::IdleTimeout,
     /// What quitting a monitor does to the daemon.
     pub on_quit: OnQuit,
+}
+
+/// Whether and how the daemon announces itself on the local network.
+///
+/// Off unless asked for. An announcement tells every machine on the segment
+/// that devserial runs here, so it is a choice and not a default. It carries
+/// no port, device, serial number or path, and it opens no listener: a client
+/// that finds it still connects over SSH, which is where trust comes from.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct DiscoveryConfig {
+    /// Announce `_devserial._tcp` over mDNS while the daemon runs.
+    pub advertise: bool,
+    /// Name shown to others. Empty means the host name.
+    pub name: String,
+    /// Port of this machine's SSH server, which is what a client connects to.
+    pub ssh_port: u16,
+}
+
+impl Default for DiscoveryConfig {
+    fn default() -> Self {
+        Self {
+            advertise: false,
+            name: String::new(),
+            ssh_port: 22,
+        }
+    }
 }
 
 /// Settings of the HTTP interface.
@@ -582,6 +611,22 @@ steps = [
         assert_eq!(config.ports["/dev/ttyUSB1"].baudrate, 115_200);
         assert_eq!(config.macros.len(), 1);
         assert_eq!(config.macros["reset_esp32"].steps.len(), 3);
+    }
+
+    #[test]
+    fn discovery_is_off_unless_asked_for() {
+        let config: Config = toml::from_str("").unwrap();
+        assert!(!config.discovery.advertise);
+        assert_eq!(config.discovery.ssh_port, 22);
+
+        let config: Config =
+            toml::from_str("[discovery]\nadvertise = true\nname = \"bench\"\nssh_port = 2222\n")
+                .unwrap();
+        assert!(config.discovery.advertise);
+        assert_eq!(config.discovery.name, "bench");
+        assert_eq!(config.discovery.ssh_port, 2222);
+
+        assert!(toml::from_str::<Config>("[discovery]\nadvertize = true\n").is_err());
     }
 
     #[test]

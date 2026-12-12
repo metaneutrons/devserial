@@ -129,6 +129,48 @@ pub fn print_port_list(
     Ok(())
 }
 
+/// Print the daemons an mDNS search found.
+///
+/// # Errors
+/// Returns an error if JSON serialization fails.
+pub fn print_discovered(found: &[crate::discovery::Found], json: bool) -> Result<(), CliError> {
+    if json {
+        let out: Vec<_> = found
+            .iter()
+            .map(|f| {
+                serde_json::json!({
+                    "name": f.name,
+                    "remote": f.destination(),
+                    "version": f.version,
+                    "addresses": f.addresses,
+                })
+            })
+            .collect();
+        println!("{}", serde_json::to_string_pretty(&out)?);
+        return Ok(());
+    }
+    if found.is_empty() {
+        println!(
+            "No daemon answered. Only daemons with `[discovery] advertise = true` do, and only \
+             on this network segment."
+        );
+        return Ok(());
+    }
+    for f in found {
+        println!(
+            "  • {}  --remote {}  (devserial {})",
+            f.name,
+            f.destination(),
+            f.version
+        );
+    }
+    println!(
+        "\nA discovered machine is only reached if ssh already knows its host key. \
+         Connect once with `ssh <host>` to accept it."
+    );
+    Ok(())
+}
+
 /// Print connection state and buffer statistics.
 ///
 /// # Errors
