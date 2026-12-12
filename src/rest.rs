@@ -620,6 +620,7 @@ async fn read_lines(
             .iter()
             .map(crate::export::line_object)
             .collect::<Vec<_>>(),
+        "open_line": page.open_line,
     })))
 }
 
@@ -742,6 +743,7 @@ async fn stream_lines(
     let wait_ms = query.wait_ms.or(Some(STREAM_WAIT_MS));
 
     let stream = async_stream::stream! {
+        let mut last_open = None;
         loop {
             let payload = crate::protocol::RequestPayload::ReadLines {
                 port: port.clone(),
@@ -760,6 +762,16 @@ async fn stream_lines(
                             .event("line")
                             .data(crate::export::line_object(line).to_string()));
                     }
+                    // Text without a line ending yet, such as a prompt. It
+                    // replaces the previous `open` event and is replaced by
+                    // the next `line` event. It carries no id: resuming
+                    // continues from the last stored line.
+                    if page.open_line != last_open && let Some(open) = &page.open_line {
+                        yield Ok(axum::response::sse::Event::default()
+                            .event("open")
+                            .data(serde_json::to_string(open).unwrap_or_default()));
+                    }
+                    last_open = page.open_line;
                 }
                 // A port that went away ends the stream rather than looping on
                 // an error the client cannot act on.
@@ -2344,6 +2356,10 @@ mod tests {
                 "GET /v1/ports/{port}/lines",
                 "GET /v1/ports/{port}/lines/stream",
             ]),
+            // The open line comes with every page that reaches the end.
+            R::GetOpenLine { .. } => Err(
+                "the open line is part of the page that GET /v1/ports/{port}/lines returns at the end of the capture",
+            ),
             R::Clear { .. } => Ok(&["DELETE /v1/ports/{port}/lines"]),
             // Deleting around a line is decided by a person looking at the
             // capture, in the window or with the command line. Nothing over

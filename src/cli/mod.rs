@@ -215,9 +215,12 @@ pub enum Command {
         /// Include timestamps in the output
         #[arg(long)]
         timestamps: bool,
-        /// Output as JSON
+        /// Output as JSON (the payload exactly as captured)
         #[arg(long)]
         json: bool,
+        /// Show terminal control codes as received instead of interpreting them
+        #[arg(long)]
+        raw: bool,
     },
 
     /// Write data to a serial port (reads from stdin if data is omitted or '-')

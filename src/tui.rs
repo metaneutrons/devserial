@@ -78,6 +78,8 @@ fn install_panic_hook() {
 pub struct TuiContext {
     /// Watch on what the reader says about the hardware.
     pub link: Option<tokio::sync::watch::Receiver<crate::reader::ConnectionState>>,
+    /// Watch on the text received since the last delimiter, such as a prompt.
+    pub open_line: Option<tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>>,
     /// Carries out Break, DTR, RTS and macros on the port.
     pub action: Option<crate::standalone::DirectActionFn>,
     /// Macro names offered in the picker, in the order they are numbered.
@@ -267,8 +269,16 @@ struct AppState {
     /// Without it the bar could only show what the user had asked for, and an
     /// unplugged device left it claiming a connection that was long gone.
     link: Option<tokio::sync::watch::Receiver<crate::reader::ConnectionState>>,
+    /// Watch on the text received since the last delimiter.
+    open_watch: Option<tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>>,
+    /// The text received since the last delimiter, shown after the last line
+    /// until its delimiter arrives and it comes back as a stored line.
+    open_line: Option<TuiLine>,
     /// Render payloads as a hex dump instead of text.
     hex_view: bool,
+    /// Interpret terminal control codes (cursor moves, screen clears,
+    /// backspace) instead of showing them as received.
+    control_codes: bool,
     /// Semantic colours in the capture buffer, independent of stored payloads.
     color_enabled: bool,
     /// Shows and changes the daemon's lifecycle, and stops it.
@@ -890,7 +900,10 @@ impl AppState {
             config: config.clone(),
             baud_index,
             show_timestamps: true,
+            open_watch: None,
+            open_line: None,
             hex_view: false,
+            control_codes: true,
             color_enabled: color::ui_enabled(),
             daemon: None,
             on_quit: crate::config::OnQuit::Ask,
@@ -908,13 +921,23 @@ impl AppState {
     /// The buffer itself is never filtered. A filter narrows what is on screen
     /// and is taken back by clearing it, so nothing captured is lost.
     fn shown(&self) -> Vec<&TuiLine> {
-        if self.filter.is_empty() {
-            return self.lines.iter().collect();
-        }
         self.lines
             .iter()
-            .filter(|line| line.payload.contains(&self.filter))
+            .chain(self.open_line.as_ref())
+            .filter(|line| self.filter.is_empty() || line.payload.contains(&self.filter))
             .collect()
+    }
+
+    /// Take over what the daemon last said about the open line.
+    fn refresh_open_line(&mut self) {
+        let Some(watch) = &self.open_watch else {
+            return;
+        };
+        self.open_line = watch.borrow().as_ref().map(|open| TuiLine {
+            id: None,
+            timestamp: crate::export::format_time_of_day(open.timestamp_ns),
+            payload: open.payload.clone(),
+        });
     }
 
     /// A destination filename nobody has to invent.
@@ -1073,6 +1096,7 @@ fn run_app(
 ) -> Result<(), CliError> {
     let mut state = AppState::new(port_name, config);
     state.link = context.link;
+    state.open_watch = context.open_line;
     state.action = context.action;
     state.macro_names = context.macros;
     state.toggle = context.toggle;
@@ -1107,6 +1131,7 @@ fn run_app(
             state.last_id = line.id;
             state.push_stored(Some(line.id), ts, line.payload);
         }
+        state.refresh_open_line();
 
         if state.auto_follow && !state.shown().is_empty() {
             let visible = terminal.size()?.height.saturating_sub(6) as usize;
@@ -1227,6 +1252,15 @@ fn run_app(
                     state.input_mode = InputMode::Filter;
                     state.input = state.filter.clone();
                     state.set_status("Type a pattern, Enter to apply");
+                    continue;
+                }
+                KeyCode::Char('o') => {
+                    state.control_codes = !state.control_codes;
+                    state.set_status(if state.control_codes {
+                        "Control codes interpreted"
+                    } else {
+                        "Control codes shown as received"
+                    });
                     continue;
                 }
                 KeyCode::Char('h') => {
@@ -1806,7 +1840,9 @@ fn handle_enter(
 ) {
     let _ = runtime;
     match state.input_mode {
-        InputMode::Normal if !state.input.is_empty() => {
+        // An empty line is sent too: Enter alone answers a prompt, wakes a
+        // console or accepts a default, and sends just the line ending.
+        InputMode::Normal => {
             let mut data = state.input.as_bytes().to_vec();
             data.extend_from_slice(state.line_ending.suffix());
             let outcome = state.write.as_mut().map_or_else(
@@ -1818,7 +1854,9 @@ fn handle_enter(
                 // write used to land in the history anyway, so walking back
                 // offered lines the device never saw.
                 Ok(()) => {
-                    state.remember_sent(Some(storage));
+                    if !state.input.is_empty() {
+                        state.remember_sent(Some(storage));
+                    }
                     state.input.clear();
                 }
                 Err(e) => state.set_status(format!("Send failed: {e}")),
@@ -1961,7 +1999,7 @@ fn render_prompt(frame: &mut Frame, state: &AppState, area: ratatui::layout::Rec
         InputMode::Normal => (
             "> ",
             format!(
-                " Enter send | Ctrl+P/N history | F2 config | F3 signals | F5 macros | F6 flash | F8 color | Ctrl+F filter | Ctrl+E export | Ctrl+L clear | Ctrl+G lines | Ctrl+K connect | Ctrl+B break | Ctrl+S/R file | Ctrl+T time ({}) | Ctrl+H hex | F7 rest | F9 daemon | F1 about | Ctrl+C quit ",
+                " Enter send | Ctrl+P/N history | F2 config | F3 signals | F5 macros | F6 flash | F8 color | Ctrl+F filter | Ctrl+E export | Ctrl+L clear | Ctrl+G lines | Ctrl+K connect | Ctrl+B break | Ctrl+S/R file | Ctrl+T time ({}) | Ctrl+H hex | Ctrl+O codes | F7 rest | F9 daemon | F1 about | Ctrl+C quit ",
                 crate::export::DISPLAY_ZONE_NOTE
             ),
         ),
@@ -2406,7 +2444,7 @@ fn render(frame: &mut Frame, state: &AppState) {
         .take(end.saturating_sub(state.scroll_offset))
         .map(|line| {
             let (timestamp, payload) = (&line.timestamp, &line.payload);
-            let body = payload_text(payload, state.hex_view);
+            let body = payload_text(payload, state.hex_view, state.control_codes);
             let tone = if state.hex_view {
                 Tone::Plain
             } else {
@@ -2423,12 +2461,7 @@ fn render(frame: &mut Frame, state: &AppState) {
                     },
                 ));
             }
-            let style = if state.color_enabled {
-                tone_color(tone).map_or_else(Style::default, |color| Style::default().fg(color))
-            } else {
-                Style::default()
-            };
-            spans.push(Span::styled(body, style));
+            spans.extend(body_spans(state, payload, body, tone));
             let marked =
                 state.input_mode != InputMode::Normal && line.id.is_some() && line.id == state.mark;
             if marked {
@@ -2673,12 +2706,69 @@ fn daemon_title(state: &AppState) -> String {
 ///
 /// The hex dump uses the same grouping as the GUI, so both monitors show one
 /// byte stream in one form.
-fn payload_text(payload: &str, hex_view: bool) -> String {
+fn payload_text(payload: &str, hex_view: bool, control_codes: bool) -> String {
     if hex_view {
         crate::hex::format_dump(payload.as_bytes())
+    } else if control_codes {
+        crate::control::interpret(payload).into_owned()
     } else {
-        payload.to_string()
+        // Shown as received, but escaped: an ESC written to this terminal
+        // would act on the TUI's own screen.
+        crate::control::visible(payload).into_owned()
     }
+}
+
+/// The payload of one line as spans: in the device's own colours when it
+/// sent any and they are shown, otherwise in the colour of what it says.
+fn body_spans(state: &AppState, payload: &str, body: String, tone: Tone) -> Vec<Span<'static>> {
+    if state.color_enabled
+        && state.control_codes
+        && !state.hex_view
+        && crate::control::is_styled(payload)
+    {
+        // The device coloured the line itself; its colours win over the
+        // guess from what the line says.
+        return crate::control::segments(payload)
+            .into_iter()
+            .map(|segment| Span::styled(segment.text, sgr_style(segment.style)))
+            .collect();
+    }
+    let style = if state.color_enabled {
+        tone_color(tone).map_or_else(Style::default, |color| Style::default().fg(color))
+    } else {
+        Style::default()
+    };
+    vec![Span::styled(body, style)]
+}
+
+/// A device's SGR style as the terminal draws it.
+///
+/// Indexed colours stay indexed, so the user's terminal shows them in its own
+/// palette, as it would show the device directly.
+fn sgr_style(style: crate::control::Style) -> Style {
+    let color = |c: crate::control::Color| match c {
+        crate::control::Color::Indexed(i) => Color::Indexed(i),
+        crate::control::Color::Rgb(r, g, b) => Color::Rgb(r, g, b),
+    };
+    let mut out = Style::default();
+    if let Some(fg) = style.fg {
+        out = out.fg(color(fg));
+    }
+    if let Some(bg) = style.bg {
+        out = out.bg(color(bg));
+    }
+    for (on, modifier) in [
+        (style.bold, Modifier::BOLD),
+        (style.dim, Modifier::DIM),
+        (style.italic, Modifier::ITALIC),
+        (style.underline, Modifier::UNDERLINED),
+        (style.reverse, Modifier::REVERSED),
+    ] {
+        if on {
+            out = out.add_modifier(modifier);
+        }
+    }
+    out
 }
 
 const fn tone_color(tone: Tone) -> Option<Color> {
@@ -3002,9 +3092,11 @@ mod tests {
 
     #[test]
     fn the_hex_view_shows_the_bytes_of_the_payload() {
-        assert_eq!(payload_text("AB", false), "AB");
-        assert_eq!(payload_text("AB", true), "41 42");
-        assert_eq!(payload_text("", true), "");
+        assert_eq!(payload_text("AB", false, true), "AB");
+        assert_eq!(payload_text("AB", true, true), "41 42");
+        assert_eq!(payload_text("", true, true), "");
+        assert_eq!(payload_text("\x1b[JOK", false, true), "OK");
+        assert_eq!(payload_text("\x1b[JOK", false, false), "\\x1b[JOK");
     }
 
     #[test]
@@ -3289,6 +3381,59 @@ mod tests {
         assert_eq!(ending.next(), LineEnding::Cr, "and round again");
     }
 
+    /// A writer whose bytes the test can look at afterwards.
+    #[derive(Clone, Default)]
+    struct Recorder(std::sync::Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Recorder {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    #[test]
+    fn enter_on_an_empty_line_sends_the_line_ending_alone() {
+        let runtime = tokio::runtime::Runtime::new().unwrap();
+        let storage = Arc::new(std::sync::Mutex::new(SqliteStorage::open_memory().unwrap()));
+        let mut state = AppState::new("/dev/x", &PortConfig::default());
+        let sent = Recorder::default();
+        state.write = Some(Box::new(sent.clone()));
+        state.line_ending = crate::serial_params::LineEnding::Cr;
+
+        handle_enter(&mut state, runtime.handle(), &storage);
+        assert_eq!(*sent.0.lock().unwrap(), b"\r");
+        assert!(state.history.is_empty(), "an empty line is not history");
+
+        state.input = "admin".into();
+        handle_enter(&mut state, runtime.handle(), &storage);
+        assert_eq!(*sent.0.lock().unwrap(), b"\radmin\r");
+        assert_eq!(state.history, ["admin"]);
+    }
+
+    #[test]
+    fn the_open_line_follows_the_stored_lines_until_it_ends() {
+        let mut state = AppState::new("/dev/x", &PortConfig::default());
+        state.push_stored(Some(1), "t".into(), "MikroTik".into());
+        let (tx, rx) = tokio::sync::watch::channel(Some(crate::reader::OpenLine {
+            timestamp_ns: 0,
+            payload: "Login: ".into(),
+        }));
+        state.open_watch = Some(rx);
+        state.refresh_open_line();
+        let shown: Vec<&str> = state.shown().iter().map(|l| l.payload.as_str()).collect();
+        assert_eq!(shown, ["MikroTik", "Login: "]);
+
+        tx.send_replace(None);
+        state.push_stored(Some(2), "t".into(), "Login: admin".into());
+        state.refresh_open_line();
+        let shown: Vec<&str> = state.shown().iter().map(|l| l.payload.as_str()).collect();
+        assert_eq!(shown, ["MikroTik", "Login: admin"]);
+    }
+
     #[test]
     fn every_line_ending_sends_the_bytes_it_names() {
         use crate::serial_params::LineEnding;
@@ -3345,6 +3490,7 @@ mod tests {
             "Ctrl+B break",
             "Ctrl+T time",
             "Ctrl+H hex",
+            "Ctrl+O codes",
             "F1 about",
         ] {
             assert!(source.contains(key), "the footer does not name {key}");

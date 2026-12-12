@@ -35,7 +35,9 @@ is not running.
    `devserial macro PORT reset`.
 5. After sending, wait for the answer instead of sleeping:
    `devserial read PORT --after ID --wait-ms 2000`, where `ID` is the last line
-   you have seen.
+   you have seen. A prompt without a line ending (`Login: `) comes last, as the
+   open line (`"open": true` in JSON); it gets an id only once its line ending
+   arrives, so it is not a reason to send a bare return.
 
 The capture outlives restarts of the device and of devserial. Narrow a read to
 what is new with `--after` or `--since`, so old output is not mistaken for a

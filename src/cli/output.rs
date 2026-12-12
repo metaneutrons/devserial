@@ -6,26 +6,82 @@
 use crate::cli::CliError;
 use crate::color::{self, Tone};
 use crate::protocol::PortInfoResponse;
-use crate::reader::ConnectionState;
+use crate::reader::{ConnectionState, OpenLine};
 use crate::storage::{BufferStats, StoredLine};
 
-/// Print a stored serial line as text, timestamped text, or JSON.
-pub fn print_line(line: &StoredLine, timestamps: bool, json: bool, color: bool) {
-    println!("{}", format_line(line, timestamps, json, color));
+/// How `read` prints a line.
+///
+/// Four independent switches from the command line, which is what the bools
+/// are; a state machine would only hide that.
+#[allow(clippy::struct_excessive_bools)]
+#[derive(Debug, Clone, Copy, Default)]
+pub struct LineStyle {
+    /// Put the time of day in front of each line.
+    pub timestamps: bool,
+    /// One JSON object per line, with the payload exactly as captured.
+    pub json: bool,
+    /// Colour by what the line says.
+    pub color: bool,
+    /// Show terminal control codes as received instead of interpreting them.
+    pub raw: bool,
 }
 
-fn format_line(line: &StoredLine, timestamps: bool, json: bool, color: bool) -> String {
-    if json {
+/// Print a stored serial line as text, timestamped text, or JSON.
+pub fn print_line(line: &StoredLine, style: LineStyle) {
+    println!("{}", format_line(line, style));
+}
+
+/// Print the text received after the last stored line.
+///
+/// It has no line ending yet. As JSON it is an object with `"open": true` and
+/// no `id`, because it becomes a line with an id only when its delimiter
+/// arrives.
+pub fn print_open_line(open: &OpenLine, style: LineStyle) {
+    if style.json {
+        let object = serde_json::json!({
+            "open": true,
+            "timestamp_ns": open.timestamp_ns,
+            "payload": open.payload,
+        });
+        println!("{object}");
+    } else {
+        println!("{}", format_text(open.timestamp_ns, &open.payload, style));
+    }
+}
+
+/// The open line as a follow shows it: no line ending, so that the next
+/// update can overwrite it in place.
+#[must_use]
+pub fn format_open_line(open: &OpenLine, style: LineStyle) -> String {
+    format_text(open.timestamp_ns, &open.payload, style)
+}
+
+fn format_line(line: &StoredLine, style: LineStyle) -> String {
+    if style.json {
         serde_json::to_string(line).unwrap_or_default()
-    } else if timestamps {
-        let ts = crate::export::format_time_of_day(line.timestamp_ns);
+    } else {
+        format_text(line.timestamp_ns, &line.payload, style)
+    }
+}
+
+fn format_text(timestamp_ns: i64, payload: &str, style: LineStyle) -> String {
+    let body = if style.raw {
+        payload.to_string()
+    } else if style.color && crate::control::is_styled(payload) {
+        // The device's own colours, without its cursor moves.
+        crate::control::colored(payload).into_owned()
+    } else {
+        let text = crate::control::interpret(payload);
+        color::ansi(&text, color::classify(&text), style.color)
+    };
+    if style.timestamps {
+        let ts = crate::export::format_time_of_day(timestamp_ns);
         format!(
-            "{} {}",
-            color::ansi(&format!("[{ts}]"), Tone::Muted, color),
-            color::ansi(&line.payload, color::classify(&line.payload), color)
+            "{} {body}",
+            color::ansi(&format!("[{ts}]"), Tone::Muted, style.color)
         )
     } else {
-        color::ansi(&line.payload, color::classify(&line.payload), color)
+        body
     }
 }
 
@@ -168,10 +224,67 @@ mod tests {
             timestamp_ns: 0,
             payload: "[ERROR] sensor fault".into(),
         };
-        assert_eq!(format_line(&line, false, false, false), line.payload);
-        let json = format_line(&line, false, true, true);
+        let plain = LineStyle::default();
+        assert_eq!(format_line(&line, plain), line.payload);
+        let json = format_line(
+            &line,
+            LineStyle {
+                json: true,
+                color: true,
+                ..plain
+            },
+        );
         assert_eq!(json, serde_json::to_string(&line).unwrap());
         assert!(!json.contains('\x1b'));
-        assert!(format_line(&line, false, false, true).contains("\x1b[31m"));
+        let colored = LineStyle {
+            color: true,
+            ..plain
+        };
+        assert!(format_line(&line, colored).contains("\x1b[31m"));
+    }
+
+    #[test]
+    fn a_coloured_terminal_gets_the_device_colours_without_cursor_moves() {
+        let line = StoredLine {
+            id: 1,
+            timestamp_ns: 0,
+            payload: "\x1b[H\x1b[1;31mE (12) boot\x1b[0m".into(),
+        };
+        let colored = LineStyle {
+            color: true,
+            ..LineStyle::default()
+        };
+        assert_eq!(
+            format_line(&line, colored),
+            "\x1b[0;1;38;5;1mE (12) boot\x1b[0m"
+        );
+        assert_eq!(format_line(&line, LineStyle::default()), "E (12) boot");
+    }
+
+    #[test]
+    fn control_codes_are_interpreted_unless_raw_is_asked_for() {
+        let line = StoredLine {
+            id: 1,
+            timestamp_ns: 0,
+            payload: "\x1b[1;1H\x1b[H\x1b[J\x1bcMikroTik 7.24.5 (stable)\r\r".into(),
+        };
+        assert_eq!(
+            format_line(&line, LineStyle::default()),
+            "MikroTik 7.24.5 (stable)"
+        );
+        let raw = LineStyle {
+            raw: true,
+            ..LineStyle::default()
+        };
+        assert_eq!(format_line(&line, raw), line.payload);
+        // JSON is for programs: always the captured bytes.
+        let json = LineStyle {
+            json: true,
+            ..LineStyle::default()
+        };
+        assert_eq!(
+            format_line(&line, json),
+            serde_json::to_string(&line).unwrap()
+        );
     }
 }
