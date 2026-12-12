@@ -111,20 +111,24 @@ fn load_or_create_file(path: &Path, comment: &str) -> Result<PrivateKey, String>
 /// then linked into place, which either succeeds whole or finds the file of
 /// whoever was first. A reader never sees a half-written key, and a crash
 /// leaves at most a stray staging file, not an empty key that would stop the
-/// server for good.
+/// server for good. On a file system without hard links (FAT, exFAT, some
+/// network shares) the file is created in place instead, as before.
+///
+/// Installers of the same file take turns, so that the removal of an empty
+/// file left by an earlier build cannot remove a key another process has
+/// just put there.
 fn install_private(path: &Path, contents: &[u8]) -> Result<bool, String> {
     static STAGED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let parent = path.parent().unwrap_or_else(|| Path::new("."));
-    crate::paths::create_private_dir(parent)
-        .map_err(|e| format!("cannot create {}: {e}", parent.display()))?;
+    let name = path
+        .file_name()
+        .map_or_else(|| "key".into(), |name| name.to_string_lossy().into_owned());
+    let _turn = lock_file(parent, &format!(".{name}.lock"))?;
     // An empty key file is what a crash between create and write left with
     // earlier versions; it holds no key and is replaced.
     if std::fs::metadata(path).is_ok_and(|meta| meta.len() == 0) {
         let _ = std::fs::remove_file(path);
     }
-    let name = path
-        .file_name()
-        .map_or_else(|| "key".into(), |name| name.to_string_lossy().into_owned());
     let staging = parent.join(format!(
         ".{name}.{}.{}.new",
         std::process::id(),
@@ -142,6 +146,40 @@ fn install_private(path: &Path, contents: &[u8]) -> Result<bool, String> {
     let _ = std::fs::remove_file(&staging);
     match linked {
         Ok(()) => Ok(true),
+        Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
+        Err(e)
+            if matches!(
+                e.kind(),
+                std::io::ErrorKind::Unsupported | std::io::ErrorKind::PermissionDenied
+            ) || e.raw_os_error() == Some(NO_LINKS) =>
+        {
+            create_in_place(path, contents)
+        }
+        Err(e) => Err(format!("cannot create {}: {e}", path.display())),
+    }
+}
+
+/// `ENOTSUP`/`EOPNOTSUPP`, which some systems give for a link the file
+/// system cannot make and Rust does not map to `Unsupported` everywhere.
+/// On Windows, `ERROR_INVALID_FUNCTION`, which FAT volumes give for a link.
+#[cfg(target_os = "macos")]
+const NO_LINKS: i32 = 45;
+#[cfg(windows)]
+const NO_LINKS: i32 = 1;
+#[cfg(not(any(target_os = "macos", windows)))]
+const NO_LINKS: i32 = 95;
+
+/// [`install_private`] where hard links are not available.
+fn create_in_place(path: &Path, contents: &[u8]) -> Result<bool, String> {
+    match create_private_file(path) {
+        Ok(mut file) => {
+            if let Err(e) = file.write_all(contents).and_then(|()| file.sync_all()) {
+                drop(file);
+                let _ = std::fs::remove_file(path);
+                return Err(format!("cannot write {}: {e}", path.display()));
+            }
+            Ok(true)
+        }
         Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists => Ok(false),
         Err(e) => Err(format!("cannot create {}: {e}", path.display())),
     }

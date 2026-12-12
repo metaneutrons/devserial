@@ -380,6 +380,45 @@ mod tests {
     }
 
     #[tokio::test(flavor = "multi_thread")]
+    async fn a_request_given_up_by_its_caller_lets_go_of_the_connection() {
+        use tokio::io::AsyncReadExt as _;
+        // A peer that accepts and then says nothing, so the request waits.
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0")
+            .await
+            .expect("bind");
+        let port = listener.local_addr().expect("addr").port();
+        let clients = tempfile::tempdir().expect("dir");
+        let laptop = machine(&clients, "laptop");
+        let target =
+            RemoteTarget::parse(&format!("devserial://127.0.0.1:{port}"), None).expect("target");
+        let request = tokio::spawn(async move {
+            let _ = tokio::time::timeout(
+                Duration::from_millis(300),
+                exchange_with(&target, b"{}\n", &laptop),
+            )
+            .await;
+        });
+        let (mut peer, _) = listener.accept().await.expect("accept");
+        request.await.expect("join");
+        // The work stops with the caller, and the connection closes long
+        // before the 10 seconds the client would give the handshake.
+        let mut buf = [0u8; 256];
+        let closed = tokio::time::timeout(Duration::from_secs(3), async {
+            loop {
+                match peer.read(&mut buf).await {
+                    Ok(0) | Err(_) => return,
+                    Ok(_) => {}
+                }
+            }
+        })
+        .await;
+        assert!(
+            closed.is_ok(),
+            "the request went on after its caller gave up"
+        );
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
     async fn a_link_for_another_machine_sends_nothing() {
         let bench = bench().await;
         let clients = tempfile::tempdir().expect("dir");

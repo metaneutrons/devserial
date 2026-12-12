@@ -979,7 +979,9 @@ would let anybody who can block a port decide which keys get checked.
   `<data_dir>/ssh-files` on the daemon's machine; an absolute path or one
   with a separator is refused. Put firmware there to flash it this way.
   Starting or stopping the HTTP interface is refused as well, since it would
-  open or close another way in.
+  open or close another way in, and so are stopping the daemon and changing
+  its idle period, since the SSH server would stop with it. Ports are opened
+  by name as on the machine itself.
 - **How a machine is trusted.** The client refuses a daemon whose host key it
   has not recorded, unless the key matches the fingerprint in a link. There
   is no accepting a key on first sight. A changed host key is refused with

@@ -404,9 +404,15 @@ async fn serve_channel(mut channel: Channel<Msg>, shared: &Shared) {
         return;
     };
     let status = match held_to_policy(&line[..end], &shared.files) {
-        Err(refusal) => {
-            let _ = channel.data_bytes(refusal).await;
+        Err(Refused::Answer(answer)) => {
+            let _ = channel.data_bytes(answer).await;
             0
+        }
+        Err(Refused::Unreadable(reason)) => {
+            let _ = channel
+                .extended_data_bytes(1, format!("{reason}\n").into_bytes())
+                .await;
+            1
         }
         Ok(request) => answer(&channel, shared, &request).await,
     };
@@ -415,8 +421,8 @@ async fn serve_channel(mut channel: Channel<Msg>, shared: &Shared) {
     let _ = channel.close().await;
 }
 
-/// The request line after [`policy::confine`], or the answer that refuses it.
-fn held_to_policy(line: &[u8], files: &std::path::Path) -> Result<Vec<u8>, Vec<u8>> {
+/// The request line after [`policy::confine`], or why it is refused.
+fn held_to_policy(line: &[u8], files: &std::path::Path) -> Result<Vec<u8>, Refused> {
     let refuse = |id, reason: String| {
         let response = crate::protocol::RpcResponse {
             id,
@@ -424,12 +430,23 @@ fn held_to_policy(line: &[u8], files: &std::path::Path) -> Result<Vec<u8>, Vec<u
         };
         let mut text = serde_json::to_vec(&response).unwrap_or_default();
         text.push(b'\n');
-        text
+        Refused::Answer(text)
     };
+    // A request this build cannot read, such as a kind from a newer
+    // release, has no id to answer to: it fails as a transport error, as a
+    // request the daemon cannot read does over `ssh`.
     let mut request: crate::protocol::RpcRequest = serde_json::from_slice(line)
-        .map_err(|e| refuse(0, format!("not a devserial request: {e}")))?;
+        .map_err(|e| Refused::Unreadable(format!("not a request this devserial knows: {e}")))?;
     policy::confine(&mut request.payload, files).map_err(|reason| refuse(request.id, reason))?;
     serde_json::to_vec(&request).map_err(|e| refuse(request.id, e.to_string()))
+}
+
+/// Why a request does not reach the daemon.
+enum Refused {
+    /// An answer to the request, refusing it.
+    Answer(Vec<u8>),
+    /// The request could not be read; the reason goes to stderr.
+    Unreadable(String),
 }
 
 /// Pass a request to the daemon and its answer back. Returns the exit status.

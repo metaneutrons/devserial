@@ -673,12 +673,23 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             before,
         } => {
             // The daemon writes the file, and its working directory is not
-            // this one, so the path goes over as an absolute one.
-            let path = std::path::absolute(&file)
-                .map_err(|error| CliError::msg(format!("invalid path '{file}': {error}")))?;
+            // this one, so the path goes over as an absolute one. A daemon's
+            // own SSH server takes a plain name in its file directory.
+            let builtin = session
+                .client
+                .remote()
+                .is_some_and(crate::remote::RemoteTarget::is_builtin);
+            let file_path = if builtin {
+                file
+            } else {
+                std::path::absolute(&file)
+                    .map_err(|error| CliError::msg(format!("invalid path '{file}': {error}")))?
+                    .to_string_lossy()
+                    .into_owned()
+            };
             let response = session.request(RequestPayload::EspReadFlash {
                 port,
-                file_path: path.to_string_lossy().into_owned(),
+                file_path,
                 address,
                 length,
                 baud,

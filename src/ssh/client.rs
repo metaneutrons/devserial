@@ -141,11 +141,43 @@ pub async fn exchange_with(
     // and the callers' runtimes differ: a lease is renewed from a thread
     // whose runtime runs only for a moment each minute, and a connection
     // made there would leave every later request waiting.
+    //
+    // A caller that gives up, such as a request past its timeout, drops this
+    // future; the guard then ends the work there too, so that it does not
+    // keep a channel of the connection for itself.
     let (target, line, options) = (target.clone(), line.to_vec(), options.clone());
-    ssh_runtime()
-        .spawn(async move { exchange_on_ssh_runtime(&target, &line, &options).await })
+    let mut work = AbortOnDrop(
+        ssh_runtime().spawn(async move { exchange_on_ssh_runtime(&target, &line, &options).await }),
+    );
+    (&mut work.0)
         .await
         .map_err(|e| format!("the SSH client stopped: {e}"))?
+}
+
+/// A task on the SSH runtime that ends when its caller stops waiting.
+struct AbortOnDrop<T>(tokio::task::JoinHandle<T>);
+
+impl<T> Drop for AbortOnDrop<T> {
+    fn drop(&mut self) {
+        self.0.abort();
+    }
+}
+
+/// A session channel, asked for once more when the server is short of them.
+///
+/// The server frees a channel's place only when it has finished with it,
+/// a moment after this side has, so a burst of requests can find it full
+/// although this side keeps below its limit.
+async fn open_channel(
+    handle: &Handle<HostCheck>,
+) -> Result<russh::Channel<russh::client::Msg>, russh::Error> {
+    match handle.channel_open_session().await {
+        Err(russh::Error::ChannelOpenFailure(russh::ChannelOpenFailure::ResourceShortage)) => {
+            tokio::time::sleep(Duration::from_millis(250)).await;
+            handle.channel_open_session().await
+        }
+        opened => opened,
+    }
 }
 
 /// The runtime the client's connections live on.
@@ -259,7 +291,7 @@ async fn request(shared: &Link, line: &[u8]) -> Result<Vec<u8>, Failure> {
         .acquire()
         .await
         .map_err(|e| Failure::NoChannel(e.to_string()))?;
-    let mut channel = match shared.handle.channel_open_session().await {
+    let mut channel = match open_channel(&shared.handle).await {
         Ok(channel) => channel,
         // The server is there and said no: a new connection would not help.
         Err(russh::Error::ChannelOpenFailure(reason)) => {
