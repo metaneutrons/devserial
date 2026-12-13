@@ -148,6 +148,8 @@ const ENV_SANDBOX_CONTAINER: &str = "APP_SANDBOX_CONTAINER_ID";
 /// Homebrew and the notarized download, so this is decided at run time, from
 /// what macOS sets.
 #[must_use]
+// Only macOS asks the environment; elsewhere the answer is fixed.
+#[cfg_attr(not(target_os = "macos"), allow(clippy::missing_const_for_fn))]
 pub fn in_app_sandbox() -> bool {
     #[cfg(target_os = "macos")]
     {
