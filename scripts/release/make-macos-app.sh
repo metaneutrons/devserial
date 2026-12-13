@@ -19,17 +19,25 @@
 #   app-store  the Mac App Store build. The store updates it, so it carries no
 #              Sparkle.framework and no feed keys; it gets the App Store category
 #              and is meant to be signed with resources/app-store.entitlements.
+#              It is for Apple silicon only: it takes --arm64 and refuses
+#              --x86_64, so the store offers it to no Intel Mac.
 #
 # Usage:
-#   make-macos-app.sh --version 1.2.3 [--variant direct|app-store] \
+#   make-macos-app.sh --version 1.2.3 [--variant direct] \
 #                     --arm64 path/to/devserial --x86_64 path/to/devserial \
 #                     --output-dir dist
+#   make-macos-app.sh --version 1.2.3 --variant app-store \
+#                     --arm64 path/to/devserial --output-dir dist
 #
 # Produces "$output_dir/devserial.app".
 
 set -euo pipefail
 
-BUNDLE_ID="com.metaneutrons.devserial"
+# The direct build keeps the identifier existing installations carry, so their
+# settings, keychain items and privacy grants survive updates. The store build
+# is a separate app record in App Store Connect with its own identifier.
+DIRECT_BUNDLE_ID="com.metaneutrons.devserial"
+STORE_BUNDLE_ID="cc.metaneutrons.devserial"
 MIN_MACOS="12.0"
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -50,10 +58,16 @@ done
 [[ -n "$version" ]]    || die "--version is required"
 [[ -n "$output_dir" ]] || die "--output-dir is required"
 [[ -f "$arm64_bin" ]]  || die "--arm64 does not name a file: $arm64_bin"
-[[ -f "$x86_64_bin" ]] || die "--x86_64 does not name a file: $x86_64_bin"
 case "$variant" in
-  direct) ;;
+  direct)
+    bundle_id=$DIRECT_BUNDLE_ID
+    archs=(arm64 x86_64)
+    [[ -f "$x86_64_bin" ]] || die "--x86_64 does not name a file: $x86_64_bin"
+    ;;
   app-store)
+    bundle_id=$STORE_BUNDLE_ID
+    archs=(arm64)
+    [[ -z "$x86_64_bin" ]] || die "the app-store variant is for Apple silicon only"
     # The store forbids an app that replaces its own code, and Sparkle would
     # find no feed keys in this bundle anyway.
     [[ -z "$sparkle_framework" ]] || die "the app-store variant cannot embed Sparkle"
@@ -88,7 +102,11 @@ fi
 # One universal binary, not two bundles. `lipo` discards the per-architecture
 # ad-hoc signature the linker applied, so the result is unsigned here and gets
 # its Developer ID signature in the workflow.
-lipo -create -output "$app/Contents/MacOS/devserial" "$arm64_bin" "$x86_64_bin"
+if [[ "$variant" == direct ]]; then
+  lipo -create -output "$app/Contents/MacOS/devserial" "$arm64_bin" "$x86_64_bin"
+else
+  lipo -create -output "$app/Contents/MacOS/devserial" "$arm64_bin"
+fi
 chmod 0755 "$app/Contents/MacOS/devserial"
 
 cp "$icon" "$app/Contents/Resources/icon.icns"
@@ -108,6 +126,8 @@ if [[ "$variant" == direct ]]; then
 else
   variant_keys='	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 '
 fi
 
@@ -123,7 +143,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleIconFile</key>
 	<string>icon</string>
 	<key>CFBundleIdentifier</key>
-	<string>${BUNDLE_ID}</string>
+	<string>${bundle_id}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -138,6 +158,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<string>${MIN_MACOS}</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>devserial finds other devserial daemons on your network and lets them reach the serial ports on this Mac.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_devserial._tcp</string>
+	</array>
 ${variant_keys}	<key>NSHumanReadableCopyright</key>
 	<string>Copyright (C) 2026 Fabian Schmieder. GPL-3.0-or-later.</string>
 </dict>
@@ -152,10 +178,9 @@ if [[ "$variant" == app-store ]]; then
   ! grep -q '<key>SU' "$app/Contents/Info.plist" \
     || die "the app-store bundle must not carry Sparkle keys"
 fi
-for arch in arm64 x86_64; do
-  lipo -archs "$app/Contents/MacOS/devserial" | tr ' ' '\n' | grep -qx "$arch" \
-    || die "the universal binary is missing $arch"
-done
+present=$(lipo -archs "$app/Contents/MacOS/devserial" | tr ' ' '\n' | sort | xargs)
+[[ "$present" == "$(printf '%s\n' "${archs[@]}" | sort | xargs)" ]] \
+  || die "the binary has the architectures '$present', expected '${archs[*]}'"
 "$app/Contents/MacOS/devserial" --version >/dev/null
 
 printf '%s\n' "$app"

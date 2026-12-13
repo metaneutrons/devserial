@@ -123,7 +123,7 @@ vt100 = "0.18"
 # key: the login keychain on macOS, the Credential Manager on Windows. Linux
 # keeps the key in an owner-only file, as OpenSSH does.
 [target.'cfg(target_os = "macos")'.dependencies]
-apple-native-keyring-store = { version = "1", optional = true, features = ["keychain"] }
+apple-native-keyring-store = { version = "1", optional = true, features = ["keychain", "protected"] }
 
 [target.'cfg(windows)'.dependencies]
 windows-native-keyring-store = { version = "1", optional = true, default-features = false }
