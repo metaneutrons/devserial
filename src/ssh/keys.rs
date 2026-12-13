@@ -599,6 +599,13 @@ impl ClientKeyStore {
         self.dir.join(STORE_MARKER_FILE)
     }
 
+    // Where there is no credential store, `system_store::load` is a `const`
+    // stub and this could be `const` too; with the keychain or the Credential
+    // Manager behind it, it cannot. One signature for all platforms.
+    #[cfg_attr(
+        not(any(target_os = "macos", windows)),
+        allow(clippy::missing_const_for_fn)
+    )]
     fn store_load(&self) -> Result<Option<String>, String> {
         match &self.backend {
             Backend::Os => system_store::load(),
