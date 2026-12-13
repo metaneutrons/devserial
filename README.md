@@ -665,12 +665,14 @@ CLI command does.
 devserial rest                       # what is it doing
 devserial rest --enable              # 127.0.0.1:9600 by default
 devserial rest --enable --port 8422
+devserial rest --enable --bind 0.0.0.0 --token-file /etc/devserial/token \
+  --tls-cert /etc/devserial/cert.pem --tls-key /etc/devserial/key.pem
 devserial rest --disable
 ```
 
-Repeating `--enable` with the same address and token returns the active listener.
-Changing the token on that same address requires disabling the listener first;
-the old listener stays active if a replacement bind fails.
+Repeating `--enable` with the same address, token and certificate paths returns
+the active listener. Changing the token on that same address requires disabling
+the listener first; the old listener stays active if a replacement bind fails.
 
 The switch is in all three surfaces and they show one state, because they all
 ask the daemon: `devserial rest` on the command line, `F7` in the terminal
@@ -684,8 +686,10 @@ the way `--bind`, `--port` and `--token-file` do on the command line. On the
 blank field means the configured value. The address has to be an IP address,
 because the daemon refuses a name. The token field is masked, never filled from
 the daemon, and cleared after a successful start or when the window or screen
-closes. To make a network bind permanent, set `bind` and `token` under `[rest]`
-in the configuration.
+closes. Neither has a field for a certificate: for a network bind the daemon
+takes `tls_cert` and `tls_key` from `[rest]` in its configuration file, and a
+start without them is refused with a message that says so. To make a network
+bind permanent, set `bind`, `token`, `tls_cert` and `tls_key` under `[rest]`.
 
 **Port 9600, on `127.0.0.1`.** The number is the one a serial developer recalls
 without looking it up. `/etc/services` assigns it to `micromuse-ncpw`; that
@@ -696,22 +700,62 @@ running with the reason retrievable rather than taking it down.
 
 **No token on loopback.** A request to `127.0.0.1` is served as it stands. That
 is a step down from the IPC socket, which is `0600` and refuses another user, and
-it is a deliberate one: every local process can reach the interface. A bind to
-any other address requires a token and refuses to start without one. HTTP does
-not encrypt that token or the serial data. Use a trusted network or a TLS
-reverse proxy for non-loopback access; do not expose the listener directly to
-the public internet. A reverse proxy must send the listener's IP and port in
-its upstream `Host` header.
+it is a deliberate one: every local process can reach the interface.
+
+**A token and TLS for anything else.** A bind to any other address refuses to
+start without both. A bearer token sent over plain HTTP is a password every host
+on the path can read and replay, and TLS without a token would encrypt the
+traffic of anyone who connects. Do not expose the listener directly to the
+public internet all the same. A TLS reverse proxy in front of a loopback
+listener still works; it must send the listener's IP and port in its upstream
+`Host` header.
 
 ```toml
 [rest]
-enabled = false
-bind    = "127.0.0.1"
-port    = 9600
+enabled  = false
+bind     = "127.0.0.1"
+port     = 9600
 # Needed only for a bind that is not loopback. `--token-file` passes one for a
 # single run without putting it in the shell history.
-#token  = "…"
+#token   = "…"
+# Needed, both, for a bind that is not loopback; optional on loopback.
+# Absolute paths, because the daemon reads them. `--tls-cert` and `--tls-key`
+# pass a pair for a single run.
+#tls_cert = "/etc/devserial/cert.pem"   # certificate, then any intermediates
+#tls_key  = "/etc/devserial/key.pem"
 ```
+
+### TLS
+
+The certificate and key are PEM files. They are read and checked against each
+other when the listener starts, so a wrong path or a key from another
+certificate is the answer to `devserial rest --enable`. They are not reloaded
+while it runs: after renewing them, `--disable` and `--enable` again.
+
+A self-signed certificate is enough when the clients are yours. Put every name
+and address they use in it; the listener accepts a `Host` header with its own
+IP address or with a name the certificate covers, and refuses any other name.
+
+```sh
+openssl req -x509 -newkey ec -pkeyopt ec_paramgen_curve:P-256 -nodes \
+  -days 825 -subj "/CN=devbox.example" \
+  -addext "subjectAltName=DNS:devbox.example,IP:192.0.2.10" \
+  -keyout key.pem -out cert.pem
+chmod 600 key.pem
+```
+
+[mkcert](https://github.com/FiloSottile/mkcert) does the same with a local
+certificate authority your machines already trust:
+`mkcert -cert-file cert.pem -key-file key.pem devbox.example 192.0.2.10`.
+
+A client then trusts that certificate and sends the token:
+
+```sh
+curl --cacert cert.pem -H "Authorization: Bearer $(cat token)" \
+  https://devbox.example:9600/v1/ports
+```
+
+Client certificates, certificate reloading and ACME are not supported.
 
 ### Routes
 
@@ -760,7 +804,8 @@ the description against the route list.
 
 `/v1/openapi.json` is generated from the route list and the handlers' input
 schemas. It also describes response bodies and authentication. Its server URL
-uses the validated request host, so it is usable on a wildcard bind.
+uses the validated request host and `https` when the listener serves TLS, so it
+is usable on a wildcard bind.
 
 ```bash
 PORT=%2Fdev%2Fcu.usbmodem1101

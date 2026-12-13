@@ -233,6 +233,12 @@ pub struct RestState {
     pub reason: Option<String>,
     /// Whether a bearer token is required.
     pub token_required: bool,
+    /// Whether the listener speaks TLS, or would once started.
+    ///
+    /// Defaulted so a newer surface still reads the state of an older daemon,
+    /// which never served TLS.
+    #[serde(default)]
+    pub tls: bool,
 }
 
 #[cfg(feature = "rest")]
@@ -240,7 +246,8 @@ impl RestState {
     /// The address a caller reaches, for a surface that shows it.
     #[must_use]
     pub fn url(&self) -> String {
-        format!("http://{}:{}/v1", self.bind, self.port)
+        let scheme = if self.tls { "https" } else { "http" };
+        format!("{scheme}://{}:{}/v1", self.bind, self.port)
     }
 }
 
@@ -646,6 +653,16 @@ pub enum RequestPayload {
         port: Option<u16>,
         /// Bearer token for this run, required for a non-loopback bind.
         token: Option<String>,
+        /// PEM certificate chain for this run, on the daemon's file system.
+        ///
+        /// With `tls_key`, replaces the configured pair; with neither, the
+        /// configured pair applies. Defaulted so an older client that knows
+        /// nothing of TLS still reaches a newer daemon.
+        #[serde(default)]
+        tls_cert: Option<std::path::PathBuf>,
+        /// PEM private key belonging to `tls_cert`.
+        #[serde(default)]
+        tls_key: Option<std::path::PathBuf>,
     },
     /// Stop the HTTP interface.
     #[cfg(feature = "rest")]
@@ -875,6 +892,35 @@ mod tests {
         };
         let wire = serde_json::to_value(&plain).expect("encode");
         assert!(wire.get("ssh_server_leases").is_none());
+    }
+
+    /// A client from before TLS sends no paths, and the daemon still reads it.
+    #[cfg(feature = "rest")]
+    #[test]
+    fn a_rest_enable_without_tls_fields_still_reads() {
+        let old =
+            r#"{"action":"RestEnable","params":{"bind":"127.0.0.1","port":9600,"token":null}}"#;
+        let RequestPayload::RestEnable {
+            bind,
+            port,
+            token,
+            tls_cert,
+            tls_key,
+        } = serde_json::from_str(old).unwrap()
+        else {
+            panic!("not a REST enable request");
+        };
+        assert_eq!(bind.as_deref(), Some("127.0.0.1"));
+        assert_eq!(port, Some(9600));
+        assert!(token.is_none() && tls_cert.is_none() && tls_key.is_none());
+
+        // And a state from a daemon before TLS reads as plain HTTP.
+        let state: RestState = serde_json::from_str(
+            r#"{"listening":true,"bind":"127.0.0.1","port":9600,"reason":null,"token_required":false}"#,
+        )
+        .unwrap();
+        assert!(!state.tls);
+        assert_eq!(state.url(), "http://127.0.0.1:9600/v1");
     }
 
     #[cfg(feature = "esp")]

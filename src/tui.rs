@@ -2346,6 +2346,19 @@ fn rest_title(state: &AppState) -> String {
     } else {
         ""
     };
+    // A network bind needs TLS, and this screen has no field for a
+    // certificate, so the title says where the daemon takes it from.
+    let token = if rest.tls {
+        format!("{token}, TLS")
+    } else if rest
+        .bind
+        .parse::<std::net::IpAddr>()
+        .is_ok_and(|ip| !ip.is_loopback())
+    {
+        format!("{token}, needs tls_cert/tls_key under [rest]")
+    } else {
+        token.to_string()
+    };
     rest.reason.as_deref().map_or_else(
         || format!(" REST {head}{token} | Tab next field, Enter starts, Ctrl+K stops, Esc closes "),
         |reason| {

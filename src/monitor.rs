@@ -3960,12 +3960,34 @@ impl PortMonitorState {
                         Err(_) => None,
                     }
                 };
+                // A network bind also needs TLS, and this window has no field
+                // for a certificate: the daemon takes it from its configuration
+                // file, so the hint says where that is set.
+                let network = {
+                    let typed = crate::standalone::parse_rest_bind(&self.rest_bind)
+                        .ok()
+                        .flatten();
+                    let configured = self
+                        .rest_state
+                        .as_ref()
+                        .and_then(|rest| rest.bind.parse::<std::net::IpAddr>().ok());
+                    let bind = if listening {
+                        configured
+                    } else {
+                        typed.or(configured)
+                    };
+                    bind.is_some_and(|ip| !ip.is_loopback())
+                };
                 if let Some(required) = token_required {
                     ui.add_space(4.0);
                     ui.label(
-                        egui::RichText::new(if required {
-                            "A token is required: callers send it as a bearer token. \
-                             Reach the interface by IP address; a host name is refused."
+                        egui::RichText::new(if required && network {
+                            "A token and TLS are required: callers send the token as a bearer \
+                             token over HTTPS. The certificate comes from tls_cert and tls_key \
+                             under [rest] in the configuration file. Reach the interface by IP \
+                             address or by a name the certificate covers."
+                        } else if required {
+                            "A token is required: callers send it as a bearer token."
                         } else {
                             "No token on loopback. Any local process can reach it."
                         })
@@ -6295,6 +6317,7 @@ mod rest_status_tests {
             port,
             reason: None,
             token_required: false,
+            tls: false,
         }
     }
 

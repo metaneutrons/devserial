@@ -730,6 +730,19 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
     }
 }
 
+/// What `devserial rest` was asked to do, as the command line said it.
+#[cfg(feature = "rest")]
+#[derive(Debug, Default)]
+pub struct RestSwitch {
+    pub enable: bool,
+    pub disable: bool,
+    pub bind: Option<String>,
+    pub port: Option<u16>,
+    pub token_file: Option<std::path::PathBuf>,
+    pub tls_cert: Option<std::path::PathBuf>,
+    pub tls_key: Option<std::path::PathBuf>,
+}
+
 /// Show or change the HTTP interface.
 ///
 /// Reporting the state does not start a daemon: asking whether something
@@ -739,14 +752,16 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
 /// # Errors
 /// Returns an error if the daemon cannot be reached or refuses the change.
 #[cfg(feature = "rest")]
-pub fn rest_control(
-    session: &Session,
-    enable: bool,
-    disable: bool,
-    bind: Option<String>,
-    port: Option<u16>,
-    token_file: Option<&std::path::Path>,
-) -> Result<(), CliError> {
+pub fn rest_control(session: &Session, switch: RestSwitch) -> Result<(), CliError> {
+    let RestSwitch {
+        enable,
+        disable,
+        bind,
+        port,
+        token_file,
+        tls_cert,
+        tls_key,
+    } = switch;
     let token = token_file
         .map(|path| {
             std::fs::read_to_string(path)
@@ -756,8 +771,27 @@ pub fn rest_control(
         .transpose()?
         .filter(|token| !token.is_empty());
 
+    // The daemon reads the certificate and key, and its working directory is
+    // not this one, so the paths go over as absolute ones.
+    let absolute = |path: Option<std::path::PathBuf>| {
+        path.map(|path| {
+            std::path::absolute(&path).map_err(|error| {
+                CliError::msg(format!("invalid path '{}': {error}", path.display()))
+            })
+        })
+        .transpose()
+    };
+    let tls_cert = absolute(tls_cert)?;
+    let tls_key = absolute(tls_key)?;
+
     let payload = if enable {
-        RequestPayload::RestEnable { bind, port, token }
+        RequestPayload::RestEnable {
+            bind,
+            port,
+            token,
+            tls_cert,
+            tls_key,
+        }
     } else if disable {
         RequestPayload::RestDisable
     } else {
@@ -795,6 +829,14 @@ pub fn rest_control(
             "required"
         } else {
             "not required on loopback"
+        }
+    );
+    println!(
+        "  tls:   {}",
+        if state.tls {
+            "on"
+        } else {
+            "off (plain HTTP, loopback only)"
         }
     );
     Ok(())
