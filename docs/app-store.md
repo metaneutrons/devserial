@@ -1,8 +1,12 @@
 # Mac App Store build
 
 The release workflow builds a second macOS bundle for the Mac App Store next to
-the notarized one (job `macos-app-store`). It is the same universal program
-from the same archives. It differs in what the store takes over:
+the notarized one (job `macos-app-store`). It is the same program from the
+same release archive. It differs in what the store takes over:
+
+- it is for Apple silicon only: the binary is the `aarch64-apple-darwin` build
+  alone, so the store offers it to no Intel Mac, and the script refuses an
+  `--x86_64` binary for this variant. The notarized build stays universal;
 
 - no `Sparkle.framework` and none of the `SU…` feed keys, because the store
   updates the app (the app shows no "Check for Updates…" item when the
