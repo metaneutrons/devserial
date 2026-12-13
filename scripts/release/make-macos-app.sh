@@ -29,7 +29,11 @@
 
 set -euo pipefail
 
-BUNDLE_ID="com.metaneutrons.devserial"
+# The direct build keeps the identifier existing installations carry, so their
+# settings, keychain items and privacy grants survive updates. The store build
+# is a separate app record in App Store Connect with its own identifier.
+DIRECT_BUNDLE_ID="com.metaneutrons.devserial"
+STORE_BUNDLE_ID="cc.metaneutrons.devserial"
 MIN_MACOS="12.0"
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
@@ -52,8 +56,9 @@ done
 [[ -f "$arm64_bin" ]]  || die "--arm64 does not name a file: $arm64_bin"
 [[ -f "$x86_64_bin" ]] || die "--x86_64 does not name a file: $x86_64_bin"
 case "$variant" in
-  direct) ;;
+  direct) bundle_id=$DIRECT_BUNDLE_ID ;;
   app-store)
+    bundle_id=$STORE_BUNDLE_ID
     # The store forbids an app that replaces its own code, and Sparkle would
     # find no feed keys in this bundle anyway.
     [[ -z "$sparkle_framework" ]] || die "the app-store variant cannot embed Sparkle"
@@ -108,6 +113,8 @@ if [[ "$variant" == direct ]]; then
 else
   variant_keys='	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
+	<key>ITSAppUsesNonExemptEncryption</key>
+	<false/>
 '
 fi
 
@@ -123,7 +130,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleIconFile</key>
 	<string>icon</string>
 	<key>CFBundleIdentifier</key>
-	<string>${BUNDLE_ID}</string>
+	<string>${bundle_id}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
 	<string>6.0</string>
 	<key>CFBundleName</key>
@@ -138,6 +145,12 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<string>${MIN_MACOS}</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
+	<key>NSLocalNetworkUsageDescription</key>
+	<string>devserial finds other devserial daemons on your network and lets them reach the serial ports on this Mac.</string>
+	<key>NSBonjourServices</key>
+	<array>
+		<string>_devserial._tcp</string>
+	</array>
 ${variant_keys}	<key>NSHumanReadableCopyright</key>
 	<string>Copyright (C) 2026 Fabian Schmieder. GPL-3.0-or-later.</string>
 </dict>
