@@ -701,6 +701,181 @@ jobs:
           path: dist/*.pkg
           if-no-files-found: error
 
+  ios-app-store:
+    name: iOS and iPadOS App Store package
+    needs: [metadata]
+    runs-on: macos-latest
+    # The iPhone and iPad app, archived, signed for the store and validated. It
+    # is uploaded by publish-app-store with the Mac package, once the release
+    # has been staged. It shares the Mac app's bundle identifier, so both are
+    # one app in App Store Connect. Nothing else depends on this job.
+    environment: app-store
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
+      # The channel lives in rust-toolchain.toml; only the target is added.
+      - name: Install the toolchain the repository pins
+        run: |
+          set -euo pipefail
+          rustup show
+          rustup target add aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ios/rust
+
+      - name: Generate the Xcode project
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen generate --spec ios/project.yml
+          xcodebuild -version
+
+      - name: Import the distribution certificate into a throwaway keychain
+        env:
+          CERT_P12: ${{ secrets.MAS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MAS_CERT_PASSWORD }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/store.keychain-db"
+          password=$(openssl rand -base64 24)
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 1800 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          p12="$RUNNER_TEMP/store.p12"
+          printf '%s' "$CERT_P12" | base64 --decode > "$p12"
+          # Apple Distribution signs for every platform; the Mac package's
+          # certificate is the iOS app's too.
+          security import "$p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          rm -P "$p12" 2>/dev/null || rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign: \
+            -s -k "$password" "$keychain" >/dev/null
+          existing=()
+          while IFS= read -r entry; do
+            existing+=("${entry//\"/}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          identity="Apple Distribution: Fabian Schmieder (${TEAM_ID})"
+          security find-identity -v -p codesigning "$keychain" | grep -qF "$identity" \
+            || { echo "::error::the keychain holds no $identity"; exit 1; }
+          echo "APP_IDENTITY=$identity" >> "$GITHUB_ENV"
+
+      - name: Install the provisioning profile
+        env:
+          PROFILE: ${{ secrets.IOS_PROVISIONING_PROFILE_BASE64 }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          [[ -n "$PROFILE" ]] || { echo "::error::IOS_PROVISIONING_PROFILE_BASE64 is not set"; exit 1; }
+          bundle_id=cc.metaneutrons.devserial
+          profile="$RUNNER_TEMP/store.mobileprovision"
+          printf '%s' "$PROFILE" | base64 --decode > "$profile"
+          security cms -D -i "$profile" > profile.plist
+          # The profile has to be an App Store profile for this app and team.
+          granted=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:application-identifier' profile.plist)
+          [[ "$granted" == "${TEAM_ID}.${bundle_id}" ]] \
+            || { echo "::error::the profile is for $granted, not ${TEAM_ID}.${bundle_id}"; exit 1; }
+          if /usr/libexec/PlistBuddy -c 'Print :ProvisionedDevices' profile.plist >/dev/null 2>&1; then
+            echo "::error::the profile names devices: it is for development or ad hoc, not the store"; exit 1
+          fi
+          uuid=$(/usr/libexec/PlistBuddy -c 'Print :UUID' profile.plist)
+          for dir in "$HOME/Library/MobileDevice/Provisioning Profiles" \
+              "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles"; do
+            mkdir -p "$dir"
+            cp "$profile" "$dir/${uuid}.mobileprovision"
+          done
+          echo "PROFILE_UUID=$uuid" >> "$GITHUB_ENV"
+          echo "BUNDLE_ID=$bundle_id" >> "$GITHUB_ENV"
+
+      - name: Archive and export the app
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          # As for the Mac bundle: at most three numbers, no prerelease suffix,
+          # and the same string as the build number.
+          short_version=${VERSION%%-*}
+          [[ "$short_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] \
+            || { echo "::error::cannot derive a store version from $VERSION"; exit 1; }
+          archive="$RUNNER_TEMP/devserial.xcarchive"
+          xcodebuild archive \
+            -project ios/devserial.xcodeproj -scheme devserial \
+            -configuration Release -destination 'generic/platform=iOS' \
+            -archivePath "$archive" \
+            MARKETING_VERSION="$short_version" CURRENT_PROJECT_VERSION="$short_version" \
+            DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual \
+            CODE_SIGN_IDENTITY="$APP_IDENTITY" \
+            PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
+            OTHER_CODE_SIGN_FLAGS="--keychain $SIGNING_KEYCHAIN"
+          cat > export.plist <<PLIST
+          <?xml version="1.0" encoding="UTF-8"?>
+          <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+          <plist version="1.0"><dict>
+            <key>method</key><string>app-store-connect</string>
+            <key>destination</key><string>export</string>
+            <key>teamID</key><string>${TEAM_ID}</string>
+            <key>signingStyle</key><string>manual</string>
+            <key>signingCertificate</key><string>Apple Distribution</string>
+            <key>provisioningProfiles</key><dict>
+              <key>${BUNDLE_ID}</key><string>${PROFILE_UUID}</string>
+            </dict>
+            <key>manageAppVersionAndBuildNumber</key><false/>
+            <key>uploadSymbols</key><true/>
+          </dict></plist>
+          PLIST
+          xcodebuild -exportArchive -archivePath "$archive" \
+            -exportOptionsPlist export.plist -exportPath "$RUNNER_TEMP/export"
+          mkdir -p dist
+          ipa="dist/devserial-${VERSION}-ios.ipa"
+          mv "$RUNNER_TEMP/export/devserial.ipa" "$ipa"
+          # The version the store will read, from the package itself.
+          unzip -p "$ipa" Payload/devserial.app/Info.plist > packaged.plist
+          for key in CFBundleShortVersionString CFBundleVersion; do
+            got=$(/usr/libexec/PlistBuddy -c "Print :$key" packaged.plist)
+            [[ "$got" == "$short_version" ]] \
+              || { echo "::error::$key is $got, not $short_version"; exit 1; }
+          done
+          echo "IPA=$ipa" >> "$GITHUB_ENV"
+
+      - name: Validate with App Store Connect
+        # Validation keeps nothing, so it runs at once: a package App Store
+        # Connect would refuse shows here, long before the upload is due.
+        env:
+          API_KEY_ID: ${{ vars.APPLE_API_KEY }}
+          API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          set -euo pipefail
+          # altool looks for the key in this directory under this name.
+          keydir="$RUNNER_TEMP/private_keys"
+          mkdir -p "$keydir"
+          (umask 077; printf '%s' "$API_KEY_CONTENT" > "$keydir/AuthKey_${API_KEY_ID}.p8")
+          trap 'rm -P "$keydir/AuthKey_${API_KEY_ID}.p8" 2>/dev/null || rm -f "$keydir/AuthKey_${API_KEY_ID}.p8"' EXIT
+          export API_PRIVATE_KEYS_DIR="$keydir"
+          xcrun altool --validate-app -f "$IPA" -t ios \
+            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER"
+
+      - name: Remove the throwaway keychain and the profile
+        if: always()
+        run: |
+          if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
+          if [[ -n "${PROFILE_UUID:-}" ]]; then
+            rm -f "$HOME/Library/MobileDevice/Provisioning Profiles/${PROFILE_UUID}.mobileprovision" \
+              "$HOME/Library/Developer/Xcode/UserData/Provisioning Profiles/${PROFILE_UUID}.mobileprovision"
+          fi
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: ios-app-store
+          path: dist/*.ipa
+          if-no-files-found: error
+
   sign:
     name: Sign, attest and describe every payload
     needs: [metadata, build, deb, macos-app]
@@ -1735,42 +1910,67 @@ jobs:
 
   publish-app-store:
     name: Upload to App Store Connect
-    needs: [metadata, stage, macos-app-store]
+    needs: [metadata, stage, macos-app-store, ios-app-store]
     # Only after the release has been staged: App Store Connect accepts every
     # build number once, so an upload of a release that then fails its gates
     # would use up its version for the store. A prerelease shares its build
-    # number with the release that follows and is never uploaded.
+    # number with the release that follows and is never uploaded. Each package
+    # goes up on its own: one platform's failure does not hold back the other.
     if: >-
       !cancelled()
       && needs.stage.result == 'success'
-      && needs.macos-app-store.result == 'success'
       && needs.metadata.outputs.is_prerelease == 'false'
+      && (needs.macos-app-store.result == 'success'
+        || needs.ios-app-store.result == 'success')
     runs-on: macos-latest
     environment: app-store
     steps:
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.macos-app-store.result == 'success'
         with:
           name: macos-app-store
-          path: store
+          path: store/macos
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        if: needs.ios-app-store.result == 'success'
+        with:
+          name: ios-app-store
+          path: store/ios
 
-      - name: Upload the Mac package
+      - name: Upload the packages
         env:
           API_KEY_ID: ${{ vars.APPLE_API_KEY }}
           API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
           API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+          MACOS_RESULT: ${{ needs.macos-app-store.result }}
+          IOS_RESULT: ${{ needs.ios-app-store.result }}
         run: |
           set -euo pipefail
           shopt -s nullglob
-          packages=(store/*.pkg)
-          [[ ${#packages[@]} -eq 1 ]] || { echo "::error::expected one package, found ${#packages[@]}"; exit 1; }
           # altool looks for the key in this directory under this name.
           keydir="$RUNNER_TEMP/private_keys"
           mkdir -p "$keydir"
           (umask 077; printf '%s' "$API_KEY_CONTENT" > "$keydir/AuthKey_${API_KEY_ID}.p8")
           trap 'rm -P "$keydir/AuthKey_${API_KEY_ID}.p8" 2>/dev/null || rm -f "$keydir/AuthKey_${API_KEY_ID}.p8"' EXIT
           export API_PRIVATE_KEYS_DIR="$keydir"
-          xcrun altool --upload-app -f "${packages[0]}" -t macos \
-            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER"
+          failed=0
+          # The platform, then what the package's glob matched.
+          upload() {
+            local platform=$1
+            shift
+            local files=("$@")
+            if [[ ${#files[@]} -ne 1 ]]; then
+              echo "::error::expected one $platform package, found ${#files[@]}"
+              failed=1; return
+            fi
+            echo "uploading ${files[0]}"
+            xcrun altool --upload-app -f "${files[0]}" -t "$platform" \
+              --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER" || failed=1
+          }
+          if [[ "$MACOS_RESULT" == success ]]; then upload macos store/macos/*.pkg
+          else echo "::warning::the Mac package was not built ($MACOS_RESULT)"; fi
+          if [[ "$IOS_RESULT" == success ]]; then upload ios store/ios/*.ipa
+          else echo "::warning::the iOS package was not built ($IOS_RESULT)"; fi
+          exit "$failed"
 
   promote:
     name: Promote to latest
