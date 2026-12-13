@@ -1,0 +1,27 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# The iOS and iPadOS app's Rust part: devserial's window as a static library
+# that the Xcode project links. Kept out of the main crate so that its builds
+# do not make a static library each time.
+[package]
+name = "devserial-ios"
+version = "0.0.0"
+edition = "2024"
+publish = false
+license = "GPL-3.0-or-later"
+
+[lib]
+path = "lib.rs"
+crate-type = ["staticlib"]
+
+[dependencies]
+devserial = { path = "../..", default-features = false, features = ["monitor", "ssh"] }
+log = { version = "0.4", features = ["std"] }
+
+# Its own workspace: not a member of the main crate's.
+[workspace]
+
+[profile.release]
+codegen-units = 1
+lto = "fat"
+panic = "abort"
+strip = "debuginfo"

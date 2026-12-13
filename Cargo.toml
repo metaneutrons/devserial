@@ -73,7 +73,9 @@ agent-skill-installer = "0.2.1"
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", optional = true }
 espflash = { version = "4.6", optional = true, default-features = false, features = ["serialport"] }
-eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts", "glow", "x11", "wayland"] }
+# The renderer is chosen per platform below: OpenGL through glow on the
+# desktops, Metal through wgpu on iOS, which has no OpenGL context for glutin.
+eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts"] }
 gethostname = "1"
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 # mDNS announcement and search for `[discovery]`. Pure Rust, no Bonjour or
@@ -122,7 +124,13 @@ vt100 = "0.18"
 # The operating system's credential store for this machine's devserial client
 # key: the login keychain on macOS, the Credential Manager on Windows. Linux
 # keeps the key in an owner-only file, as OpenSSH does.
-[target.'cfg(target_os = "macos")'.dependencies]
+[target.'cfg(not(target_os = "ios"))'.dependencies]
+eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "x11", "wayland"] }
+
+[target.'cfg(target_os = "ios")'.dependencies]
+eframe = { version = "0.38", optional = true, default-features = false, features = ["wgpu"] }
+
+[target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 apple-native-keyring-store = { version = "1", optional = true, features = ["keychain", "protected"] }
 
 [target.'cfg(windows)'.dependencies]

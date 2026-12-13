@@ -640,6 +640,29 @@ fn window_options(title: String, size: [f32; 2], min_size: [f32; 2]) -> eframe::
             .with_icon(load_icon())
             .with_inner_size(size)
             .with_min_inner_size(min_size),
+        #[cfg(target_os = "ios")]
+        wgpu_options: ios_renderer(),
+        ..Default::default()
+    }
+}
+
+/// The renderer on iOS asks the GPU for what it has rather than for wgpu's
+/// defaults. egui needs far less than either, and the defaults are more than
+/// some devices offer: the simulator has 15 inter-stage shader variables where
+/// the defaults ask for 16, and the window would not open.
+#[cfg(target_os = "ios")]
+fn ios_renderer() -> eframe::egui_wgpu::WgpuConfiguration {
+    use eframe::egui_wgpu::{WgpuConfiguration, WgpuSetup, WgpuSetupCreateNew};
+    WgpuConfiguration {
+        wgpu_setup: WgpuSetup::CreateNew(WgpuSetupCreateNew {
+            device_descriptor: Arc::new(|adapter| eframe::wgpu::DeviceDescriptor {
+                label: Some("devserial"),
+                required_limits: adapter.limits(),
+                ..Default::default()
+            }),
+            // eframe fills in the display handle of its window.
+            ..WgpuSetupCreateNew::without_display_handle()
+        }),
         ..Default::default()
     }
 }

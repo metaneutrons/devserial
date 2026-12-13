@@ -61,7 +61,8 @@ pub fn default_data_dir() -> PathBuf {
 }
 
 fn platform_data_dir() -> PathBuf {
-    #[cfg(target_os = "macos")]
+    // On iOS HOME is the app's container, laid out like a macOS home.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         home_dir().map_or_else(
             || PathBuf::from("./data"),
@@ -85,7 +86,12 @@ fn platform_data_dir() -> PathBuf {
                 |h| PathBuf::from(h).join("devserial"),
             )
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", target_os = "windows")))]
+    #[cfg(not(any(
+        target_os = "macos",
+        target_os = "ios",
+        target_os = "linux",
+        target_os = "windows"
+    )))]
     {
         PathBuf::from("./data")
     }
@@ -146,21 +152,27 @@ const ENV_SANDBOX_CONTAINER: &str = "APP_SANDBOX_CONTAINER_ID";
 ///
 /// The Mac App Store build does. The same binary runs unsandboxed from
 /// Homebrew and the notarized download, so this is decided at run time, from
-/// what macOS sets.
+/// what macOS sets. An iOS app always does.
 #[must_use]
+// Only macOS asks the environment; elsewhere the answer is fixed.
+#[cfg_attr(not(target_os = "macos"), allow(clippy::missing_const_for_fn))]
 pub fn in_app_sandbox() -> bool {
     #[cfg(target_os = "macos")]
     {
         std::env::var_os(ENV_SANDBOX_CONTAINER).is_some_and(|v| !v.is_empty())
     }
-    #[cfg(not(target_os = "macos"))]
+    #[cfg(target_os = "ios")]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "macos", target_os = "ios")))]
     {
         false
     }
 }
 
 fn platform_socket_path() -> PathBuf {
-    #[cfg(target_os = "macos")]
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
         macos_socket_path(home_dir(), in_app_sandbox())
     }
@@ -176,7 +188,7 @@ fn platform_socket_path() -> PathBuf {
     {
         PathBuf::from(r"\\.\pipe\devserial")
     }
-    #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
+    #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
     {
         std::env::temp_dir().join("devserial.sock")
     }
@@ -185,8 +197,9 @@ fn platform_socket_path() -> PathBuf {
 /// The macOS endpoint. In the App Sandbox `HOME` is the container
 /// (`~/Library/Containers/<bundle id>/Data`), and the usual path below it is
 /// longer than the 103 bytes a Unix socket path may have. The container root
-/// is the sandboxed app's own, so the socket sits there directly.
-#[cfg(target_os = "macos")]
+/// is the sandboxed app's own, so the socket sits there directly. An iOS app's
+/// container is laid out the same way.
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 fn macos_socket_path(home: Option<PathBuf>, sandboxed: bool) -> PathBuf {
     match home {
         None => PathBuf::from("./devserial.sock"),

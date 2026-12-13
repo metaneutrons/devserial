@@ -162,11 +162,11 @@ fn install_private(path: &Path, contents: &[u8]) -> Result<bool, String> {
 /// `ENOTSUP`/`EOPNOTSUPP`, which some systems give for a link the file
 /// system cannot make and Rust does not map to `Unsupported` everywhere.
 /// On Windows, `ERROR_INVALID_FUNCTION`, which FAT volumes give for a link.
-#[cfg(target_os = "macos")]
+#[cfg(any(target_os = "macos", target_os = "ios"))]
 const NO_LINKS: i32 = 45;
 #[cfg(windows)]
 const NO_LINKS: i32 = 1;
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 const NO_LINKS: i32 = 95;
 
 /// [`install_private`] where hard links are not available.
@@ -546,7 +546,9 @@ impl ClientKeyStore {
         let opted_in = std::env::var(ENV_KEYCHAIN).is_ok_and(|value| value.trim() == "1");
         let system = if cfg!(windows) {
             System::Windows
-        } else if cfg!(target_os = "macos") && crate::paths::in_app_sandbox() {
+        } else if cfg!(any(target_os = "macos", target_os = "ios"))
+            && crate::paths::in_app_sandbox()
+        {
             System::MacOsSandboxed
         } else if cfg!(target_os = "macos") {
             System::MacOs
@@ -614,7 +616,7 @@ impl ClientKeyStore {
     // stub and this could be `const` too; with the keychain or the Credential
     // Manager behind it, it cannot. One signature for all platforms.
     #[cfg_attr(
-        not(any(target_os = "macos", windows)),
+        not(any(target_os = "macos", target_os = "ios", windows)),
         allow(clippy::missing_const_for_fn)
     )]
     fn store_load(&self) -> Result<Option<String>, String> {
@@ -794,7 +796,7 @@ fn client_comment() -> String {
 }
 
 /// The operating system's credential store, where devserial has one.
-#[cfg(any(target_os = "macos", windows))]
+#[cfg(any(target_os = "macos", target_os = "ios", windows))]
 mod system_store {
     use std::sync::Arc;
 
@@ -824,6 +826,20 @@ mod system_store {
         Entry::new_in_store(&store, SERVICE, ACCOUNT).map_err(|e| e.to_string())
     }
 
+    /// On iOS every app is sandboxed and its keychain is the data protection
+    /// keychain, as for the sandboxed Mac app.
+    #[cfg(target_os = "ios")]
+    fn entry() -> Result<Entry, String> {
+        let store: Arc<CredentialStore> =
+            apple_native_keyring_store::protected::Store::new().map_err(|e| e.to_string())?;
+        let modifiers = std::collections::HashMap::from([(
+            "access-policy",
+            "after-first-unlock-this-device-only",
+        )]);
+        Entry::new_in_store_with_modifiers(&store, SERVICE, ACCOUNT, &modifiers)
+            .map_err(|e| e.to_string())
+    }
+
     #[cfg(windows)]
     fn entry() -> Result<Entry, String> {
         let store: Arc<CredentialStore> =
@@ -845,7 +861,7 @@ mod system_store {
 }
 
 /// No credential store on this platform: everything goes to the file.
-#[cfg(not(any(target_os = "macos", windows)))]
+#[cfg(not(any(target_os = "macos", target_os = "ios", windows)))]
 mod system_store {
     #[allow(clippy::unnecessary_wraps)] // the same shape as the real store
     pub const fn load() -> Result<Option<String>, String> {
