@@ -551,10 +551,10 @@ jobs:
     name: Mac App Store package
     needs: [metadata, build]
     runs-on: macos-latest
-    # The bundle without Sparkle, signed for the store and uploaded to App Store
-    # Connect, where it waits as a TestFlight build. Submitting it for review is
-    # a manual step there. Nothing downstream depends on this job, so a store
-    # problem cannot hold back the other channels.
+    # The bundle without Sparkle, signed for the store and packaged. It is
+    # uploaded by publish-app-store, once the release has been staged. Nothing
+    # else depends on this job, so a store problem cannot hold back the other
+    # channels.
     environment: app-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -670,10 +670,9 @@ jobs:
           pkgutil --check-signature "$pkg"
           echo "PKG=$pkg" >> "$GITHUB_ENV"
 
-      - name: Validate and upload to App Store Connect
-        # A prerelease shares its build number with the release that follows,
-        # and App Store Connect accepts every build number only once.
-        if: needs.metadata.outputs.is_prerelease == 'false'
+      - name: Validate with App Store Connect
+        # Validation keeps nothing, so it runs at once: a package App Store
+        # Connect would refuse shows here, long before the upload is due.
         env:
           API_KEY_ID: ${{ vars.APPLE_API_KEY }}
           API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
@@ -684,12 +683,10 @@ jobs:
           keydir="$RUNNER_TEMP/private_keys"
           mkdir -p "$keydir"
           (umask 077; printf '%s' "$API_KEY_CONTENT" > "$keydir/AuthKey_${API_KEY_ID}.p8")
+          trap 'rm -P "$keydir/AuthKey_${API_KEY_ID}.p8" 2>/dev/null || rm -f "$keydir/AuthKey_${API_KEY_ID}.p8"' EXIT
           export API_PRIVATE_KEYS_DIR="$keydir"
           xcrun altool --validate-app -f "$PKG" -t macos \
             --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER"
-          xcrun altool --upload-app -f "$PKG" -t macos \
-            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER"
-          rm -P "$keydir/AuthKey_${API_KEY_ID}.p8" 2>/dev/null || rm -f "$keydir/AuthKey_${API_KEY_ID}.p8"
 
       - name: Remove the throwaway keychain
         if: always()
@@ -1735,6 +1732,45 @@ jobs:
           python3 scripts/release/publish-sparkle.py \
             --archive "candidate/devserial-${VERSION}-macos-universal.app.zip" \
             --signer "$RUNNER_TEMP/sparkle/bin/sign_update" --version "$VERSION"
+
+  publish-app-store:
+    name: Upload to App Store Connect
+    needs: [metadata, stage, macos-app-store]
+    # Only after the release has been staged: App Store Connect accepts every
+    # build number once, so an upload of a release that then fails its gates
+    # would use up its version for the store. A prerelease shares its build
+    # number with the release that follows and is never uploaded.
+    if: >-
+      !cancelled()
+      && needs.stage.result == 'success'
+      && needs.macos-app-store.result == 'success'
+      && needs.metadata.outputs.is_prerelease == 'false'
+    runs-on: macos-latest
+    environment: app-store
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-app-store
+          path: store
+
+      - name: Upload the Mac package
+        env:
+          API_KEY_ID: ${{ vars.APPLE_API_KEY }}
+          API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(store/*.pkg)
+          [[ ${#packages[@]} -eq 1 ]] || { echo "::error::expected one package, found ${#packages[@]}"; exit 1; }
+          # altool looks for the key in this directory under this name.
+          keydir="$RUNNER_TEMP/private_keys"
+          mkdir -p "$keydir"
+          (umask 077; printf '%s' "$API_KEY_CONTENT" > "$keydir/AuthKey_${API_KEY_ID}.p8")
+          trap 'rm -P "$keydir/AuthKey_${API_KEY_ID}.p8" 2>/dev/null || rm -f "$keydir/AuthKey_${API_KEY_ID}.p8"' EXIT
+          export API_PRIVATE_KEYS_DIR="$keydir"
+          xcrun altool --upload-app -f "${packages[0]}" -t macos \
+            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER"
 
   promote:
     name: Promote to latest
