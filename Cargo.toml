@@ -76,6 +76,9 @@ espflash = { version = "4.6", optional = true, default-features = false, feature
 # The renderer is chosen per platform below: OpenGL through glow on the
 # desktops, Metal through wgpu on iOS, which has no OpenGL context for glutin.
 eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts"] }
+# egui 0.38 ships the emoji fonts behind a feature of their own; without it
+# every icon in a button label is drawn as an empty box.
+egui = { version = "0.38", optional = true, default-features = false, features = ["monochrome_emoji_fonts"] }
 gethostname = "1"
 image = { version = "0.25", optional = true, default-features = false, features = ["png"] }
 # mDNS announcement and search for `[discovery]`. Pure Rust, no Bonjour or
@@ -129,6 +132,10 @@ eframe = { version = "0.38", optional = true, default-features = false, features
 
 [target.'cfg(target_os = "ios")'.dependencies]
 eframe = { version = "0.38", optional = true, default-features = false, features = ["wgpu"] }
+# Where the system's interface font (San Francisco) lives, asked of CoreText:
+# its file has no fixed path the app could rely on.
+objc2-core-text = { version = "0.3", optional = true, default-features = false, features = ["std", "CTFont", "CTFontDescriptor"] }
+objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "CFURL", "CFString"] }
 
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 apple-native-keyring-store = { version = "1", optional = true, features = ["keychain", "protected"] }
@@ -139,7 +146,7 @@ windows-native-keyring-store = { version = "1", optional = true, default-feature
 [features]
 default = ["esp"]
 esp = ["dep:espflash", "dep:serialport"]
-monitor = ["eframe", "image"]
+monitor = ["eframe", "egui", "image", "objc2-core-text", "objc2-core-foundation"]
 rest = [
     "async-stream",
     "axum",

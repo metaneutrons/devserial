@@ -667,6 +667,36 @@ fn ios_renderer() -> eframe::egui_wgpu::WgpuConfiguration {
     }
 }
 
+/// Whether this device has serial ports of its own and runs a daemon for them.
+///
+/// An iPad or iPhone has none until devserial carries its own `DriverKit`
+/// drivers, which need an entitlement Apple grants for distribution
+/// separately. Until then the app is only a window onto daemons on other machines: it offers no
+/// "This machine" and lists no ports before a daemon is chosen.
+pub(crate) const fn has_local_ports() -> bool {
+    !cfg!(target_os = "ios")
+}
+
+/// The file of the system's interface font, as `CoreText` names it.
+///
+/// iOS keeps San Francisco at a path of its own choosing, and in the simulator
+/// that path lies inside the simulator's runtime rather than under
+/// `/System/Library/Fonts`, so the font is asked for instead of looked for.
+#[cfg(target_os = "ios")]
+fn ios_system_font() -> Option<String> {
+    use objc2_core_foundation::CFURL;
+    use objc2_core_text::{CTFont, CTFontUIFontType, kCTFontURLAttribute};
+    #[allow(unsafe_code)]
+    // SAFETY: plain CoreText queries without borrowed state; the returned
+    // objects are reference-counted and released when dropped.
+    let url = unsafe {
+        let font = CTFont::new_ui_font_for_language(CTFontUIFontType::System, 0.0, None)?;
+        font.attribute(kCTFontURLAttribute)?
+    };
+    let path = url.downcast::<CFURL>().ok()?.to_file_path()?;
+    path.to_str().map(str::to_owned)
+}
+
 /// Install fonts and spacing.
 ///
 /// Shared by both entry points, which previously carried two copies of this
@@ -685,16 +715,22 @@ fn configure_style(ctx: &egui::Context) {
         .or_default()
         .insert(0, "jetbrains_mono".to_owned());
 
-    // Prefer the native UI face for proportional text where one exists.
-    #[cfg(target_os = "macos")]
+    // Prefer the native UI face (San Francisco) for proportional text where
+    // one exists. The serial data itself stays in the monospaced face.
+    #[cfg(any(target_os = "macos", target_os = "ios"))]
     {
-        const CANDIDATES: [&str; 4] = [
+        #[cfg(target_os = "macos")]
+        let candidates: &[&str] = &[
             "/System/Library/Fonts/SFNS.ttf",
             "/System/Library/Fonts/SFPro.ttf",
             "/System/Library/Fonts/SF-Pro.ttf",
             "/Library/Fonts/SF-Pro.ttf",
         ];
-        for path in CANDIDATES {
+        #[cfg(target_os = "ios")]
+        let system_font = ios_system_font();
+        #[cfg(target_os = "ios")]
+        let candidates: &[&str] = &system_font.as_deref().into_iter().collect::<Vec<_>>();
+        for &path in candidates {
             if let Ok(data) = std::fs::read(path) {
                 fonts.font_data.insert(
                     "system_ui".to_owned(),
@@ -795,7 +831,12 @@ pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), St
         last_zoom: stored_zoom().unwrap_or(1.0),
         quit_question: None,
         quit_resolved: false,
-        skill_offer: crate::agent_skill::Offer::for_this_user(),
+        // An iPad or iPhone has no AI tools that read skill files.
+        skill_offer: if has_local_ports() {
+            crate::agent_skill::Offer::for_this_user()
+        } else {
+            None
+        },
         skill_result: None,
     };
 
@@ -850,7 +891,12 @@ fn run_monitor_inner(
         last_zoom: stored_zoom().unwrap_or(1.0),
         quit_question: None,
         quit_resolved: false,
-        skill_offer: crate::agent_skill::Offer::for_this_user(),
+        // An iPad or iPhone has no AI tools that read skill files.
+        skill_offer: if has_local_ports() {
+            crate::agent_skill::Offer::for_this_user()
+        } else {
+            None
+        },
         skill_result: None,
     };
 
@@ -1292,6 +1338,9 @@ impl PortConfigDialogState {
             paired: false,
         };
         state.rescan(&[]);
+        if !has_local_ports() && state.remote_input.trim().is_empty() {
+            state.start_search();
+        }
         state
     }
 
@@ -1341,6 +1390,12 @@ impl PortConfigDialogState {
                 self.listing_active = active_ports.to_vec();
                 self.listing = Some(list_remote_ports(target));
                 self.daemon_note = Some(("Asking the daemon for its ports…".to_string(), false));
+                return;
+            }
+            Ok(_) if !has_local_ports() => {
+                self.available_ports.clear();
+                self.listing = None;
+                self.daemon_note = None;
                 return;
             }
             Ok(_) => {
@@ -1570,7 +1625,11 @@ impl PortConfigDialogState {
                 .add(
                     egui::TextEdit::singleline(&mut self.remote_input)
                         .desired_width(260.0)
-                        .hint_text("this machine, or user@host over SSH"),
+                        .hint_text(if has_local_ports() {
+                            "this machine, or user@host over SSH"
+                        } else {
+                            "user@host over SSH, or Find"
+                        }),
                 )
                 .on_hover_text(
                     "Empty for the daemon on this machine. Otherwise an SSH destination: host, \
@@ -1602,7 +1661,7 @@ impl PortConfigDialogState {
         let here = self.remote_input.trim().is_empty();
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
-            if ui.selectable_label(here, "This machine").clicked() && !here {
+            if has_local_ports() && ui.selectable_label(here, "This machine").clicked() && !here {
                 chosen = Some((String::new(), false));
             }
             for found in &self.found {
@@ -1705,62 +1764,74 @@ impl PortConfigDialogState {
 
         // Port selection
         ui.label(egui::RichText::new("Serial Port / Device:").strong());
-        ui.horizontal(|ui| {
-            if self.listing.is_some() {
-                ui.add(egui::Spinner::new());
-                ui.label("Listing the ports of the other machine…");
-            } else if self.available_ports.is_empty() || self.use_custom_port {
-                let resp = ui.add(
-                    egui::TextEdit::singleline(&mut self.custom_port)
-                        .desired_width(260.0)
-                        .hint_text("/dev/cu.usbmodem... or COM3"),
-                );
-                resp.context_menu(|ui| {
-                    text_edit_context_menu(ui, &mut self.custom_port);
-                });
-            } else {
-                let selected_is_open = is_active(active_ports, &self.selected_port);
-                let display_title = if self.selected_port.is_empty() {
-                    "Select Port...".to_string()
-                } else if selected_is_open {
-                    format!("{} (Already Open)", self.selected_port)
-                } else {
-                    self.selected_port.clone()
-                };
-
-                egui::ComboBox::from_id_salt("port_selection_combo")
-                    .selected_text(display_title)
-                    .width(260.0)
-                    .show_ui(ui, |ui| {
-                        for p in &self.available_ports {
-                            let is_open = is_active(active_ports, p);
-                            let label = if is_open {
-                                format!("{p} (Already Open)")
+        if !has_local_ports() && self.remote_input.trim().is_empty() {
+            ui.weak("Choose a daemon above. The ports of its machine are listed here.");
+        } else {
+            ui.horizontal(|ui| {
+                if self.listing.is_some() {
+                    ui.add(egui::Spinner::new());
+                    ui.label("Listing the ports of the other machine…");
+                } else if self.available_ports.is_empty() || self.use_custom_port {
+                    let resp = ui.add(
+                        egui::TextEdit::singleline(&mut self.custom_port)
+                            .desired_width(260.0)
+                            .hint_text(if has_local_ports() {
+                                "/dev/cu.usbmodem... or COM3"
                             } else {
-                                p.clone()
-                            };
-                            if is_open {
-                                ui.add_enabled_ui(false, |ui| {
-                                    ui.selectable_value(&mut self.selected_port, p.clone(), label);
-                                });
-                            } else {
-                                ui.selectable_value(&mut self.selected_port, p.clone(), label);
-                            }
-                        }
+                                "/dev/ttyUSB0 or COM3 on the daemon's machine"
+                            }),
+                    );
+                    resp.context_menu(|ui| {
+                        text_edit_context_menu(ui, &mut self.custom_port);
                     });
-            }
+                } else {
+                    let selected_is_open = is_active(active_ports, &self.selected_port);
+                    let display_title = if self.selected_port.is_empty() {
+                        "Select Port...".to_string()
+                    } else if selected_is_open {
+                        format!("{} (Already Open)", self.selected_port)
+                    } else {
+                        self.selected_port.clone()
+                    };
 
-            if ui
-                .button("🔄 Rescan")
-                .on_hover_text("Rescan available serial ports")
-                .clicked()
-            {
-                self.rescan(active_ports);
-            }
-        });
-        ui.add_space(4.0);
-        ui.checkbox(&mut self.use_custom_port, "Enter the device path by hand")
-            .on_hover_text("Type a path instead of picking a detected port");
+                    egui::ComboBox::from_id_salt("port_selection_combo")
+                        .selected_text(display_title)
+                        .width(260.0)
+                        .show_ui(ui, |ui| {
+                            for p in &self.available_ports {
+                                let is_open = is_active(active_ports, p);
+                                let label = if is_open {
+                                    format!("{p} (Already Open)")
+                                } else {
+                                    p.clone()
+                                };
+                                if is_open {
+                                    ui.add_enabled_ui(false, |ui| {
+                                        ui.selectable_value(
+                                            &mut self.selected_port,
+                                            p.clone(),
+                                            label,
+                                        );
+                                    });
+                                } else {
+                                    ui.selectable_value(&mut self.selected_port, p.clone(), label);
+                                }
+                            }
+                        });
+                }
+
+                if ui
+                    .button("🔄 Rescan")
+                    .on_hover_text("Rescan available serial ports")
+                    .clicked()
+                {
+                    self.rescan(active_ports);
+                }
+            });
+            ui.add_space(4.0);
+            ui.checkbox(&mut self.use_custom_port, "Enter the device path by hand")
+                .on_hover_text("Type a path instead of picking a detected port");
+        }
 
         let eff_port = self.effective_port();
         let is_already_open = is_active(active_ports, &eff_port);
