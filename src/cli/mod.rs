@@ -601,10 +601,35 @@ pub enum RemoteAction {
         valid: crate::lifecycle::IdleTimeout,
     },
 
-    /// Use a link from `devserial remote invite` once, to know that daemon
+    /// Show a code that pairs one other machine with this daemon
+    ///
+    /// The other machine picks this daemon from the ones it finds on the
+    /// network, or names it, and the person types the code there. The code
+    /// is never sent: both sides prove they know it (SPAKE2), which also
+    /// proves this daemon's host key to the other machine. A new code
+    /// replaces the pending one; three wrong tries end it.
+    Code {
+        /// How long the code works (90s, 5m, at most 1h)
+        #[arg(long, value_name = "DURATION", default_value = "5m")]
+        valid: crate::lifecycle::IdleTimeout,
+        /// Withdraw the pending code instead
+        #[arg(long, conflicts_with = "valid")]
+        withdraw: bool,
+    },
+
+    /// Pair with another daemon: by its code, or with a link once
+    ///
+    /// `devserial remote pair bench` finds the daemon named `bench` on the
+    /// network and asks for the code that `devserial remote code` shows
+    /// there; a host name or `devserial://host:port` works too. A link from
+    /// `devserial remote invite` needs no code.
     Pair {
-        /// The `devserial://…#fp=…&pair=…` link
-        link: String,
+        /// A daemon's name on the network, its host (`host[:port]` or
+        /// `devserial://host:port`), or a link from `devserial remote invite`
+        target: String,
+        /// The code shown on the daemon's machine (asked for when missing)
+        #[arg(long)]
+        code: Option<String>,
     },
 }
 

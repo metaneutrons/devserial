@@ -354,40 +354,9 @@ async fn connect(
     target: &RemoteTarget,
     options: &ClientOptions,
 ) -> Result<Handle<HostCheck>, String> {
-    let host = target.destination().to_string();
-    let port = target_port(target);
+    let expected = target.pairing().map(|p| p.fingerprint.clone());
+    let mut handle = open_session(target, options, expected, None).await?;
     let describe = target.describe();
-    let refusal = Arc::new(Mutex::new(None));
-    let check = HostCheck {
-        host: host.clone(),
-        port,
-        known_hosts: keys::known_hosts_path(&options.dir),
-        expected: target.pairing().map(|p| p.fingerprint.clone()),
-        refusal: Arc::clone(&refusal),
-    };
-    let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(Duration::from_mins(5)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        nodelay: true,
-        ..russh::client::Config::default()
-    });
-    let connecting = russh::client::connect(config, (host.as_str(), port), check);
-    let mut handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
-        Ok(Ok(handle)) => handle,
-        Ok(Err(e)) => {
-            let refused = refusal
-                .lock()
-                .unwrap_or_else(PoisonError::into_inner)
-                .take();
-            return Err(refused.unwrap_or_else(|| format!("cannot connect to {describe}: {e}")));
-        }
-        Err(_) => {
-            return Err(format!(
-                "{describe} did not answer within {CONNECT_TIMEOUT:?}"
-            ));
-        }
-    };
 
     if let Some(Pairing {
         token: Some(token), ..
@@ -424,9 +393,160 @@ async fn connect(
         format!(", or allow this key there with `devserial remote allow \"{line}\"`")
     });
     Err(format!(
-        "{describe} allows none of this machine's keys. Pair with a link from \
-         `devserial remote invite` there{allow_hint}."
+        "{describe} allows none of this machine's keys. Pair with a code from \
+         `devserial remote code` or a link from `devserial remote invite` there{allow_hint}."
     ))
+}
+
+/// Connect and check the host key, without logging in. With `seen`, a host
+/// key not known yet is let through and kept there, for a pairing by code
+/// to authenticate; a key that differs from the recorded one never is.
+async fn open_session(
+    target: &RemoteTarget,
+    options: &ClientOptions,
+    expected: Option<String>,
+    seen: Option<Arc<Mutex<Option<PublicKey>>>>,
+) -> Result<Handle<HostCheck>, String> {
+    let host = target.destination().to_string();
+    let port = target_port(target);
+    let describe = target.describe();
+    let refusal = Arc::new(Mutex::new(None));
+    let check = HostCheck {
+        host: host.clone(),
+        port,
+        known_hosts: keys::known_hosts_path(&options.dir),
+        expected,
+        seen,
+        refusal: Arc::clone(&refusal),
+    };
+    let config = Arc::new(russh::client::Config {
+        inactivity_timeout: Some(Duration::from_mins(5)),
+        keepalive_interval: Some(Duration::from_secs(30)),
+        keepalive_max: 3,
+        nodelay: true,
+        ..russh::client::Config::default()
+    });
+    let connecting = russh::client::connect(config, (host.as_str(), port), check);
+    let handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
+        Ok(Ok(handle)) => handle,
+        Ok(Err(e)) => {
+            let refused = refusal
+                .lock()
+                .unwrap_or_else(PoisonError::into_inner)
+                .take();
+            return Err(refused.unwrap_or_else(|| format!("cannot connect to {describe}: {e}")));
+        }
+        Err(_) => {
+            return Err(format!(
+                "{describe} did not answer within {CONNECT_TIMEOUT:?}"
+            ));
+        }
+    };
+
+    Ok(handle)
+}
+
+/// Pair with the daemon behind `target` by the code shown there.
+///
+/// The code comes from `devserial remote code` on that machine, see
+/// [`super::pake`]. Records the daemon's host key and allows this machine's
+/// devserial key there. Returns the host key's fingerprint.
+///
+/// # Errors
+/// Returns a readable reason when the daemon cannot be reached, has no code
+/// pending, does not accept the code, or does not prove that it knows it.
+pub async fn pair_by_code(
+    target: &RemoteTarget,
+    code: &str,
+    options: &ClientOptions,
+) -> Result<String, String> {
+    use super::pake;
+    use russh::client::KeyboardInteractiveAuthResponse as Reply;
+
+    let describe = target.describe();
+    let code = pake::normalize(code)
+        .ok_or_else(|| format!("a pairing code has {} digits", pake::DIGITS))?;
+    let seen = Arc::new(Mutex::new(None));
+    let mut handle = open_session(target, options, None, Some(Arc::clone(&seen))).await?;
+    let host_key = seen
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner)
+        .take()
+        .ok_or_else(|| format!("{describe} showed no host key"))?;
+    let host = keys::fingerprint(&host_key);
+    let key = options.store.load_or_create()?;
+    let line = key
+        .public_key()
+        .to_openssh()
+        .map_err(|e| format!("cannot write this machine's key: {e}"))?;
+    let (client, message) = pake::Client::start(&code, &host);
+    let failed = |e: russh::Error| format!("pairing with {describe} failed: {e}");
+
+    let first = handle
+        .authenticate_keyboard_interactive_start(pake::USER, pake::SUBMETHOD.to_string())
+        .await
+        .map_err(failed)?;
+    let Reply::InfoRequest { instructions, .. } = first else {
+        return Err(format!(
+            "{describe} has no pairing code pending, or no SSH server of a devserial that knows \
+             codes. Run `devserial remote code` there and try again within its time."
+        ));
+    };
+    let daemon_message = crate::hex::decode(&instructions)
+        .map_err(|_| format!("{describe} sent no valid pairing message"))?;
+    let (proof, check) = client.prove(&daemon_message, &line)?;
+
+    let second = handle
+        .authenticate_keyboard_interactive_respond(vec![
+            crate::hex::encode(&message),
+            line,
+            crate::hex::encode(&proof),
+        ])
+        .await
+        .map_err(failed)?;
+    let Reply::InfoRequest { instructions, .. } = second else {
+        return Err(format!(
+            "{describe} did not accept the code. Check it and try again; after {} wrong tries \
+             the code ends and `devserial remote code` there makes a new one.",
+            pake::MAX_TRIES
+        ));
+    };
+    let proved = crate::hex::decode(&instructions).is_ok_and(|proof| check.daemon_proved(&proof));
+    if !proved {
+        let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+        return Err(format!(
+            "{describe} did not prove that it knows the code. Something other than the \
+             daemon you meant answers at that address; nothing was recorded here."
+        ));
+    }
+    let port = target_port(target);
+    let known = russh::keys::check_known_hosts_path(
+        target.destination(),
+        port,
+        &host_key,
+        keys::known_hosts_path(&options.dir),
+    );
+    if !matches!(known, Ok(true)) {
+        russh::keys::known_hosts::learn_known_hosts_path(
+            target.destination(),
+            port,
+            &host_key,
+            keys::known_hosts_path(&options.dir),
+        )
+        .map_err(|e| format!("paired, but cannot record the host key of {describe}: {e}"))?;
+    }
+    let done = handle
+        .authenticate_keyboard_interactive_respond(Vec::new())
+        .await
+        .map_err(failed)?;
+    let _ = handle.disconnect(Disconnect::ByApplication, "", "en").await;
+    match done {
+        Reply::Success => Ok(host),
+        _ => Err(format!(
+            "{describe} recorded this machine's key but ended the pairing; connecting again \
+             should work"
+        )),
+    }
 }
 
 /// How a login ended.
@@ -567,6 +687,9 @@ pub struct HostCheck {
     known_hosts: PathBuf,
     /// The fingerprint a link named, which an unknown key has to match.
     expected: Option<String>,
+    /// For a pairing by code: where the host key goes, and that an unknown
+    /// one may pass, to be authenticated by the code.
+    seen: Option<Arc<Mutex<Option<PublicKey>>>>,
     /// Why a key was refused, for the error the caller sees.
     refusal: Arc<Mutex<Option<String>>>,
 }
@@ -581,6 +704,12 @@ impl HostCheck {
         let at = format!("devserial://{}:{}", self.host, self.port);
         let fingerprint = keys::fingerprint(key);
         match russh::keys::check_known_hosts_path(&self.host, self.port, key, &self.known_hosts) {
+            Ok(_) if self.seen.is_some() => {
+                if let Some(seen) = &self.seen {
+                    *seen.lock().unwrap_or_else(PoisonError::into_inner) = Some(key.clone());
+                }
+                true
+            }
             Ok(true) => true,
             Err(russh::keys::Error::KeyChanged { line }) => self.refuse(format!(
                 "the host key of {at} is not the one recorded (line {line} of {}): it is now \
@@ -649,6 +778,7 @@ mod tests {
 
     fn check(dir: &std::path::Path, expected: Option<String>) -> HostCheck {
         HostCheck {
+            seen: None,
             host: "bench".to_string(),
             port: 2222,
             known_hosts: keys::known_hosts_path(dir),

@@ -13,9 +13,10 @@
 //! the devserial bridge.
 //!
 //! Getting two machines to know each other takes one step: `devserial remote
-//! invite` on the daemon's machine prints a link with its host key and a
-//! one-time token, and the client uses the link once (see [`link`] and
-//! the `invite` module). A key that is already set up can be allowed directly with
+//! code` on the daemon's machine shows a code that the person types on the
+//! other one (see the `pake` module), or `devserial remote invite` prints a
+//! link with its host key and a one-time token, and the client uses the link
+//! once (see [`link`] and the `invite` module). A key that is already set up can be allowed directly with
 //! `devserial remote allow`.
 
 pub mod link;
@@ -26,6 +27,8 @@ pub mod client;
 pub mod invite;
 #[cfg(feature = "ssh")]
 pub mod keys;
+#[cfg(feature = "ssh")]
+pub mod pake;
 #[cfg(feature = "ssh")]
 pub mod policy;
 #[cfg(feature = "ssh")]
@@ -150,6 +153,62 @@ mod tests {
             Ok(ResponsePayload::Pong) => Ok(()),
             other => Err(format!("unexpected answer {other:?}")),
         }
+    }
+
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_typed_code_pairs_a_machine_and_wrong_codes_use_it_up() {
+        let bench = bench().await;
+        let clients = tempfile::tempdir().expect("dir");
+        let tablet = machine(&clients, "tablet");
+        let other = machine(&clients, "other");
+        let plain = bench.target(None);
+
+        // No code pending: nothing to pair with.
+        let refused = super::client::pair_by_code(&plain, "123456", &tablet)
+            .await
+            .expect_err("no code");
+        assert!(refused.contains("no pairing code pending"), "{refused}");
+
+        // The right code pairs, records the host key and allows the key.
+        let code =
+            super::pake::create(&bench.state(), super::pake::DEFAULT_VALIDITY).expect("code");
+        let host = super::client::pair_by_code(&plain, &super::pake::display(&code), &tablet)
+            .await
+            .expect("paired");
+        assert_eq!(host, bench.fingerprint);
+        assert_eq!(keys::allowed_keys(&bench.state()).expect("keys").len(), 1);
+        ping(&plain, &tablet).await.expect("known from now on");
+
+        // The code is used up.
+        let refused = super::client::pair_by_code(&plain, &code, &other)
+            .await
+            .expect_err("used code");
+        assert!(refused.contains("no pairing code pending"), "{refused}");
+
+        // Wrong codes end a code after its tries, and record nothing.
+        let code =
+            super::pake::create(&bench.state(), super::pake::DEFAULT_VALIDITY).expect("code");
+        let wrong = if code == "000000" { "000001" } else { "000000" };
+        for _ in 0..super::pake::MAX_TRIES {
+            let refused = super::client::pair_by_code(&plain, wrong, &other)
+                .await
+                .expect_err("wrong code");
+            assert!(refused.contains("did not accept the code"), "{refused}");
+        }
+        let refused = super::client::pair_by_code(&plain, &code, &other)
+            .await
+            .expect_err("the code is gone");
+        assert!(refused.contains("no pairing code pending"), "{refused}");
+        assert_eq!(keys::allowed_keys(&bench.state()).expect("keys").len(), 1);
+        assert!(
+            !keys::known_hosts_path(&other.dir).exists()
+                || std::fs::read_to_string(keys::known_hosts_path(&other.dir))
+                    .expect("read")
+                    .is_empty(),
+            "a refused pairing recorded the host"
+        );
+
+        let _ = bench.stop.send(());
     }
 
     #[tokio::test(flavor = "multi_thread")]

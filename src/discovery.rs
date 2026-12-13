@@ -27,7 +27,8 @@
 //! `StrictHostKeyChecking=yes`, which refuses a host whose key `ssh` does not
 //! already know, whatever the user's own configuration says. A `devserial://`
 //! target is held to the same rule by devserial's own client, which knows a
-//! host only from a pairing link or an earlier connection. A forged entry
+//! host only from a pairing link, a pairing by code or an earlier
+//! connection. A forged entry
 //! naming an unknown machine fails before a byte of devserial's protocol is
 //! sent. A forged entry naming a known machine at another address meets that
 //! machine's recorded key and fails the same way. What remains is that a

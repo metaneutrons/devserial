@@ -951,7 +951,33 @@ port = 2222
 ```
 
 After a restart of the daemon, the two machines get to know each other in one
-step. On the machine with the devices:
+step, by a code or by a link.
+
+**By a code.** On the machine with the devices:
+
+```bash
+devserial remote code                         # shows six digits, valid for 5 minutes
+```
+
+On the other machine, name that daemon (its name on the network, its host, or
+`devserial://host:port`) and type the code when asked:
+
+```bash
+devserial remote pair bench                   # or bench.local, or devserial://192.0.2.7:2222
+```
+
+The window does the same: pick the daemon after *Find*, and a field for the
+code appears where the daemon turns the machine away. The code is never sent.
+Both sides run SPAKE2 (RFC 9382) with the code as the password and the
+daemon's host key as part of the exchange, then each proves to the other that
+it got the same key. A wrong code is one try out of three, after which the
+code is gone, and a machine in the middle learns nothing about the code and
+cannot pass for the daemon. A new code replaces the pending one;
+`devserial remote code --withdraw` ends it. Finding a daemon by name needs
+`[discovery] advertise = true` on its machine.
+
+**By a link**, which carries the host key and a long one-time token and is
+copied rather than typed. On the machine with the devices:
 
 ```bash
 devserial remote invite                       # prints a link, valid for 10 minutes

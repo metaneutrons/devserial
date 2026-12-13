@@ -94,6 +94,8 @@ keyring-core = { version = "1", optional = true }
 # types take), and SHA-256 plus the system generator for pairing tokens.
 rand = { version = "0.10", optional = true, default-features = false, features = ["thread_rng"] }
 ring = { version = "0.17", optional = true }
+# Pairing by a typed code (`devserial remote code`): SPAKE2, RFC 9382.
+spake2 = { version = "0.4", optional = true }
 rmcp = { version = "3.1", features = ["server", "macros", "transport-io", "transport-async-rw"] }
 # TLS for the HTTP interface. `ring` rather than the default aws-lc-rs, which
 # needs cmake and NASM and would complicate the release builds on all three
@@ -142,7 +144,7 @@ rest = [
     "tower-http",
 ]
 tui = ["ratatui", "crossterm"]
-ssh = ["dep:russh", "dep:keyring-core", "dep:rand", "dep:ring", "dep:apple-native-keyring-store", "dep:windows-native-keyring-store"]
+ssh = ["dep:russh", "dep:keyring-core", "dep:rand", "dep:ring", "dep:spake2", "dep:apple-native-keyring-store", "dep:windows-native-keyring-store"]
 
 # Everything a released binary carries.
 #

@@ -1225,6 +1225,12 @@ pub struct PortConfigDialogState {
     daemon_note: Option<(String, bool)>,
     /// `ssh host` of the machine the port list belongs to, `None` for this one.
     listed_label: Option<String>,
+    /// The pairing code typed for a daemon that does not know this machine.
+    pub pair_code: String,
+    /// A pairing by code running off the interface thread.
+    pairing: Pending<String>,
+    /// A pairing just succeeded: list the daemon's ports again.
+    paired: bool,
 }
 
 impl PortConfigDialogState {
@@ -1258,6 +1264,9 @@ impl PortConfigDialogState {
             listing_active: Vec::new(),
             daemon_note: None,
             listed_label: None,
+            pair_code: String::new(),
+            pairing: None,
+            paired: false,
         };
         state.rescan(&[]);
         state
@@ -1403,7 +1412,93 @@ impl PortConfigDialogState {
                 Err(std::sync::mpsc::TryRecvError::Empty) => {}
             }
         }
-        self.search.is_some() || self.listing.is_some()
+        if let Some(rx) = &self.pairing {
+            match rx.try_recv() {
+                Ok(Ok(host)) => {
+                    self.daemon_note = Some((format!("Paired (host key {host})."), false));
+                    self.pair_code.clear();
+                    self.pairing = None;
+                    self.paired = true;
+                }
+                Ok(Err(e)) => {
+                    self.daemon_note = Some((e, true));
+                    self.pairing = None;
+                }
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pairing = None,
+                Err(std::sync::mpsc::TryRecvError::Empty) => {}
+            }
+        }
+        self.search.is_some() || self.listing.is_some() || self.pairing.is_some()
+    }
+
+    /// Whether the chosen daemon has its own SSH server and turned this
+    /// machine away because the two do not know each other yet.
+    #[cfg(feature = "ssh")]
+    fn needs_pairing(&self) -> bool {
+        let builtin = self
+            .target()
+            .ok()
+            .and_then(|target| target.remote)
+            .is_some_and(|remote| remote.is_builtin() && remote.pairing().is_none());
+        builtin
+            && self.daemon_note.as_ref().is_some_and(|(note, failed)| {
+                *failed
+                    && (note.contains("not known yet")
+                        || note.contains("allows none of this machine's keys"))
+            })
+    }
+
+    /// Start pairing with the chosen daemon by the typed code.
+    #[cfg(feature = "ssh")]
+    fn start_pairing(&mut self) {
+        let Some(target) = self.target().ok().and_then(|target| target.remote) else {
+            return;
+        };
+        let code = self.pair_code.clone();
+        let (tx, rx) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let answer = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .map_err(|e| format!("cannot start the runtime: {e}"))
+                .and_then(|runtime| {
+                    runtime.block_on(crate::ssh::client::pair_by_code(
+                        &target,
+                        &code,
+                        &crate::ssh::client::ClientOptions::for_user(),
+                    ))
+                });
+            let _ = tx.send(answer);
+        });
+        self.pairing = Some(rx);
+        self.daemon_note = Some(("Pairing…".to_string(), false));
+    }
+
+    /// The row that pairs this machine with a daemon by its code.
+    #[cfg(feature = "ssh")]
+    fn render_pairing(&mut self, ui: &mut egui::Ui) {
+        if !self.needs_pairing() && self.pairing.is_none() {
+            return;
+        }
+        ui.horizontal(|ui| {
+            ui.label("Code:");
+            let response = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.pair_code)
+                        .desired_width(90.0)
+                        .hint_text("123 456"),
+                )
+                .on_hover_text(
+                    "The code `devserial remote code` shows on that machine. It is never sent: \
+                     both sides prove they know it, which also proves that machine's host key.",
+                );
+            let ready =
+                self.pairing.is_none() && crate::ssh::pake::normalize(&self.pair_code).is_some();
+            let entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+            if ui.add_enabled(ready, egui::Button::new("Pair")).clicked() || (ready && entered) {
+                self.start_pairing();
+            }
+        });
     }
 
     /// A failure to reach another machine, with what to do about the one
@@ -1457,8 +1552,8 @@ impl PortConfigDialogState {
                 .on_hover_text(
                     "Empty for the daemon on this machine. Otherwise an SSH destination: host, \
                      user@host or ssh://user@host:port, as with --remote. A daemon with its own \
-                     SSH server is devserial://host; paste the link from `devserial remote \
-                     invite` there once to pair.",
+                     SSH server is devserial://host; pair once with the code from `devserial \
+                     remote code` there, or paste the link from `devserial remote invite`.",
                 );
             response.context_menu(|ui| {
                 text_edit_context_menu(ui, &mut self.remote_input);
@@ -1505,6 +1600,12 @@ impl PortConfigDialogState {
         });
         if let Some((destination, discovered)) = chosen {
             self.choose_daemon(destination, discovered, active_ports);
+        }
+
+        #[cfg(feature = "ssh")]
+        self.render_pairing(ui);
+        if std::mem::take(&mut self.paired) {
+            self.rescan(active_ports);
         }
 
         if let Some((note, failed)) = &self.daemon_note {
