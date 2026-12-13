@@ -842,6 +842,8 @@ pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), St
         connect_view_height: 0.0,
         grown_for_monitor: false,
         last_zoom: stored_zoom().unwrap_or(1.0),
+        touch_scale: stored_zoom().unwrap_or(1.0),
+        touch_scale_saved: stored_zoom().unwrap_or(1.0),
         quit_question: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
@@ -902,6 +904,8 @@ fn run_monitor_inner(
         connect_view_height: 0.0,
         grown_for_monitor: false,
         last_zoom: stored_zoom().unwrap_or(1.0),
+        touch_scale: stored_zoom().unwrap_or(1.0),
+        touch_scale_saved: stored_zoom().unwrap_or(1.0),
         quit_question: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
@@ -2883,6 +2887,12 @@ struct MultiMonitorApp {
     /// egui owns the live value; this is only what is on disk, so a scale the
     /// user did not change costs no write.
     last_zoom: f32,
+    /// On a touch screen: the person's own scale on top of the one fitted to
+    /// the screen width, changed by pinching or by Cmd +/-. It is what the
+    /// settings store keeps there, so it still fits after a rotation.
+    touch_scale: f32,
+    /// The touch scale as it was last written to the settings store.
+    touch_scale_saved: f32,
     /// The question on quit while it is shown (#114).
     quit_question: Option<QuitQuestion>,
     /// Whether quitting has been decided, so the window may close.
@@ -3306,6 +3316,52 @@ impl MultiMonitorApp {
     }
 }
 
+impl MultiMonitorApp {
+    /// Scale the interface for a touch screen: a size fitted to the screen
+    /// width, times the person's own scale.
+    ///
+    /// egui draws its widgets for a mouse at about 12 points, where iOS sets
+    /// body text at 17, so the fitted size is up to 1.4 times egui's, less
+    /// where the form would not fit (an iPhone held upright). Pinching with
+    /// two fingers or Cmd +/- on a keyboard changes the person's scale, which
+    /// is kept for the next start.
+    fn fit_touch_zoom(&mut self, ctx: &egui::Context) {
+        const BODY_SCALE: f32 = 1.4;
+        // The form and the margins around it, in egui points at scale 1.
+        const NEEDED_WIDTH: f32 = FORM_WIDTH + 56.0;
+
+        let zoom = ctx.zoom_factor();
+        let width = ctx.content_rect().width() * zoom;
+        let fitted = (width * 0.92 / NEEDED_WIDTH).clamp(1.0, BODY_SCALE);
+
+        // Cmd +/- changed egui's zoom since the last frame: take it over.
+        let mut scale = if (zoom - self.last_zoom).abs() > 0.001 {
+            zoom / fitted
+        } else {
+            self.touch_scale
+        };
+        let pinch = ctx.input(|i| i.multi_touch().map(|touch| touch.zoom_delta));
+        if let Some(delta) = pinch {
+            scale *= delta;
+        }
+        // Never so large that the form no longer fits across the screen.
+        let widest = (width / NEEDED_WIDTH).max(fitted);
+        scale = scale.clamp(0.6, widest / fitted);
+
+        let wanted = (fitted * scale).clamp(MIN_ZOOM, MAX_ZOOM);
+        if (wanted - zoom).abs() > 0.001 {
+            ctx.set_zoom_factor(wanted);
+        }
+        self.last_zoom = wanted;
+        self.touch_scale = scale;
+        // Written once the fingers are lifted, not on every frame of a pinch.
+        if pinch.is_none() && (scale - self.touch_scale_saved).abs() > f32::EPSILON {
+            self.touch_scale_saved = scale;
+            store_zoom(scale);
+        }
+    }
+}
+
 impl eframe::App for MultiMonitorApp {
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if platform::take_menu_request(MenuRequest::ToggleColor) && !color::ui_is_locked() {
@@ -3348,10 +3404,14 @@ impl eframe::App for MultiMonitorApp {
             ctx.set_zoom_factor(1.0);
         }
 
-        let zoom = ctx.zoom_factor();
-        if (zoom - self.last_zoom).abs() > f32::EPSILON {
-            self.last_zoom = zoom;
-            store_zoom(zoom);
+        if cfg!(target_os = "ios") {
+            self.fit_touch_zoom(ctx);
+        } else {
+            let zoom = ctx.zoom_factor();
+            if (zoom - self.last_zoom).abs() > f32::EPSILON {
+                self.last_zoom = zoom;
+                store_zoom(zoom);
+            }
         }
 
         // Cmd+O and Cmd+N both open the connection form. They live here rather
@@ -6750,6 +6810,8 @@ mod quit_tests {
             connect_view_height: 0.0,
             grown_for_monitor: false,
             last_zoom: 1.0,
+            touch_scale: 1.0,
+            touch_scale_saved: 1.0,
             quit_question: None,
             quit_resolved: false,
             skill_offer: None,
