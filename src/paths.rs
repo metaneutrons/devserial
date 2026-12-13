@@ -142,11 +142,27 @@ pub fn default_socket_path() -> PathBuf {
 #[cfg(target_os = "macos")]
 const ENV_SANDBOX_CONTAINER: &str = "APP_SANDBOX_CONTAINER_ID";
 
+/// Whether this process runs in the App Sandbox.
+///
+/// The Mac App Store build does. The same binary runs unsandboxed from
+/// Homebrew and the notarized download, so this is decided at run time, from
+/// what macOS sets.
+#[must_use]
+pub fn in_app_sandbox() -> bool {
+    #[cfg(target_os = "macos")]
+    {
+        std::env::var_os(ENV_SANDBOX_CONTAINER).is_some_and(|v| !v.is_empty())
+    }
+    #[cfg(not(target_os = "macos"))]
+    {
+        false
+    }
+}
+
 fn platform_socket_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        let sandboxed = std::env::var_os(ENV_SANDBOX_CONTAINER).is_some_and(|v| !v.is_empty());
-        macos_socket_path(home_dir(), sandboxed)
+        macos_socket_path(home_dir(), in_app_sandbox())
     }
     #[cfg(target_os = "linux")]
     {

@@ -66,13 +66,18 @@ pub struct ClientOptions {
 impl ClientOptions {
     /// The options for this user on this machine.
     #[must_use]
+    ///
+    /// In the App Sandbox only devserial's own key is offered: the agent's
+    /// socket and `~/.ssh` lie outside the container, and reaching for them
+    /// would only be refused.
     pub fn for_user() -> Self {
         let dir = keys::state_dir(&crate::paths::default_data_dir());
+        let sandboxed = crate::paths::in_app_sandbox();
         Self {
             store: ClientKeyStore::for_platform(dir.clone()),
             dir,
-            agent: true,
-            ssh_dir: home_ssh_dir(),
+            agent: !sandboxed,
+            ssh_dir: if sandboxed { None } else { home_ssh_dir() },
         }
     }
 }
