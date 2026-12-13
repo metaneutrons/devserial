@@ -36,7 +36,13 @@ pub extern "C" fn devserial_ios_main() -> i32 {
     if log::set_logger(&LOG).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
-    match devserial::monitor::run_monitor_gui(devserial::standalone::DaemonTarget::default()) {
+    // Like the command line, the app takes a daemon from DEVSERIAL_REMOTE;
+    // Xcode's scheme or `simctl launch` can set it for a test run.
+    let remote = std::env::var(devserial::remote::ENV_REMOTE)
+        .ok()
+        .and_then(|spec| devserial::remote::RemoteTarget::parse(&spec, None).ok());
+    let target = devserial::standalone::DaemonTarget::default().with_remote(remote);
+    match devserial::monitor::run_monitor_gui(target) {
         Ok(()) => 0,
         Err(e) => {
             eprintln!("devserial: {e}");

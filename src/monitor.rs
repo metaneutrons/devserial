@@ -697,6 +697,19 @@ fn ios_system_font() -> Option<String> {
     path.to_str().map(str::to_owned)
 }
 
+/// What the connect form says on a device without serial ports of its own
+/// before a daemon is chosen.
+///
+/// Once the `DriverKit` drivers ship, a device that has them asks for a cable
+/// instead: "Connect a USB serial adapter (an FTDI, Silicon Labs, WCH or
+/// Prolific chip, or a board with native USB), or choose a daemon on another
+/// machine." That text
+/// waits until attached adapters are also detected and offered here.
+const NO_LOCAL_PORTS: &str = "Apple does not yet allow devserial its own drivers for USB serial \
+     adapters on iPad and iPhone, so this device can only reach the serial \
+     ports of other machines. Choose a daemon above: one found on this \
+     network, or user@host over SSH.";
+
 /// Install fonts and spacing.
 ///
 /// Shared by both entry points, which previously carried two copies of this
@@ -1300,6 +1313,11 @@ pub struct PortConfigDialogState {
     pairing: Pending<String>,
     /// A pairing just succeeded: list the daemon's ports again.
     paired: bool,
+    /// The chosen daemon turned this device away as unknown: the host key it
+    /// presented, kept while the code is typed and after a wrong one.
+    pair_offer: Option<String>,
+    /// Why the last pairing by code failed.
+    pair_error: Option<String>,
 }
 
 impl PortConfigDialogState {
@@ -1336,6 +1354,8 @@ impl PortConfigDialogState {
             pair_code: String::new(),
             pairing: None,
             paired: false,
+            pair_offer: None,
+            pair_error: None,
         };
         state.rescan(&[]);
         if !has_local_ports() && state.remote_input.trim().is_empty() {
@@ -1495,11 +1515,13 @@ impl PortConfigDialogState {
                 Ok(Ok(host)) => {
                     self.daemon_note = Some((format!("Paired (host key {host})."), false));
                     self.pair_code.clear();
+                    self.pair_offer = None;
+                    self.pair_error = None;
                     self.pairing = None;
                     self.paired = true;
                 }
                 Ok(Err(e)) => {
-                    self.daemon_note = Some((e, true));
+                    self.pair_error = Some(e);
                     self.pairing = None;
                 }
                 Err(std::sync::mpsc::TryRecvError::Disconnected) => self.pairing = None,
@@ -1549,34 +1571,80 @@ impl PortConfigDialogState {
             let _ = tx.send(answer);
         });
         self.pairing = Some(rx);
-        self.daemon_note = Some(("Pairing…".to_string(), false));
     }
 
     /// The row that pairs this machine with a daemon by its code.
     #[cfg(feature = "ssh")]
     fn render_pairing(&mut self, ui: &mut egui::Ui) {
-        if !self.needs_pairing() && self.pairing.is_none() {
-            return;
+        if self.pair_offer.is_none() && self.needs_pairing() {
+            let note = self
+                .daemon_note
+                .as_ref()
+                .map_or("", |(note, _)| note.as_str());
+            let host = note
+                .split_once("(host key ")
+                .and_then(|(_, rest)| rest.split_once(')'))
+                .map_or_else(String::new, |(key, _)| key.to_string());
+            self.pair_offer = Some(host);
+            self.daemon_note = None;
         }
-        ui.horizontal(|ui| {
-            ui.label("Code:");
-            let response = ui
-                .add(
-                    egui::TextEdit::singleline(&mut self.pair_code)
-                        .desired_width(90.0)
-                        .hint_text("123 456"),
-                )
-                .on_hover_text(
-                    "The code `devserial remote code` shows on that machine. It is never sent: \
-                     both sides prove they know it, which also proves that machine's host key.",
+        let Some(host) = self.pair_offer.clone() else {
+            return;
+        };
+        ui.add_space(6.0);
+        egui::Frame::group(ui.style())
+            .inner_margin(egui::Margin::same(12))
+            .show(ui, |ui| {
+                ui.label(egui::RichText::new("Pair with this daemon").strong());
+                ui.add_space(2.0);
+                ui.label(
+                    "It does not know this device yet. On its machine, run \
+                     devserial remote code and type the six digits it shows.",
                 );
-            let ready =
-                self.pairing.is_none() && crate::ssh::pake::normalize(&self.pair_code).is_some();
-            let entered = response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
-            if ui.add_enabled(ready, egui::Button::new("Pair")).clicked() || (ready && entered) {
-                self.start_pairing();
-            }
-        });
+                ui.add_space(6.0);
+                ui.horizontal(|ui| {
+                    let response = ui.add(
+                        egui::TextEdit::singleline(&mut self.pair_code)
+                            .font(egui::TextStyle::Monospace)
+                            .desired_width(120.0)
+                            .hint_text("123 456"),
+                    );
+                    let ready = self.pairing.is_none()
+                        && crate::ssh::pake::normalize(&self.pair_code).is_some();
+                    let entered =
+                        response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let label = if self.pairing.is_some() {
+                        "Pairing…"
+                    } else {
+                        "Pair"
+                    };
+                    if ui.add_enabled(ready, egui::Button::new(label)).clicked()
+                        || (ready && entered)
+                    {
+                        self.pair_error = None;
+                        self.start_pairing();
+                    }
+                    if self.pairing.is_some() {
+                        ui.add(egui::Spinner::new());
+                    }
+                });
+                if let Some(error) = &self.pair_error {
+                    ui.add_space(4.0);
+                    ui.colored_label(egui::Color32::from_rgb(255, 90, 90), error);
+                }
+                if !host.is_empty() {
+                    ui.add_space(4.0);
+                    ui.label(
+                        egui::RichText::new(format!("Host key {host}"))
+                            .weak()
+                            .small(),
+                    )
+                    .on_hover_text(
+                        "The code is never sent: both sides prove they know it, which also \
+                             proves this host key belongs to that machine.",
+                    );
+                }
+            });
     }
 
     /// A failure to reach another machine, with what to do about the one
@@ -1608,6 +1676,9 @@ impl PortConfigDialogState {
         self.remote_input = destination;
         self.selected_port.clear();
         self.error_message = None;
+        self.pair_offer = None;
+        self.pair_error = None;
+        self.pair_code.clear();
         self.rescan(active_ports);
     }
 
@@ -1762,11 +1833,30 @@ impl PortConfigDialogState {
         ui.separator();
         ui.add_space(8.0);
 
+        // Without ports of its own and without a daemon chosen, there is
+        // nothing to configure yet: say why instead of showing a form that
+        // cannot be used.
+        let no_daemon = !has_local_ports() && self.remote_input.trim().is_empty();
+        if no_daemon || self.pair_offer.is_some() {
+            if no_daemon {
+                ui.label(egui::RichText::new(NO_LOCAL_PORTS).weak());
+            }
+            if cancellable {
+                ui.add_space(8.0);
+                let mut cancelled = false;
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    cancelled = ui.button("Cancel").clicked();
+                });
+                if cancelled {
+                    return Some(false);
+                }
+            }
+            return None;
+        }
+
         // Port selection
         ui.label(egui::RichText::new("Serial Port / Device:").strong());
-        if !has_local_ports() && self.remote_input.trim().is_empty() {
-            ui.weak("Choose a daemon above. The ports of its machine are listed here.");
-        } else {
+        {
             ui.horizontal(|ui| {
                 if self.listing.is_some() {
                     ui.add(egui::Spinner::new());
