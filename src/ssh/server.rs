@@ -37,7 +37,7 @@ use russh::{Channel, ChannelId, ChannelMsg, MethodKind, MethodSet};
 use tokio::net::TcpListener;
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
-use super::{invite, keys, policy};
+use super::{invite, keys, pake, policy};
 use crate::ipc::IpcClient;
 
 /// The user name a client presents with a pairing token: `pair-<token>`.
@@ -72,7 +72,9 @@ pub struct Shared {
 /// The library's configuration for this server.
 fn config(host_key: russh::keys::PrivateKey) -> russh::server::Config {
     russh::server::Config {
-        methods: MethodSet::from(&[MethodKind::PublicKey][..]),
+        // Keyboard-interactive carries nothing but pairing by code (see
+        // `pake`); a password is never asked for.
+        methods: MethodSet::from(&[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..]),
         auth_rejection_time: Duration::from_secs(1),
         // OpenSSH asks with "none" first to learn the methods; answering that
         // at once costs nothing and tells nobody anything.
@@ -97,6 +99,7 @@ pub async fn serve(
     shared: Arc<Shared>,
     shutdown: impl std::future::Future<Output = ()>,
 ) -> Result<(), String> {
+    let host: Arc<str> = keys::fingerprint(host_key.public_key()).into();
     let config = Arc::new(config(host_key));
     let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
     tokio::pin!(shutdown);
@@ -125,9 +128,10 @@ pub async fn serve(
         let _ = stream.set_nodelay(true);
         let config = Arc::clone(&config);
         let shared = Arc::clone(&shared);
+        let host = Arc::clone(&host);
         tokio::spawn(async move {
             let _permit = permit;
-            connection(config, stream, peer, shared).await;
+            connection(config, stream, peer, shared, host).await;
         });
     }
 }
@@ -138,10 +142,13 @@ async fn connection(
     stream: tokio::net::TcpStream,
     peer: SocketAddr,
     shared: Arc<Shared>,
+    host: Arc<str>,
 ) {
     let logged_in = Arc::new(AtomicBool::new(false));
     let handler = Connection {
         shared,
+        host,
+        pairing: CodePairing::Idle,
         peer,
         logged_in: Arc::clone(&logged_in),
         channels: Arc::new(Semaphore::new(MAX_CHANNELS)),
@@ -188,6 +195,11 @@ async fn connection(
 /// The server's side of one connection.
 struct Connection {
     shared: Arc<Shared>,
+    /// This server's host key fingerprint, one of the identities of a
+    /// pairing by code.
+    host: Arc<str>,
+    /// Where a pairing by code on this connection stands.
+    pairing: CodePairing,
     peer: SocketAddr,
     logged_in: Arc<AtomicBool>,
     channels: Arc<Semaphore>,
@@ -196,7 +208,132 @@ struct Connection {
     opened: HashMap<ChannelId, (Channel<Msg>, OwnedSemaphorePermit)>,
 }
 
+/// A pairing by code on one connection (see [`pake`]).
+enum CodePairing {
+    /// None started.
+    Idle,
+    /// The daemon's message is out; the client's proof is awaited. The code
+    /// is held while this lasts.
+    Proving(Box<pake::Daemon>),
+    /// The client key is allowed and the daemon's proof is out.
+    Paired,
+}
+
+impl Drop for Connection {
+    fn drop(&mut self) {
+        // A try the client abandoned taught it nothing; the code stays.
+        if let CodePairing::Proving(daemon) =
+            std::mem::replace(&mut self.pairing, CodePairing::Idle)
+        {
+            pake::give_back(&self.shared.dir, &daemon.abandon());
+        }
+    }
+}
+
+/// The one prompt of the daemon's first step: the client answers with its
+/// message, its public key and its proof, each as one line.
+const PAIRING_PROMPTS: &[(std::borrow::Cow<'static, str>, bool)] = &[
+    (std::borrow::Cow::Borrowed("message"), true),
+    (std::borrow::Cow::Borrowed("key"), true),
+    (std::borrow::Cow::Borrowed("proof"), true),
+];
+
 impl Connection {
+    /// One step of a pairing by code.
+    fn pair_by_code(&mut self, response: Option<russh::server::Response<'_>>) -> Auth {
+        match (
+            std::mem::replace(&mut self.pairing, CodePairing::Idle),
+            response,
+        ) {
+            (CodePairing::Idle, None) => {
+                let Some(pending) = pake::take(&self.shared.dir) else {
+                    tracing::info!(peer = %self.peer, "refused a pairing by code: no code is pending");
+                    return Auth::reject();
+                };
+                let (daemon, message) = pake::Daemon::start(pending, &self.host);
+                self.pairing = CodePairing::Proving(Box::new(daemon));
+                Auth::Partial {
+                    name: std::borrow::Cow::Borrowed(pake::SUBMETHOD),
+                    instructions: std::borrow::Cow::Owned(crate::hex::encode(&message)),
+                    prompts: std::borrow::Cow::Borrowed(PAIRING_PROMPTS),
+                }
+            }
+            (CodePairing::Proving(daemon), Some(response)) => {
+                let answers: Vec<_> = response.take(PAIRING_PROMPTS.len() + 1).collect();
+                let parsed = match answers.as_slice() {
+                    [message, key, proof] => unhex(message)
+                        .zip(std::str::from_utf8(key).ok())
+                        .zip(unhex(proof)),
+                    _ => None,
+                };
+                let verdict = match parsed {
+                    Some(((message, key), proof)) => daemon.finish(&message, key, &proof),
+                    None => pake::Verdict::Malformed(daemon.abandon()),
+                };
+                self.judge(verdict)
+            }
+            (CodePairing::Paired, Some(_)) => {
+                self.logged_in.store(true, Ordering::Release);
+                Auth::Accept
+            }
+            (CodePairing::Proving(daemon), None) => {
+                pake::give_back(&self.shared.dir, &daemon.abandon());
+                Auth::reject()
+            }
+            _ => Auth::reject(),
+        }
+    }
+
+    /// Act on the daemon's verdict about a client's proof.
+    fn judge(&mut self, verdict: pake::Verdict) -> Auth {
+        match verdict {
+            pake::Verdict::Right {
+                client_key,
+                proof,
+                pending,
+            } => {
+                let recorded = russh::keys::PublicKey::from_openssh(&client_key)
+                    .map_err(|e| e.to_string())
+                    .and_then(|mut key| {
+                        key.set_comment(format!(
+                            "paired by code {} from {}",
+                            chrono::Local::now().format("%Y-%m-%d %H:%M"),
+                            self.peer.ip()
+                        ));
+                        keys::allow(&self.shared.dir, std::slice::from_ref(&key))
+                            .map(|_| keys::fingerprint(&key))
+                    });
+                match recorded {
+                    Ok(fingerprint) => {
+                        tracing::info!(peer = %self.peer, key = %fingerprint, "paired a new client key by code");
+                        self.pairing = CodePairing::Paired;
+                        Auth::Partial {
+                            name: std::borrow::Cow::Borrowed(pake::SUBMETHOD),
+                            instructions: std::borrow::Cow::Owned(crate::hex::encode(&proof)),
+                            prompts: std::borrow::Cow::Borrowed(&[]),
+                        }
+                    }
+                    Err(e) => {
+                        // Nothing was paired, so the code still stands.
+                        tracing::warn!(error = %e, "could not record a key paired by code");
+                        pake::give_back(&self.shared.dir, &pending);
+                        Auth::reject()
+                    }
+                }
+            }
+            pake::Verdict::Wrong(pending) => {
+                let left = pake::fail(&self.shared.dir, pending);
+                tracing::warn!(peer = %self.peer, tries_left = left, "refused a pairing: wrong code");
+                Auth::reject()
+            }
+            pake::Verdict::Malformed(pending) => {
+                pake::give_back(&self.shared.dir, &pending);
+                tracing::info!(peer = %self.peer, "refused a pairing: the answer was malformed");
+                Auth::reject()
+            }
+        }
+    }
+
     /// Whether the key is allowed, or brings a valid invitation in `user`. A
     /// key let in by an invitation is added to the allowed keys first, so the
     /// next connection needs none.
@@ -274,6 +411,18 @@ impl russh::server::Handler for Connection {
             );
             Ok(Auth::reject())
         }
+    }
+
+    async fn auth_keyboard_interactive<'a>(
+        &'a mut self,
+        user: &str,
+        submethods: &str,
+        response: Option<russh::server::Response<'a>>,
+    ) -> Result<Auth, Self::Error> {
+        if user != pake::USER || (response.is_none() && submethods != pake::SUBMETHOD) {
+            return Ok(Auth::reject());
+        }
+        Ok(self.pair_by_code(response))
     }
 
     async fn channel_open_session(
@@ -361,6 +510,13 @@ impl russh::server::Handler for Connection {
     ) -> Result<(), Self::Error> {
         session.channel_failure(channel)
     }
+}
+
+/// Bytes from a hex line of a pairing answer.
+fn unhex(line: &[u8]) -> Option<Vec<u8>> {
+    std::str::from_utf8(line)
+        .ok()
+        .and_then(|text| crate::hex::decode(text).ok())
 }
 
 /// Whether an exec request asks for the bridge: `ipc-bridge` alone, or after

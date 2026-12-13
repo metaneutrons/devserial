@@ -65,7 +65,14 @@ pub fn remote_keys(
         }
         RemoteAction::List => remote_list(&dir, &config),
         RemoteAction::Invite { host, valid } => remote_invite(&dir, host, valid, &config),
-        RemoteAction::Pair { link } => remote_pair(&link),
+        RemoteAction::Code { valid, withdraw } => remote_code(&dir, valid, withdraw, &config),
+        RemoteAction::Pair { target, code } if target.contains('#') => {
+            if code.is_some() {
+                return Err(CliError::msg("a link pairs without a code"));
+            }
+            remote_pair(&target)
+        }
+        RemoteAction::Pair { target, code } => remote_pair_by_code(&target, code),
     }
 }
 
@@ -216,6 +223,102 @@ fn remote_invite(
         eprintln!("{}", ssh_server_off_hint());
     }
     Ok(())
+}
+
+/// `devserial remote code`.
+#[cfg(feature = "ssh")]
+fn remote_code(
+    dir: &std::path::Path,
+    valid: crate::lifecycle::IdleTimeout,
+    withdraw: bool,
+    config: &crate::config::Config,
+) -> Result<(), CliError> {
+    use crate::ssh::pake;
+    if withdraw {
+        pake::withdraw(dir);
+        println!("No pairing code is pending now.");
+        return Ok(());
+    }
+    if valid.0.is_zero() || valid.0 > pake::MAX_VALIDITY {
+        return Err(CliError::msg("a code is valid for some time, at most 1h"));
+    }
+    let code = pake::create(dir, valid.0).map_err(CliError::Message)?;
+    println!("{}", pake::display(&code));
+    let name = crate::discovery::local_host_label().unwrap_or_else(|| "this machine".to_string());
+    eprintln!(
+        "Works once, for {}, {} wrong tries end it. On the other machine: pick {name} and type \
+         the code, or run devserial remote pair {name}",
+        crate::lifecycle::format_remaining(valid.0.as_secs()),
+        pake::MAX_TRIES
+    );
+    if !config.ssh_server.enabled {
+        eprintln!("{}", ssh_server_off_hint());
+    } else if !config.discovery.advertise {
+        eprintln!(
+            "This daemon does not announce itself; set `[discovery] advertise = true` so other \
+             machines find it, or name it by host there."
+        );
+    }
+    Ok(())
+}
+
+/// `devserial remote pair` with a name or host and a code.
+#[cfg(feature = "ssh")]
+fn remote_pair_by_code(name: &str, code: Option<String>) -> Result<(), CliError> {
+    let target = pairing_target(name)?;
+    let code = if let Some(code) = code {
+        code
+    } else {
+        use std::io::Write as _;
+        eprint!("Code shown on {}: ", target.describe());
+        let _ = std::io::stderr().flush();
+        let mut line = String::new();
+        std::io::stdin().read_line(&mut line)?;
+        line
+    };
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()?;
+    let options = crate::ssh::client::ClientOptions::for_user();
+    let host = runtime
+        .block_on(crate::ssh::client::pair_by_code(&target, &code, &options))
+        .map_err(CliError::Message)?;
+    println!(
+        "Paired with {} (host key {host}). Reach that daemon with --remote {}",
+        target.describe(),
+        target.spec()
+    );
+    Ok(())
+}
+
+/// The daemon a pairing by code goes to: a `devserial://` target, a host
+/// with an optional port, or the name of a daemon announced on the network.
+#[cfg(feature = "ssh")]
+fn pairing_target(name: &str) -> Result<crate::remote::RemoteTarget, CliError> {
+    use crate::ssh::link::SCHEME;
+    let spec = if name.starts_with(SCHEME) {
+        name.to_string()
+    } else if name.contains('.') || name.contains(':') {
+        format!("{SCHEME}{name}")
+    } else {
+        let found = crate::discovery::browse(crate::discovery::DEFAULT_BROWSE_WINDOW)
+            .map_err(CliError::Message)?;
+        let daemon = found
+            .into_iter()
+            .find(|found| found.own_server && found.name.eq_ignore_ascii_case(name))
+            .ok_or_else(|| {
+                CliError::msg(format!(
+                    "no daemon named {name} with its own SSH server answered on this network; \
+                     name it by host (`{name}.local`) or check `devserial discover`"
+                ))
+            })?;
+        daemon.destination()
+    };
+    let target = crate::remote::RemoteTarget::parse(&spec, None).map_err(CliError::Message)?;
+    if !target.is_builtin() {
+        return Err(CliError::msg("pairing by code needs a devserial:// daemon"));
+    }
+    Ok(target)
 }
 
 /// `devserial remote pair`.
