@@ -5,8 +5,10 @@ fn main() {
     build_identity();
     main_thread_stack();
 
-    #[cfg(target_os = "macos")]
-    {
+    // The target, not the host this script runs on: a build for iOS runs it
+    // on a Mac.
+    let os = std::env::var("CARGO_CFG_TARGET_OS").unwrap_or_default();
+    if os == "macos" {
         println!("cargo:rerun-if-changed=resources/macos.m");
         cc::Build::new()
             .file("resources/macos.m")
@@ -15,7 +17,7 @@ fn main() {
     }
 
     #[cfg(windows)]
-    {
+    if os == "windows" {
         println!("cargo:rerun-if-changed=resources/icon.ico");
         let mut res = winres::WindowsResource::new();
         res.set_icon("resources/icon.ico");
