@@ -4,6 +4,22 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.20](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.19...devserial-v0.2.20) (2026-12-13)
+
+
+### Features
+
+* **discovery:** announce the daemon over mDNS and attach windows over SSH ([#199](https://github.com/metaneutrons/devserial/issues/199)) ([0612029](https://github.com/metaneutrons/devserial/commit/06120295faa5ad44e8062fe53ac3603aa07f92f2))
+* **remote:** let the daemon run its own SSH server ([#201](https://github.com/metaneutrons/devserial/issues/201)) ([38d11f5](https://github.com/metaneutrons/devserial/commit/38d11f52ac1b5c7b29bdad07068f4c4c2fe20ec3))
+* **rest:** serve over TLS and refuse a network bind without it ([#200](https://github.com/metaneutrons/devserial/issues/200)) ([8d50863](https://github.com/metaneutrons/devserial/commit/8d50863e3c439e92d610895be4f14ea0ba2334d5))
+* show prompts as they arrive, send empty lines, interpret control codes ([#197](https://github.com/metaneutrons/devserial/issues/197)) ([5c620e0](https://github.com/metaneutrons/devserial/commit/5c620e003c55c879dba309ba5709c42e62e3bc93))
+* terminal mode per port, shown in both monitors and driven over MCP and HTTP ([#202](https://github.com/metaneutrons/devserial/issues/202)) ([52decb2](https://github.com/metaneutrons/devserial/commit/52decb26140e1205c03d8218d1b368e0c0315d2b))
+
+
+### Bug Fixes
+
+* **deps:** update serde and serde_json to unblock cargo deny ([#195](https://github.com/metaneutrons/devserial/issues/195)) ([4e8d5b3](https://github.com/metaneutrons/devserial/commit/4e8d5b3899ff9fcbcfb1a9b5b8bda5ec32dfc4a3))
+
 ## [0.2.19](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.18...devserial-v0.2.19) (2026-12-06)
 
 
