@@ -35,6 +35,16 @@ pub fn run_daemon(
     let config = Arc::clone(&startup.config);
     let endpoint = socket.unwrap_or_else(paths::default_socket_path);
     let pid_path = paths::pid_path(&endpoint);
+    #[cfg(feature = "ssh")]
+    let ssh_server = startup
+        .config
+        .ssh_server
+        .enabled
+        .then(|| (endpoint.clone(), config_path.map(Path::to_path_buf)));
+    #[cfg(not(feature = "ssh"))]
+    if startup.config.ssh_server.enabled {
+        tracing::warn!("[ssh_server] is enabled, but this build of devserial has no SSH server");
+    }
 
     startup.runtime.block_on(async move {
         let port_manager = bootstrap::port_manager(&config);
@@ -62,10 +72,20 @@ pub fn run_daemon(
         // when the daemon stops. A failure is logged and not fatal, for the
         // same reason as a failed HTTP bind: the daemon is there for its ports.
         let _announcement = config.discovery.advertise.then(|| {
-            crate::discovery::Advertisement::start(&config.discovery)
+            let own_server = (cfg!(feature = "ssh") && config.ssh_server.enabled)
+                .then_some(config.ssh_server.port);
+            crate::discovery::Advertisement::start(&config.discovery, own_server)
                 .inspect_err(|e| tracing::warn!(error = %e, "not announcing this daemon"))
                 .ok()
         });
+
+        // The SSH server runs as a child process, so a fault in the part that
+        // faces the network ends that process and not this one, which holds
+        // the ports. The task ends with the runtime, and the child with it.
+        #[cfg(feature = "ssh")]
+        if let Some((socket, config_path)) = ssh_server {
+            tokio::spawn(supervise_ssh_server(socket, config_path));
+        }
 
         let watched = engine.clone();
         let server = IpcServer::new(engine, endpoint, pid_path);
@@ -82,6 +102,79 @@ pub fn run_daemon(
         server.run(shutdown_rx).await?;
         Ok(())
     })
+}
+
+/// Keep the daemon's SSH server running: start it, and start it again when it
+/// ends, waiting longer each time it ends quickly.
+#[cfg(feature = "ssh")]
+async fn supervise_ssh_server(socket: PathBuf, config_path: Option<PathBuf>) {
+    const FIRST_WAIT: Duration = Duration::from_secs(1);
+    const LONGEST_WAIT: Duration = Duration::from_mins(1);
+    let mut wait = FIRST_WAIT;
+    loop {
+        let started = std::time::Instant::now();
+        match std::env::current_exe() {
+            Ok(exe) => {
+                let mut command = tokio::process::Command::new(exe);
+                command.arg("ssh-server").arg("--socket").arg(&socket);
+                if let Some(config) = &config_path {
+                    command.arg("--config").arg(config);
+                }
+                // The child's stdin is a pipe this process keeps open: when
+                // the daemon ends in any way, kill -9 included, the system
+                // closes it and the child sees end of input and stops. It
+                // never outlives the daemon to hold the port for the next one.
+                command
+                    .stdin(std::process::Stdio::piped())
+                    .stdout(std::process::Stdio::null())
+                    .kill_on_drop(true);
+                // A daemon started in the background has no console, and a
+                // console program started from it would get a window of its
+                // own, which closing would end.
+                #[cfg(windows)]
+                {
+                    const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+                    command.creation_flags(CREATE_NO_WINDOW);
+                }
+                match command.spawn() {
+                    Ok(mut child) => {
+                        let _lifeline = child.stdin.take();
+                        match child.wait().await {
+                            Ok(status) => tracing::warn!(%status, "the SSH server ended"),
+                            Err(e) => tracing::warn!(error = %e, "lost track of the SSH server"),
+                        }
+                    }
+                    Err(e) => tracing::warn!(error = %e, "cannot start the SSH server"),
+                }
+            }
+            Err(e) => tracing::warn!(error = %e, "cannot locate the devserial binary"),
+        }
+        if started.elapsed() > LONGEST_WAIT {
+            wait = FIRST_WAIT;
+        }
+        tokio::time::sleep(wait).await;
+        wait = (wait * 2).min(LONGEST_WAIT);
+    }
+}
+
+/// Run the daemon's SSH server: the hidden `ssh-server` command, which the
+/// daemon starts as its child.
+///
+/// # Errors
+/// Returns an error when the configuration or the runtime cannot be set up,
+/// or the server cannot start.
+#[cfg(feature = "ssh")]
+pub fn run_ssh_server(socket: Option<PathBuf>, config_path: Option<&Path>) -> Result<(), CliError> {
+    let startup = bootstrap::start(config_path, "ssh-server")?;
+    let endpoint = socket.unwrap_or_else(paths::default_socket_path);
+    let config = Arc::clone(&startup.config);
+    let ended = startup
+        .runtime
+        .block_on(crate::ssh::server::run(endpoint, &config));
+    // Reading stdin occupies a blocking thread that a plain drop of the
+    // runtime would wait for, which is forever while the daemon still runs.
+    startup.runtime.shutdown_background();
+    ended.map_err(CliError::Message)
 }
 
 /// Stop the daemon once it has been idle for its idle period (#114).

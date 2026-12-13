@@ -11,6 +11,14 @@
 //! does the authentication and the encryption, and its connection sharing
 //! keeps a request at a few milliseconds once the first one has logged in.
 //!
+//! A machine without an SSH server of its own (typically Windows) can run one
+//! inside the daemon instead (`[ssh_server]`, see [`crate::ssh`]). Such a
+//! target is written `devserial://host[:port]` and reached by devserial's own
+//! SSH client, with devserial's own keys and `known_hosts`. The choice is the
+//! user's, per target: there is no fallback from one to the other, since a
+//! fallback that kicks in when port 22 does not answer would let anybody who
+//! can block that port choose which keys get checked.
+//!
 //! A client in this mode never starts a daemon on its own machine. A broken
 //! connection is an error that names the host, not a quiet switch to the local
 //! ports, which would send commands meant for one device to another.
@@ -43,10 +51,18 @@ pub struct RemoteTarget {
     /// Refuse a host whose key is not already known, whatever the user's
     /// `~/.ssh/config` says. Set for a target found through discovery.
     strict_host_keys: bool,
+    /// Reached through the daemon's own SSH server (`devserial://`) rather
+    /// than through the `ssh` of this machine.
+    builtin: bool,
+    /// What a `devserial://` link said to trust the first time. Used once,
+    /// never part of [`Self::spec`].
+    pairing: Option<crate::ssh::link::Pairing>,
 }
 
 impl RemoteTarget {
-    /// Parse a destination: `host`, `user@host`, or `ssh://[user@]host[:port]`.
+    /// Parse a destination: `host`, `user@host`, `ssh://[user@]host[:port]`,
+    /// or `devserial://host[:port]` for a daemon's own SSH server, optionally
+    /// followed by the `#fp=…&pair=…` of a link from `devserial remote invite`.
     ///
     /// A plain destination is handed to `ssh` as it stands, so a `Host` alias
     /// from `~/.ssh/config` works. `program` is the devserial binary on the
@@ -57,6 +73,9 @@ impl RemoteTarget {
     /// a number, or one that would be read by `ssh` as an option.
     pub fn parse(spec: &str, program: Option<String>) -> Result<Self, String> {
         let spec = spec.trim();
+        if let Some(rest) = spec.strip_prefix(crate::ssh::link::SCHEME) {
+            return Self::parse_builtin(spec, rest);
+        }
         let (destination, port) = match spec.strip_prefix("ssh://") {
             Some(rest) => {
                 let rest = rest.trim_end_matches('/');
@@ -107,7 +126,91 @@ impl RemoteTarget {
             port,
             program,
             strict_host_keys: false,
+            builtin: false,
+            pairing: None,
         })
+    }
+
+    /// The part of [`Self::parse`] after `devserial://`.
+    fn parse_builtin(spec: &str, rest: &str) -> Result<Self, String> {
+        let (address, fragment) = match rest.split_once('#') {
+            Some((address, fragment)) => (address, Some(fragment)),
+            None => (rest, None),
+        };
+        let address = address.trim_end_matches('/');
+        if address.contains('@') {
+            return Err(format!(
+                "{spec}: a devserial:// target takes no user name; the key decides who connects"
+            ));
+        }
+        let (host, port) = match address.strip_prefix('[') {
+            Some(bracketed) => {
+                let (host, after) = bracketed
+                    .split_once(']')
+                    .ok_or_else(|| format!("unclosed `[` in {spec}"))?;
+                if after.is_empty() {
+                    (host, None)
+                } else {
+                    let port = after
+                        .strip_prefix(':')
+                        .ok_or_else(|| format!("`{after}` after `]` in {spec} is not a port"))?;
+                    (host, Some(port))
+                }
+            }
+            // An IPv6 address has to be in brackets, or its last group would
+            // be taken for the port.
+            None if address.matches(':').count() > 1 => {
+                return Err(format!(
+                    "{spec}: write an IPv6 address in brackets, as devserial://[{address}]:port"
+                ));
+            }
+            None => match address.rsplit_once(':') {
+                Some((host, port)) => (host, Some(port)),
+                None => (address, None),
+            },
+        };
+        let port = port
+            .map(|p| {
+                p.parse::<u16>()
+                    .ok()
+                    .filter(|p| *p != 0)
+                    .ok_or_else(|| format!("`{p}` in {spec} is not a port number"))
+            })
+            .transpose()?
+            .unwrap_or(crate::config::DEFAULT_SSH_SERVER_PORT);
+        if host.is_empty() {
+            return Err("the remote destination is empty".to_string());
+        }
+        if host.starts_with('-') {
+            return Err(format!("`{host}` is not a host name"));
+        }
+        let pairing = fragment.map(crate::ssh::link::parse_fragment).transpose()?;
+        Ok(Self {
+            destination: host.to_string(),
+            port: Some(port),
+            program: "devserial".to_string(),
+            strict_host_keys: true,
+            builtin: true,
+            pairing,
+        })
+    }
+
+    /// Whether the target is a daemon's own SSH server.
+    #[must_use]
+    pub const fn is_builtin(&self) -> bool {
+        self.builtin
+    }
+
+    /// The port given, if any. Always set for a `devserial://` target.
+    #[must_use]
+    pub const fn port(&self) -> Option<u16> {
+        self.port
+    }
+
+    /// What a link said to trust the first time.
+    #[must_use]
+    pub const fn pairing(&self) -> Option<&crate::ssh::link::Pairing> {
+        self.pairing.as_ref()
     }
 
     /// Only connect to a host whose key `ssh` already knows.
@@ -134,6 +237,18 @@ impl RemoteTarget {
     /// The destination in the form [`Self::parse`] reads back.
     #[must_use]
     pub fn spec(&self) -> String {
+        if self.builtin {
+            let host = if self.destination.contains(':') {
+                format!("[{}]", self.destination)
+            } else {
+                self.destination.clone()
+            };
+            return format!(
+                "{}{host}:{}",
+                crate::ssh::link::SCHEME,
+                self.port.unwrap_or(crate::config::DEFAULT_SSH_SERVER_PORT)
+            );
+        }
         self.port.map_or_else(
             || self.destination.clone(),
             |port| {
@@ -163,9 +278,17 @@ impl RemoteTarget {
         Self::parse(&spec, program).map(Some)
     }
 
-    /// How the target appears in messages: `ssh host`.
+    /// How the target appears in messages: `ssh host`, or `devserial
+    /// host:port` for a daemon's own SSH server.
     #[must_use]
     pub fn describe(&self) -> String {
+        if self.builtin {
+            return format!(
+                "devserial {}:{}",
+                self.destination,
+                self.port.unwrap_or(crate::config::DEFAULT_SSH_SERVER_PORT)
+            );
+        }
         self.port.map_or_else(
             || format!("ssh {}", self.destination),
             |port| format!("ssh {}:{port}", self.destination),
@@ -215,6 +338,12 @@ impl RemoteTarget {
     /// or the remote program fails before answering, or the answer is too
     /// large. The reason carries what `ssh` or the bridge wrote to stderr.
     pub async fn exchange(&self, request: &RpcRequest) -> Result<Vec<u8>, String> {
+        if self.builtin {
+            #[cfg(feature = "ssh")]
+            return self.exchange_builtin(request).await;
+            #[cfg(not(feature = "ssh"))]
+            return Err(self.no_builtin_client());
+        }
         let mut child = self
             .command()
             .spawn()
@@ -262,6 +391,22 @@ impl RemoteTarget {
         };
         Err(format!("no answer from {}: {reason}", self.describe()))
     }
+
+    #[cfg(feature = "ssh")]
+    async fn exchange_builtin(&self, request: &RpcRequest) -> Result<Vec<u8>, String> {
+        let mut line = serde_json::to_vec(request).map_err(|e| e.to_string())?;
+        line.push(b'\n');
+        crate::ssh::client::exchange(self, &line).await
+    }
+
+    #[cfg(not(feature = "ssh"))]
+    fn no_builtin_client(&self) -> String {
+        format!(
+            "{} needs the built-in SSH client, and this build of devserial has none \
+             (feature `ssh`)",
+            self.describe()
+        )
+    }
 }
 
 /// Requests that go to whatever daemon is running and never start one.
@@ -294,31 +439,59 @@ pub async fn run_bridge(client: crate::ipc::IpcClient) -> Result<(), String> {
     if line.is_empty() {
         return Err("no request on stdin".to_string());
     }
-    let request: RpcRequest =
-        serde_json::from_slice(line.trim_ascii()).map_err(|e| format!("malformed request: {e}"))?;
-
-    // The bridge waits as long as the caller does: a flash or a long
-    // `wait_ms` read would otherwise end at the default 30 seconds here
-    // while the client on the other machine is still prepared to wait.
-    let client = client.with_timeout(crate::engine::remote_timeout(&request.payload));
-    let outcome = if starts_no_daemon(&request.payload) {
-        client.send(request.payload).await
-    } else {
-        client.send_starting(request.payload).await
-    };
-    let response = RpcResponse {
-        id: request.id,
-        result: outcome.map_err(|e| e.to_string()),
-    };
-
-    let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
-    out.push(b'\n');
+    let out = answer(&client, &line, true).await?;
     let mut stdout = tokio::io::stdout();
     stdout
         .write_all(&out)
         .await
         .map_err(|e| format!("cannot write the answer: {e}"))?;
     stdout.flush().await.map_err(|e| e.to_string())
+}
+
+/// Answer one request line with this machine's daemon: the response line,
+/// ending in a newline.
+///
+/// `start_daemon` is whether a request may start a daemon that is not
+/// running. The `ipc-bridge` command may, the way a CLI command on that
+/// machine would. The daemon's own SSH server does not: it is the daemon's
+/// child, and a daemon it brought back after a stop would be one nobody asked
+/// for.
+///
+/// # Errors
+/// Returns a reason when the line is not a request or the answer cannot be
+/// encoded. A request the daemon refuses is an answer, not an error.
+pub async fn answer(
+    client: &crate::ipc::IpcClient,
+    line: &[u8],
+    start_daemon: bool,
+) -> Result<Vec<u8>, String> {
+    let request: RpcRequest =
+        serde_json::from_slice(line.trim_ascii()).map_err(|e| format!("malformed request: {e}"))?;
+
+    // The bridge waits as long as the caller does: a flash or a long
+    // `wait_ms` read would otherwise end at the default 30 seconds here
+    // while the client on the other machine is still prepared to wait.
+    let client = client
+        .clone()
+        .with_timeout(crate::engine::remote_timeout(&request.payload));
+    let outcome = if start_daemon && !starts_no_daemon(&request.payload) {
+        client.send_starting(request.payload).await
+    } else {
+        client.send(request.payload).await
+    };
+    let response = RpcResponse {
+        id: request.id,
+        result: outcome.map_err(|e| e.to_string()),
+    };
+    let mut out = serde_json::to_vec(&response).map_err(|e| e.to_string())?;
+    out.push(b'\n');
+    Ok(out)
+}
+
+/// The largest request or answer line passed through, for the SSH server.
+#[must_use]
+pub const fn max_frame_bytes() -> usize {
+    MAX_FRAME_BYTES
 }
 
 #[cfg(test)]
@@ -397,6 +570,45 @@ mod tests {
             .expect("the option is passed");
         // Before the destination, where ssh reads options.
         assert!(at < args.iter().position(|a| a == "--").expect("separator"));
+    }
+
+    #[test]
+    fn a_devserial_target_names_the_daemons_own_server() {
+        let t = RemoteTarget::parse("devserial://bench.local", None).expect("parse");
+        assert!(t.is_builtin());
+        assert_eq!(t.port(), Some(crate::config::DEFAULT_SSH_SERVER_PORT));
+        assert_eq!(t.describe(), "devserial bench.local:2222");
+        assert!(t.pairing().is_none());
+
+        let t = RemoteTarget::parse("devserial://[fe80::1]:2200/", None).expect("parse");
+        assert_eq!((t.destination(), t.port()), ("fe80::1", Some(2200)));
+        assert_eq!(RemoteTarget::parse(&t.spec(), None).expect("reparse"), t);
+
+        assert!(RemoteTarget::parse("devserial://root@bench", None).is_err());
+        assert!(RemoteTarget::parse("devserial://bench:0", None).is_err());
+        assert!(RemoteTarget::parse("devserial://", None).is_err());
+
+        // Unbracketed, the last group of an IPv6 address would be the port.
+        assert!(RemoteTarget::parse("devserial://fe80::1", None).is_err());
+        assert!(RemoteTarget::parse("devserial://::1", None).is_err());
+        assert!(RemoteTarget::parse("devserial://[::1]x", None).is_err());
+        let t = RemoteTarget::parse("devserial://[::1]", None).expect("parse");
+        assert_eq!((t.destination(), t.port()), ("::1", Some(2222)));
+    }
+
+    #[test]
+    fn a_link_pairs_once_and_is_not_kept_in_the_spec() {
+        let fp = "SHA256:47DEQpj8HBSa+/TImW+5JCeuQeRkm5NMpJWZG3hSuFU";
+        let token = "5a".repeat(16);
+        let token = token.as_str();
+        let link = crate::ssh::link::link("bench", 2222, fp, Some(token));
+        let t = RemoteTarget::parse(&link, None).expect("parse");
+        let pairing = t.pairing().expect("pairing");
+        assert_eq!(pairing.fingerprint, fp);
+        assert_eq!(pairing.token.as_deref(), Some(token));
+        assert_eq!(t.spec(), "devserial://bench:2222");
+        assert!(!t.spec().contains(token));
+        assert!(RemoteTarget::parse("devserial://bench#fp=SHA256:x", None).is_err());
     }
 
     #[test]

@@ -448,6 +448,10 @@ pub fn spawn_monitor(
 /// # Errors
 /// Returns an error if the database cannot be opened or the window fails.
 pub fn run_monitor(port_name: &str, db_path: &Path, port_info: &str) -> Result<(), String> {
+    // A person is in front of the window, so a keychain dialog can be
+    // answered: the window may read a devserial key kept there.
+    #[cfg(feature = "ssh")]
+    crate::ssh::keys::set_interactive();
     let request = OpenPortRequest {
         port_name: port_name.to_string(),
         db_path: db_path.to_path_buf(),
@@ -509,6 +513,8 @@ pub fn run_monitor_with_state(
     state: PortMonitorState,
     target: crate::standalone::DaemonTarget,
 ) -> Result<(), String> {
+    #[cfg(feature = "ssh")]
+    crate::ssh::keys::set_interactive();
     run_monitor_inner(state, target)
 }
 
@@ -739,6 +745,10 @@ fn start_socket_server(
 /// # Errors
 /// Returns an error if the window cannot be initialized.
 pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), String> {
+    // A person is in front of the window, so a keychain dialog can be
+    // answered: the window may read a devserial key kept there.
+    #[cfg(feature = "ssh")]
+    crate::ssh::keys::set_interactive();
     init_platform_app();
 
     let ctx_holder: Arc<std::sync::Mutex<Option<egui::Context>>> =
@@ -1400,11 +1410,13 @@ impl PortConfigDialogState {
     /// cause this window brings about itself.
     #[must_use]
     pub fn explain_failure(&self, error: &str) -> String {
+        // A devserial:// target explains its own host key failures; this is
+        // about the machine's ssh.
         let strict = self
             .target()
             .ok()
             .and_then(|target| target.remote)
-            .is_some_and(|_| self.discovered_destination.is_some());
+            .is_some_and(|remote| !remote.is_builtin() && self.discovered_destination.is_some());
         if strict && error.to_ascii_lowercase().contains("host key") {
             format!(
                 "{error}\n\nA daemon found on the network is only reached if ssh already knows \
@@ -1444,7 +1456,9 @@ impl PortConfigDialogState {
                 )
                 .on_hover_text(
                     "Empty for the daemon on this machine. Otherwise an SSH destination: host, \
-                     user@host or ssh://user@host:port, as with --remote.",
+                     user@host or ssh://user@host:port, as with --remote. A daemon with its own \
+                     SSH server is devserial://host; paste the link from `devserial remote \
+                     invite` there once to pair.",
                 );
             response.context_menu(|ui| {
                 text_edit_context_menu(ui, &mut self.remote_input);

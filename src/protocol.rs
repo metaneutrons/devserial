@@ -377,6 +377,11 @@ pub enum LeaseKind {
     Mcp,
     /// `devserial read --follow`.
     Follow,
+    /// The daemon's own SSH server (`[ssh_server]`), which holds it for as
+    /// long as it listens: a daemon that stopped through idleness would take
+    /// the only way in from another machine with it.
+    #[serde(rename = "ssh-server")]
+    SshServer,
 }
 
 impl fmt::Display for LeaseKind {
@@ -386,6 +391,7 @@ impl fmt::Display for LeaseKind {
             Self::Tui => "TUI",
             Self::Mcp => "MCP",
             Self::Follow => "read --follow",
+            Self::SshServer => "SSH server",
         })
     }
 }
@@ -417,6 +423,7 @@ impl fmt::Display for IdleSource {
 
 /// When the daemon would stop by itself, and what holds it.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(from = "LifecycleWire", into = "LifecycleWire")]
 pub struct LifecycleState {
     /// The idle period in seconds; `0` means never.
     pub idle_seconds: u64,
@@ -427,6 +434,55 @@ pub struct LifecycleState {
     pub stops_in_seconds: Option<u64>,
     /// The kinds of long-lived client attached, one entry per lease.
     pub leases: Vec<LeaseKind>,
+}
+
+/// [`LifecycleState`] as it is sent. A devserial from before the SSH server
+/// fails to read a lease kind it does not know, so the SSH server's leases
+/// travel in a field of their own, which such a client ignores, and are put
+/// back into `leases` on arrival.
+#[derive(Serialize, Deserialize)]
+struct LifecycleWire {
+    idle_seconds: u64,
+    source: IdleSource,
+    stops_in_seconds: Option<u64>,
+    leases: Vec<LeaseKind>,
+    #[serde(default, skip_serializing_if = "is_zero")]
+    ssh_server_leases: u32,
+}
+
+#[allow(clippy::trivially_copy_pass_by_ref)] // serde passes a reference
+const fn is_zero(count: &u32) -> bool {
+    *count == 0
+}
+
+impl From<LifecycleState> for LifecycleWire {
+    fn from(state: LifecycleState) -> Self {
+        let (ssh, leases): (Vec<_>, Vec<_>) = state
+            .leases
+            .into_iter()
+            .partition(|kind| *kind == LeaseKind::SshServer);
+        Self {
+            idle_seconds: state.idle_seconds,
+            source: state.source,
+            stops_in_seconds: state.stops_in_seconds,
+            leases,
+            ssh_server_leases: u32::try_from(ssh.len()).unwrap_or(u32::MAX),
+        }
+    }
+}
+
+impl From<LifecycleWire> for LifecycleState {
+    fn from(wire: LifecycleWire) -> Self {
+        let mut leases = wire.leases;
+        leases.extend((0..wire.ssh_server_leases).map(|_| LeaseKind::SshServer));
+        leases.sort();
+        Self {
+            idle_seconds: wire.idle_seconds,
+            source: wire.source,
+            stops_in_seconds: wire.stops_in_seconds,
+            leases,
+        }
+    }
 }
 
 /// Request payloads supported by the devserial engine.
@@ -797,6 +853,29 @@ pub enum ResponsePayload {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_client_reads_a_lifecycle_held_by_the_ssh_server() {
+        let state = LifecycleState {
+            idle_seconds: 900,
+            source: IdleSource::Default,
+            stops_in_seconds: None,
+            leases: vec![LeaseKind::Gui, LeaseKind::SshServer],
+        };
+        let wire = serde_json::to_value(&state).expect("encode");
+        // Only kinds every release knows are in the list an older one reads.
+        assert_eq!(wire["leases"], serde_json::json!(["gui"]));
+        assert_eq!(wire["ssh_server_leases"], 1);
+        let back: LifecycleState = serde_json::from_value(wire).expect("decode");
+        assert_eq!(back, state);
+
+        let plain = LifecycleState {
+            leases: vec![LeaseKind::Mcp],
+            ..state
+        };
+        let wire = serde_json::to_value(&plain).expect("encode");
+        assert!(wire.get("ssh_server_leases").is_none());
+    }
 
     #[cfg(feature = "esp")]
     #[test]

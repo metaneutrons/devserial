@@ -405,6 +405,7 @@ Every command talks to the background daemon and starts it if it is not running.
 | `mcp` | Run as an MCP server |
 | `skill` | Show, install or remove the agent skill for AI tools |
 | `discover` | List the daemons other machines announce on the network; needs no daemon here |
+| `remote` | Keys of the daemon's own SSH server: `invite` and `pair` a machine, `allow`, `revoke` and `list` keys, print this machine's `key` |
 | `about` | Version, author, license, repository |
 
 Global options include `--socket` for the IPC endpoint, `--config` for a configuration file, `--remote` for the daemon of another machine (see "A device on another machine"), and `--color auto|always|never` (or `--no-color`) for human-readable output. `auto` is the default: colors appear on a terminal, not in a pipe. `NO_COLOR` also disables automatic coloring; explicit `--color always` overrides it. The GUI's Color checkbox and the TUI's `F8` key save a shared display preference. A command-line color override locks the interactive switch for that process.
@@ -890,6 +891,113 @@ local port:
 - Settings saved from the window or the terminal go to this machine's file,
   which the other daemon never reads, so saving is not offered there.
 
+### A machine without an SSH server
+
+`--remote host` needs an SSH server on the other machine, which Windows does
+not have unless it is set up. For such a machine the daemon can run its own,
+which serves devserial requests and nothing else. It is off unless the
+daemon's configuration asks for it:
+
+```toml
+[ssh_server]
+enabled = true
+bind = "0.0.0.0"   # the address to listen on
+port = 2222
+```
+
+After a restart of the daemon, the two machines get to know each other in one
+step. On the machine with the devices:
+
+```bash
+devserial remote invite                       # prints a link, valid for 10 minutes
+devserial remote invite --host 192.0.2.7 --valid 30m
+```
+
+On the other machine, with the link it printed:
+
+```bash
+devserial remote pair 'devserial://bench.local:2222#fp=SHA256:…&pair=…'
+devserial --remote devserial://bench.local list
+```
+
+From then on `--remote devserial://bench.local`, the window's *Daemon*
+field and `DEVSERIAL_REMOTE` all reach that daemon. The window also takes the
+link itself, pasted into the *Daemon* field. A key that is already set up
+needs no invitation; allow it on the machine with the devices and pair with
+the link without a token that `remote list` prints, which names only the host
+key:
+
+```bash
+devserial remote key                          # on the client: this machine's devserial key
+devserial remote allow ~/.ssh/id_ed25519.pub  # on the daemon: a key, a .pub file, or -
+devserial remote list                         # host key, server state, allowed keys
+devserial remote revoke SHA256:…
+```
+
+It is still SSH, with host keys and public keys, and devserial keeps its own
+records of both: the client's in its own `known_hosts`, the daemon's in its
+own list of allowed keys, both below the data directory in `ssh/`. A user's
+`~/.ssh` is only read, never changed. The client offers, in this order, its
+devserial key, the keys of a running SSH agent (`SSH_AUTH_SOCK`, on Windows
+the OpenSSH agent or Pageant) and the unencrypted Ed25519 and ECDSA keys in
+`~/.ssh`. RSA keys are not accepted.
+
+A machine has one devserial key, whichever surface uses it: a key paired from
+the window is the key the CLI and the MCP server present. It is created on
+first use, as an owner-only file below the data directory (as OpenSSH keeps
+`~/.ssh/id_ed25519`), and in the Credential Manager on Windows. On macOS it
+can live in the login keychain instead:
+
+- **The key file wins.** Where it exists, it is the key, and the keychain is
+  not consulted. A file beside it (`client_ed25519_key.in-store.pub`) says
+  when the key is in the keychain instead, and carries its public half.
+- **The window reads the keychain** when the key lives there. macOS ties a
+  keychain item to the build that made it and may ask once per build; in the
+  window somebody is there to answer.
+- **The CLI, the MCP server and the HTTP interface** read the keychain only
+  with `DEVSERIAL_SSH_KEYCHAIN=1`. Without it they stop with a message rather
+  than wait on a dialog nobody answers, and never make a second key.
+- **A new key** goes to the keychain only with `DEVSERIAL_SSH_KEYCHAIN=1`.
+  `DEVSERIAL_SSH_KEYCHAIN=1 devserial remote key --to-file` moves a key from
+  the keychain into the file, after which every surface reads it without the
+  keychain and without pairing again.
+
+The two ways are chosen per target and never stand in for each other:
+`--remote host` is the machine's `ssh`, `--remote devserial://host` the
+daemon's own server. A fallback from one to the other on a failed connection
+would let anybody who can block a port decide which keys get checked.
+
+#### Security of the daemon's SSH server
+
+- **Who gets in.** Only keys on the daemon's list, proven by a signature.
+  There are no passwords, no shell, no port forwarding and no file transfer:
+  a connection can send devserial requests and nothing else. A stock client
+  can do exactly that, `ssh -p 2222 host devserial ipc-bridge`.
+- **Which files a request reaches.** A key here is for the devices, not for
+  the machine's files. A request that names a file (firmware to flash, a
+  file to send, an export, a flash backup) names a plain file in
+  `<data_dir>/ssh-files` on the daemon's machine; an absolute path or one
+  with a separator is refused. Put firmware there to flash it this way.
+  Starting or stopping the HTTP interface is refused as well, since it would
+  open or close another way in, and so are stopping the daemon and changing
+  its idle period, since the SSH server would stop with it. Ports are opened
+  by name as on the machine itself.
+- **How a machine is trusted.** The client refuses a daemon whose host key it
+  has not recorded, unless the key matches the fingerprint in a link. There
+  is no accepting a key on first sight. A changed host key is refused with
+  the line of `known_hosts` to remove if the machine was set up again.
+- **The invitation.** The token in a link is 128 random bits, works once and
+  expires (10 minutes unless `--valid` says otherwise). The daemon stores
+  only its SHA-256. A link is as good as a key while it is valid, so it goes
+  to the other machine the way a password would, not into a chat channel.
+- **The process.** The server runs as a child process of the daemon, so a
+  fault in the part that faces the network ends that process, which the
+  daemon starts again, and not the one that holds the ports. It holds the
+  daemon while it listens (`SSH server` in `daemon --status`) and ends when
+  the daemon does.
+- **What it does not do.** Expose the server to the internet: it is meant for
+  a local network, like the daemon itself.
+
 ### Finding daemons on the network
 
 A daemon can announce itself over mDNS (DNS-SD service `_devserial._tcp`), so
@@ -910,7 +1018,9 @@ devserial discover --json --wait 5
 
 The announcement is a hint and nothing else. It opens no listener: a client
 that finds a daemon connects to it the way `--remote` always does, over SSH,
-and an entry from the list is the same as typing its host name. mDNS stays
+and an entry from the list is the same as typing its host name. A daemon that
+runs its own SSH server announces that one, and is listed as
+`devserial://host:port`. mDNS stays
 within one network segment and does not cross a router or a VLAN unless a
 reflector (an mDNS repeater on the router) forwards it. A daemon that does not
 appear is reached by typing its host into the *Daemon* field or passing it to
@@ -919,7 +1029,7 @@ appear is reached by typing its host into the *Daemon* field or passing it to
 #### Security of discovery
 
 - **What is announced.** The instance name, the devserial version and that the
-  daemon is reached over SSH, together with the host name and addresses that
+  daemon is reached over SSH (the machine's, or the daemon's own), together with the host name and addresses that
   mDNS always carries. Never a port, a device, a serial number or a path:
   those are what an observer on the network would most want to know, and a
   client learns them only after it has logged in.
@@ -1086,6 +1196,13 @@ name = ""
 # Port of this machine's SSH server, which is what a client connects to.
 ssh_port = 22
 
+[ssh_server]
+# The daemon's own SSH server, for a machine without one. Off unless set.
+# See "A machine without an SSH server".
+enabled = false
+bind = "0.0.0.0"
+port = 2222
+
 [ports."/dev/ttyUSB0"]
 baudrate = 115200
 data_bits = 8              # 5, 6, 7 or 8
@@ -1123,6 +1240,7 @@ Three environment variables override the defaults without a configuration file. 
 | `DEVSERIAL_SOCKET` | the IPC endpoint |
 | `DEVSERIAL_CONFIG` | the configuration file |
 | `DEVSERIAL_NO_VERSION_WARNING` | set to `1` to silence the warning about a daemon of another build |
+| `DEVSERIAL_SSH_KEYCHAIN` | set to `1` on macOS to let the CLI, the MCP server and the HTTP interface read the devserial key from the login keychain, and to create a new one there |
 
 ---
 
@@ -1137,6 +1255,8 @@ Three environment variables override the defaults without a configuration file. 
 | IPC endpoint, Linux | `$XDG_RUNTIME_DIR/devserial/devserial.sock`, otherwise under `~/.local/state` |
 | IPC endpoint, Windows | `\\.\pipe\devserial` |
 | Window socket, so a second invocation opens a window in the running instance | `gui.sock` beside the IPC endpoint, `\\.\pipe\devserial-gui` on Windows |
+| SSH state: host key, allowed keys, pending invitations, `known_hosts`, the client key (except on Windows) | `<data_dir>/ssh/` |
+| Files that requests through the daemon's SSH server may name | `<data_dir>/ssh-files/` |
 
 The databases are ordinary SQLite files in WAL mode. Nothing stops you from querying them directly while devserial is running.
 
@@ -1181,8 +1301,9 @@ devserial daemon
 | `esp` | yes | Flashing, chip info and flash erase with the `espflash` library |
 | `monitor` | no | The desktop GUI (`egui` and `eframe`) |
 | `rest` | no | The HTTP interface (`axum` and `tower-http`) |
+| `ssh` | no | The daemon's own SSH server and the client for `devserial://` targets (`russh`) |
 | `tui` | no | The terminal monitor (`ratatui` and `crossterm`) |
-| `full` | no | `esp`, `monitor`, `rest` and `tui` together: everything a release carries |
+| `full` | no | `esp`, `monitor`, `rest`, `ssh` and `tui` together: everything a release carries |
 | `testutil` | no | Mock serial ports and generators, for tests |
 
 Released binaries are built with `--no-default-features --features full`, which is everything above except `testutil`. That used to be `--all-features`, which swept the test scaffolding into an artefact that carries a Developer ID signature; the switch keeps it out. Building with fewer features removes the corresponding subcommands and MCP tools; the crate compiles and passes its tests with any combination, including `--no-default-features`.

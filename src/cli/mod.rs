@@ -512,12 +512,30 @@ pub enum Command {
         json: bool,
     },
 
+    /// Keys of the daemon's own SSH server, for machines without one
+    ///
+    /// On the machine with the devices, set `[ssh_server] enabled = true` and
+    /// run `devserial remote invite`. On the other machine, `devserial remote
+    /// pair <link>` makes the two know each other; from then on
+    /// `--remote devserial://host` reaches that daemon. A key that is already
+    /// set up can be allowed with `devserial remote allow` instead.
+    #[cfg(feature = "ssh")]
+    Remote {
+        #[command(subcommand)]
+        action: RemoteAction,
+    },
+
     /// Display version, author, license and repository info
     About,
 
     /// Internal: answer one request from `--remote` on another machine
     #[command(hide = true)]
     IpcBridge,
+
+    /// Internal: the daemon's own SSH server, started by the daemon
+    #[cfg(feature = "ssh")]
+    #[command(hide = true)]
+    SshServer,
 
     /// Internal: monitor subprocess (used by the MCP tool `serial_monitor_open`)
     #[command(hide = true)]
@@ -529,6 +547,53 @@ pub enum Command {
         db: String,
         #[arg(long, default_value = "")]
         info: String,
+    },
+}
+
+/// What `devserial remote` does.
+#[cfg(feature = "ssh")]
+#[derive(Subcommand, Debug, Clone)]
+pub enum RemoteAction {
+    /// Print this machine's devserial key, to allow it on another machine
+    Key {
+        /// Move a key kept in the login keychain into the key file, where
+        /// every surface reads it without the keychain (needs
+        /// `DEVSERIAL_SSH_KEYCHAIN=1`)
+        #[arg(long)]
+        to_file: bool,
+    },
+
+    /// Allow a key on this machine's SSH server
+    Allow {
+        /// The public key, a file with one per line (a `.pub` file), or `-`
+        /// to read them from standard input
+        key: String,
+    },
+
+    /// Remove an allowed key
+    Revoke {
+        /// The key's fingerprint (`SHA256:…`) or the key itself
+        key: String,
+    },
+
+    /// Show this machine's host key, its SSH server and the allowed keys
+    List,
+
+    /// Print a link that pairs one other machine with this daemon
+    Invite {
+        /// Host name or address the other machine reaches this one by
+        /// (default: this machine's name with `.local`)
+        #[arg(long)]
+        host: Option<String>,
+        /// How long the link works (90s, 15m, 2h)
+        #[arg(long, value_name = "DURATION", default_value = "10m")]
+        valid: crate::lifecycle::IdleTimeout,
+    },
+
+    /// Use a link from `devserial remote invite` once, to know that daemon
+    Pair {
+        /// The `devserial://…#fp=…&pair=…` link
+        link: String,
     },
 }
 
@@ -588,6 +653,8 @@ const fn local_only(command: Option<&Command>) -> Option<&'static str> {
         } else {
             "running a daemon"
         }),
+        #[cfg(feature = "ssh")]
+        Some(Command::Remote { .. }) => Some("`remote`"),
         _ => None,
     }
 }
@@ -626,6 +693,18 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
     // The far end of `--remote` always uses the daemon of its own machine.
     if matches!(cli.command, Some(Command::IpcBridge)) {
         return handlers::ipc_bridge(cli.socket, config_path);
+    }
+    #[cfg(feature = "ssh")]
+    if matches!(cli.command, Some(Command::SshServer)) {
+        return daemon::run_ssh_server(cli.socket, config_path.as_deref());
+    }
+    // `remote` manages this machine's keys and pairs it, whatever daemon
+    // DEVSERIAL_REMOTE points at; an explicit --remote is still refused below.
+    #[cfg(feature = "ssh")]
+    if cli.remote.is_none()
+        && let Some(Command::Remote { action }) = cli.command
+    {
+        return handlers::remote_keys(action, config_path.as_deref());
     }
     let remote = remote_target(&cli)?;
     #[cfg(any(feature = "monitor", feature = "tui"))]
@@ -707,6 +786,9 @@ fn dispatch(cli: Cli) -> Result<(), CliError> {
             output::print_about();
             Ok(())
         }
+
+        #[cfg(feature = "ssh")]
+        Some(Command::Remote { action }) => handlers::remote_keys(action, config_path.as_deref()),
 
         Some(Command::Discover { wait, json }) => {
             let found = crate::discovery::browse(std::time::Duration::from_secs(wait))
