@@ -50,3 +50,12 @@ pub extern "C" fn devserial_ios_main() -> i32 {
         }
     }
 }
+
+/// How far the on-screen keyboard covers the window from below, in UIKit
+/// points; zero when it is hidden. The scene bridge calls this whenever the
+/// keyboard's frame changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn devserial_ios_keyboard_inset(points: f64) {
+    #[allow(clippy::cast_possible_truncation)]
+    devserial::monitor::set_keyboard_inset(points as f32);
+}

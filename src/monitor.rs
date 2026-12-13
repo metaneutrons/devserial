@@ -1224,10 +1224,85 @@ fn baud_controls(ui: &mut egui::Ui, id: &str, baud: &mut u32, custom: &mut Strin
     });
 }
 
-/// Data bits, parity, stop bits and flow control for one configuration.
+/// How far the on-screen keyboard reaches into the window from below, in
+/// the window's own points (`UIKit`'s), as the iOS app shell last reported it.
+static KEYBOARD_INSET: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+
+/// Record how far the on-screen keyboard covers the window from below, in
+/// `UIKit` points; zero once it is gone. Called by the iOS app shell.
+pub fn set_keyboard_inset(points: f32) {
+    KEYBOARD_INSET.store(
+        points.max(0.0).to_bits(),
+        std::sync::atomic::Ordering::Relaxed,
+    );
+}
+
+/// The covered height in egui points.
+fn keyboard_inset(ctx: &egui::Context) -> f32 {
+    f32::from_bits(KEYBOARD_INSET.load(std::sync::atomic::Ordering::Relaxed)) / ctx.zoom_factor()
+}
+
+/// How far the clock, the camera and the home indicator of a phone or
+/// tablet reach into the window, in egui points; zero on a desktop. The
+/// interface fills the whole screen and keeps only its controls out of
+/// these margins.
+fn safe_insets(ctx: &egui::Context) -> egui::Margin {
+    let full = ctx.viewport_rect();
+    let safe = ctx.content_rect();
+    #[allow(clippy::cast_possible_truncation)]
+    let side = |points: f32| points.clamp(0.0, 127.0).ceil() as i8;
+    egui::Margin {
+        left: side(safe.left() - full.left()),
+        right: side(full.right() - safe.right()),
+        top: side(safe.top() - full.top()),
+        bottom: side(full.bottom() - safe.bottom()),
+    }
+}
+
+/// Whether the app runs on a phone: on iOS, with a screen whose short side
+/// is too small to give the toolbar its full height.
+fn is_phone(ctx: &egui::Context) -> bool {
+    let screen = ctx.viewport_rect();
+    cfg!(target_os = "ios") && screen.width().min(screen.height()) < 500.0
+}
+
+/// `frame` with the safe insets of the sides named added to its padding.
+fn inset_frame(frame: egui::Frame, ctx: &egui::Context, top: bool, bottom: bool) -> egui::Frame {
+    let safe = safe_insets(ctx);
+    let mut margin = frame.inner_margin;
+    margin.left = margin.left.saturating_add(safe.left);
+    margin.right = margin.right.saturating_add(safe.right);
+    if top {
+        margin.top = margin.top.saturating_add(safe.top);
+    }
+    if bottom {
+        margin.bottom = margin.bottom.saturating_add(safe.bottom);
+    }
+    frame.inner_margin(margin)
+}
+
+/// The width of a field that shares its row with one button, such as the
+/// daemon field and Find: 260 points where there is room, less on a narrow
+/// screen so the button stays beside it.
+fn field_width(ui: &egui::Ui) -> f32 {
+    (ui.available_width() - 100.0).clamp(150.0, 260.0)
+}
+
+/// The narrowest form that still reads well: a field and its button, and the
+/// framing controls in two columns. A screen narrower than the full form gets
+/// this one, at a larger scale, rather than the full one at a smaller.
+const NARROW_FORM_WIDTH: f32 = 270.0;
+
+/// Below this width the status bar shows only the port and the controls on
+/// its right, which otherwise run over the text on its left.
+const NARROW_STATUS_WIDTH: f32 = 600.0;
+
+/// Data bits, parity, stop bits and flow control for one configuration: in
+/// two pairs of columns, or one pair per row where the form is narrow.
 fn framing_controls(ui: &mut egui::Ui, id: &str, config: &mut PortConfig) {
+    let narrow = ui.available_width() < 330.0;
     egui::Grid::new(format!("framing_grid_{id}"))
-        .num_columns(4)
+        .num_columns(if narrow { 2 } else { 4 })
         .spacing([14.0, 6.0])
         .show(ui, |ui| {
             ui.label("Data Bits:");
@@ -1239,6 +1314,9 @@ fn framing_controls(ui: &mut egui::Ui, id: &str, config: &mut PortConfig) {
                         ui.selectable_value(&mut config.data_bits, value, value.to_string());
                     }
                 });
+            if narrow {
+                ui.end_row();
+            }
 
             ui.label("Parity:");
             egui::ComboBox::from_id_salt(format!("framing_parity_{id}"))
@@ -1260,6 +1338,9 @@ fn framing_controls(ui: &mut egui::Ui, id: &str, config: &mut PortConfig) {
                         ui.selectable_value(&mut config.stop_bits, value, value.to_string());
                     }
                 });
+            if narrow {
+                ui.end_row();
+            }
 
             ui.label("Flow Control:");
             egui::ComboBox::from_id_salt(format!("framing_fc_{id}"))
@@ -1699,7 +1780,7 @@ impl PortConfigDialogState {
             let response = ui
                 .add(
                     egui::TextEdit::singleline(&mut self.remote_input)
-                        .desired_width(260.0)
+                        .desired_width(field_width(ui))
                         .hint_text(if has_local_ports() {
                             "this machine, or user@host over SSH"
                         } else {
@@ -1834,15 +1915,15 @@ impl PortConfigDialogState {
 
         self.render_daemon_picker(ui, active_ports);
         ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
 
         // Without ports of its own and without a daemon chosen, there is
         // nothing to configure yet: say why instead of showing a form that
-        // cannot be used.
+        // cannot be used. While a daemon waits for its code, the form waits.
         let no_daemon = !has_local_ports() && self.remote_input.trim().is_empty();
         if no_daemon || self.pair_offer.is_some() {
             if no_daemon {
+                ui.separator();
+                ui.add_space(8.0);
                 ui.label(egui::RichText::new(NO_LOCAL_PORTS).weak());
             }
             if cancellable {
@@ -1857,6 +1938,8 @@ impl PortConfigDialogState {
             }
             return None;
         }
+        ui.separator();
+        ui.add_space(8.0);
 
         // Port selection
         ui.label(egui::RichText::new("Serial Port / Device:").strong());
@@ -1868,7 +1951,7 @@ impl PortConfigDialogState {
                 } else if self.available_ports.is_empty() || self.use_custom_port {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.custom_port)
-                            .desired_width(260.0)
+                            .desired_width(field_width(ui))
                             .hint_text(if has_local_ports() {
                                 "/dev/cu.usbmodem... or COM3"
                             } else {
@@ -1890,7 +1973,7 @@ impl PortConfigDialogState {
 
                     egui::ComboBox::from_id_salt("port_selection_combo")
                         .selected_text(display_title)
-                        .width(260.0)
+                        .width(field_width(ui))
                         .show_ui(ui, |ui| {
                             for p in &self.available_ports {
                                 let is_open = is_active(active_ports, p);
@@ -2113,6 +2196,8 @@ pub struct PortMonitorState {
     flash: FlashDialog,
     /// Show the terminal the daemon keeps instead of the lines.
     terminal_view: bool,
+    /// On a phone, whether the toolbar is unfolded; folded it is one row.
+    toolbar_open: bool,
     /// Whether the terminal had the keyboard focus last frame, so the
     /// window's own shortcuts leave its keys alone.
     terminal_focused: bool,
@@ -2263,6 +2348,7 @@ impl PortMonitorState {
             #[cfg(feature = "esp")]
             flash: FlashDialog::default(),
             terminal_view: false,
+            toolbar_open: false,
             terminal_focused: false,
         }
     }
@@ -2750,35 +2836,49 @@ impl PortMonitorState {
         self.poll_filter_shortcut(ui);
 
         // Toolbar (top)
-        egui::Panel::top(format!("toolbar_{}", self.view_key())).show(ui, |ui| {
-            self.render_toolbar(ui);
-        });
+        let ctx = ui.ctx().clone();
+        let bar = egui::Frame::side_top_panel(ui.style());
+        egui::Panel::top(format!("toolbar_{}", self.view_key()))
+            .frame(inset_frame(bar, &ctx, true, false))
+            .show(ui, |ui| {
+                self.render_toolbar(ui);
+            });
 
         // Input bar (bottom), or the keyboard bar of the terminal view
-        egui::Panel::bottom(format!("input_panel_{}", self.view_key())).show(ui, |ui| {
-            if self.terminal_view {
-                self.render_terminal_bar(ui);
-            } else {
-                self.render_input(ui);
-            }
-        });
+        egui::Panel::bottom(format!("input_panel_{}", self.view_key()))
+            .frame(inset_frame(bar, &ctx, false, true))
+            .show(ui, |ui| {
+                if self.terminal_view {
+                    self.render_terminal_bar(ui);
+                } else {
+                    self.render_input(ui);
+                }
+            });
 
         // Status bar (bottom)
         egui::Panel::bottom(format!("status_bar_{}", self.view_key()))
+            .frame(inset_frame(bar, &ctx, false, false))
             .max_size(22.0)
             .show(ui, |ui| {
                 self.render_status(ui);
             });
 
         // Main buffer (center)
-        egui::CentralPanel::default().show(ui, |ui| {
-            if self.terminal_view {
-                self.render_terminal(ui);
-            } else {
-                self.terminal_focused = false;
-                self.render_buffer(ui);
-            }
-        });
+        egui::CentralPanel::default()
+            .frame(inset_frame(
+                egui::Frame::central_panel(ui.style()),
+                &ctx,
+                false,
+                false,
+            ))
+            .show(ui, |ui| {
+                if self.terminal_view {
+                    self.render_terminal(ui);
+                } else {
+                    self.terminal_focused = false;
+                    self.render_buffer(ui);
+                }
+            });
 
         if self.show_settings_dialog {
             self.render_settings_dialog(ui.ctx());
@@ -2942,7 +3042,7 @@ impl MultiMonitorApp {
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
                 .default_width(FORM_WIDTH)
                 .show(ctx, |ui| {
-                    ui.set_max_width(FORM_WIDTH);
+                    ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                     ui.label(result);
                     ui.add_space(8.0);
                     dismissed = ui.button("OK").clicked();
@@ -2962,7 +3062,7 @@ impl MultiMonitorApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(FORM_WIDTH)
             .show(ctx, |ui| {
-                ui.set_max_width(FORM_WIDTH);
+                ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                 ui.label(egui::RichText::new(crate::agent_skill::Offer::QUESTION).strong());
                 ui.add_space(6.0);
                 for line in offer.lines() {
@@ -3078,7 +3178,7 @@ impl MultiMonitorApp {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(FORM_WIDTH)
             .show(ctx, |ui| {
-                ui.set_max_width(FORM_WIDTH);
+                ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                 ui.label(egui::RichText::new("Stop the daemon too?").strong());
                 ui.add_space(6.0);
                 for line in question
@@ -3327,12 +3427,13 @@ impl MultiMonitorApp {
     /// is kept for the next start.
     fn fit_touch_zoom(&mut self, ctx: &egui::Context) {
         const BODY_SCALE: f32 = 1.4;
-        // The form and the margins around it, in egui points at scale 1.
-        const NEEDED_WIDTH: f32 = FORM_WIDTH + 56.0;
+        // The narrow form and the frame and margins around it, in egui points
+        // at scale 1.
+        const NEEDED_WIDTH: f32 = NARROW_FORM_WIDTH + 64.0;
 
         let zoom = ctx.zoom_factor();
         let width = ctx.content_rect().width() * zoom;
-        let fitted = (width * 0.92 / NEEDED_WIDTH).clamp(1.0, BODY_SCALE);
+        let fitted = (width * 0.97 / NEEDED_WIDTH).clamp(1.0, BODY_SCALE);
 
         // Cmd +/- changed egui's zoom since the last frame: take it over.
         let mut scale = if (zoom - self.last_zoom).abs() > 0.001 {
@@ -3477,8 +3578,16 @@ impl eframe::App for MultiMonitorApp {
         ctx.request_repaint_after(std::time::Duration::from_millis(150));
     }
 
+    fn ui(&mut self, ui: &mut egui::Ui, frame: &mut eframe::Frame) {
+        self.app_ui(ui, frame);
+    }
+}
+
+impl MultiMonitorApp {
+    /// The whole interface, laid out in `ui`: the connection view, or the
+    /// monitors and their dialogs.
     #[allow(clippy::too_many_lines)]
-    fn ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
+    fn app_ui(&mut self, ui: &mut egui::Ui, _frame: &mut eframe::Frame) {
         if self.icon_texture.is_none()
             && let Ok(img) = image::load_from_memory(crate::assets::ICON_PNG)
         {
@@ -3518,66 +3627,105 @@ impl eframe::App for MultiMonitorApp {
 
             let active_ports = self.dialog_active_ports();
 
-            egui::CentralPanel::default().show(ui, |ui| {
-                // The window may be resized below the height of the form. Without
-                // a scroll area the primary button would then sit outside the
-                // window with no way to reach it.
-                egui::ScrollArea::vertical().show(ui, |ui| {
-                    // Centre the block in whatever height the window has, with a
-                    // floor so a short window keeps a margin instead of a negative
-                    // one. Without this the form sits against the top edge and the
-                    // whole window reads bottom-heavy.
-                    let leading =
-                        ((ui.available_height() - self.connect_view_height) * 0.5).max(16.0);
-                    // The space goes outside the measured block. Inside it, the
-                    // measurement would feed itself and the centre would settle at
-                    // a third of the free height instead of half of it.
-                    ui.add_space(leading);
-                    let block = ui.vertical_centered(|ui| {
-                        if let Some(ref tex) = self.icon_texture {
-                            ui.add(egui::Image::new(tex).fit_to_exact_size(egui::vec2(64.0, 64.0)));
-                            ui.add_space(6.0);
-                        }
-                        ui.heading(egui::RichText::new("devserial").strong().size(22.0));
-                        ui.label(
-                            egui::RichText::new("Interactive serial hardware monitor")
-                                .color(egui::Color32::from_rgb(170, 170, 180)),
-                        );
-                        ui.add_space(2.0);
-                        // Version, licence and copyright on one quiet line. Every
-                        // part but the year comes from the manifest, so none of it
-                        // can drift away from what was built.
-                        ui.label(
-                            egui::RichText::new(format!(
-                                "v{}  \u{b7}  {}  \u{b7}  {}",
-                                env!("CARGO_PKG_VERSION"),
-                                env!("CARGO_PKG_LICENSE"),
-                                crate::COPYRIGHT,
-                            ))
-                            .size(11.0)
-                            .color(egui::Color32::from_rgb(120, 120, 130)),
-                        );
-                        ui.add_space(16.0);
+            let safe = safe_insets(ui.ctx());
+            let panel = egui::Frame::central_panel(ui.style());
+            egui::CentralPanel::default()
+                .frame(inset_frame(panel, ui.ctx(), false, false))
+                .show(ui, |ui| {
+                    // The window may be resized below the height of the form. Without
+                    // a scroll area the primary button would then sit outside the
+                    // window with no way to reach it.
+                    egui::ScrollArea::vertical().show(ui, |ui| {
+                        // Centre the block in whatever height the window has, with a
+                        // floor so a short window keeps a margin instead of a negative
+                        // one. Without this the form sits against the top edge and the
+                        // whole window reads bottom-heavy.
+                        let keyboard = keyboard_inset(ui.ctx());
+                        let (top, bottom) = (f32::from(safe.top), f32::from(safe.bottom));
+                        let leading = ((ui.available_height()
+                            - top
+                            - bottom
+                            - keyboard
+                            - self.connect_view_height)
+                            * 0.5)
+                            .max(16.0)
+                            + top;
+                        // The space goes outside the measured block. Inside it, the
+                        // measurement would feed itself and the centre would settle at
+                        // a third of the free height instead of half of it.
+                        ui.add_space(leading);
+                        let block = ui.vertical_centered(|ui| {
+                            if let Some(ref tex) = self.icon_texture {
+                                ui.add(
+                                    egui::Image::new(tex).fit_to_exact_size(egui::vec2(64.0, 64.0)),
+                                );
+                                ui.add_space(6.0);
+                            }
+                            ui.heading(egui::RichText::new("devserial").strong().size(22.0));
+                            ui.label(
+                                egui::RichText::new("Interactive serial hardware monitor")
+                                    .color(egui::Color32::from_rgb(170, 170, 180)),
+                            );
+                            ui.add_space(2.0);
+                            // Version, licence and copyright on one quiet line. Every
+                            // part but the year comes from the manifest, so none of it
+                            // can drift away from what was built.
+                            ui.label(
+                                egui::RichText::new(format!(
+                                    "v{}  \u{b7}  {}  \u{b7}  {}",
+                                    env!("CARGO_PKG_VERSION"),
+                                    env!("CARGO_PKG_LICENSE"),
+                                    crate::COPYRIGHT,
+                                ))
+                                .size(11.0)
+                                .color(egui::Color32::from_rgb(120, 120, 130)),
+                            );
+                            ui.add_space(16.0);
 
-                        egui::Frame::group(ui.style())
-                            .inner_margin(16.0)
-                            .show(ui, |ui| {
-                                // The widest row is the port selector, 260 for the
-                                // combo plus the rescan button. A panel wider than
-                                // that puts dead space to the right of every row
-                                // while the separators keep spanning it.
-                                ui.set_max_width(FORM_WIDTH);
-                                if let Some(action) =
-                                    self.config_dialog.render_form(ui, &active_ports, false)
-                                    && action
-                                {
-                                    connect_req = true;
+                            egui::Frame::group(ui.style())
+                                .inner_margin(16.0)
+                                .show(ui, |ui| {
+                                    // The widest row is the port selector, 260 for the
+                                    // combo plus the rescan button. A panel wider than
+                                    // that puts dead space to the right of every row
+                                    // while the separators keep spanning it.
+                                    ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
+                                    if let Some(action) =
+                                        self.config_dialog.render_form(ui, &active_ports, false)
+                                        && action
+                                    {
+                                        connect_req = true;
+                                    }
+                                });
+                        });
+                        self.connect_view_height = block.response.rect.height();
+                        // Room to scroll the last row above the home indicator.
+                        ui.add_space(bottom);
+                        if keyboard > 0.0 {
+                            // Room to scroll the lowest field above the keyboard,
+                            // and the field being typed in brought there once.
+                            ui.add_space(keyboard);
+                            let ctx = ui.ctx().clone();
+                            let focused = ctx
+                                .memory(egui::Memory::focused)
+                                .and_then(|id| ctx.read_response(id).map(|r| (id, r.rect)));
+                            let shown = egui::Id::unique("keyboard_scrolled_for");
+                            if let Some((id, rect)) = focused
+                                && ctx.data(|d| d.get_temp::<egui::Id>(shown)) != Some(id)
+                            {
+                                let visible_bottom = ctx.content_rect().bottom() - keyboard;
+                                if rect.bottom() + 12.0 > visible_bottom {
+                                    ui.scroll_to_rect(rect.expand(12.0), Some(egui::Align::Center));
                                 }
+                                ctx.data_mut(|d| d.insert_temp(shown, id));
+                            }
+                        } else {
+                            ui.ctx().data_mut(|d| {
+                                d.remove::<egui::Id>(egui::Id::unique("keyboard_scrolled_for"));
                             });
+                        }
                     });
-                    self.connect_view_height = block.response.rect.height();
                 });
-            });
 
             if connect_req {
                 self.connect_from_dialog();
@@ -3673,7 +3821,7 @@ impl eframe::App for MultiMonitorApp {
                     // Without it the dialog grew with the longest port name
                     // while the opening screen wrapped, and the same form came
                     // out two different widths.
-                    ui.set_max_width(FORM_WIDTH);
+                    ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                     if let Some(action) = self.config_dialog.render_form(ui, &active_ports, true) {
                         if action {
                             connect_req = true;
@@ -4183,7 +4331,7 @@ impl PortMonitorState {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(FORM_WIDTH)
             .show(ctx, |ui| {
-                ui.set_max_width(FORM_WIDTH);
+                ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                 let listening = self.rest_state.as_ref().is_some_and(|rest| rest.listening);
                 let state_available = self.rest_state.is_some() && self.rest_error.is_none();
                 let pending_action = matches!(
@@ -4815,8 +4963,41 @@ impl PortMonitorState {
         }
     }
 
-    #[allow(clippy::too_many_lines)]
+    /// The toolbar. On a phone it folds into one row with the link state, so
+    /// that the lines keep most of a small screen, and unfolds on a tap.
     fn render_toolbar(&mut self, ui: &mut egui::Ui) {
+        if !is_phone(ui.ctx()) {
+            self.render_toolbar_full(ui);
+            return;
+        }
+        if self.toolbar_open {
+            self.render_toolbar_full(ui);
+            if ui
+                .button("\u{25b4} Less")
+                .on_hover_text("Fold the toolbar")
+                .clicked()
+            {
+                self.toolbar_open = false;
+            }
+            return;
+        }
+        ui.horizontal(|ui| {
+            let (status_color, status_label) = self.link_status();
+            ui.colored_label(status_color, format!("\u{25cf} {status_label}"));
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .button("Menu \u{25be}")
+                    .on_hover_text("Show the toolbar")
+                    .clicked()
+                {
+                    self.toolbar_open = true;
+                }
+            });
+        });
+    }
+
+    #[allow(clippy::too_many_lines)]
+    fn render_toolbar_full(&mut self, ui: &mut egui::Ui) {
         ui.horizontal_wrapped(|ui| {
             // Group 1: Connection status indicator & Disconnect/Connect toggle
             let (status_color, status_label) = self.link_status();
@@ -5473,6 +5654,10 @@ impl PortMonitorState {
     }
 
     fn render_status(&mut self, ui: &mut egui::Ui) {
+        if ui.available_width() < NARROW_STATUS_WIDTH {
+            self.render_status_narrow(ui);
+            return;
+        }
         ui.horizontal(|ui| {
             ui.label(
                 egui::RichText::new(&self.port_name)
@@ -5576,6 +5761,54 @@ impl PortMonitorState {
         });
     }
 
+    /// The status bar of a narrow window, a phone held upright: the port, or
+    /// the last failure, cut short to the room the controls on the right
+    /// leave. Everything else the full bar shows is in the dialogs; the
+    /// scale is a pinch away.
+    fn render_status_narrow(&mut self, ui: &mut egui::Ui) {
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.checkbox(&mut self.auto_follow, "Follow");
+            self.render_daemon_controls(ui);
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                let failure = self
+                    .settings_status
+                    .as_ref()
+                    .filter(|(_, is_err)| *is_err && !self.show_settings_dialog)
+                    .map(|(message, _)| message.clone());
+                if let Some(message) = failure {
+                    let dismissed = ui
+                        .add(
+                            egui::Label::new(
+                                egui::RichText::new(format!("\u{26a0} {message}"))
+                                    .color(egui::Color32::from_rgb(255, 90, 90)),
+                            )
+                            .truncate()
+                            .sense(egui::Sense::click()),
+                        )
+                        .on_hover_text(format!("{message}\n\nTap to dismiss"))
+                        .clicked();
+                    if dismissed {
+                        self.settings_status = None;
+                    }
+                } else {
+                    let place = self
+                        .remote
+                        .as_ref()
+                        .map_or_else(String::new, |remote| format!(" on {remote}"));
+                    ui.add(
+                        egui::Label::new(
+                            egui::RichText::new(format!("{}{place}", self.port_name))
+                                .strong()
+                                .color(egui::Color32::from_rgb(140, 200, 255)),
+                        )
+                        .truncate(),
+                    )
+                    .on_hover_text(format!("{} ({}){place}", self.port_name, self.port_info));
+                }
+            });
+        });
+    }
+
     /// Ask the daemon about itself and show the dialog (#114).
     fn open_daemon_dialog(&mut self) {
         self.show_daemon_dialog = true;
@@ -5661,7 +5894,7 @@ impl PortMonitorState {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(FORM_WIDTH)
             .show(ctx, |ui| {
-                ui.set_max_width(FORM_WIDTH);
+                ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                 if let Some(view) = &self.daemon_view {
                     daemon_state_labels(ui, view);
                 }
@@ -5899,7 +6132,7 @@ impl PortMonitorState {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(FORM_WIDTH)
             .show(ctx, |ui| {
-                ui.set_max_width(FORM_WIDTH);
+                ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                 match &question.count {
                     Ok(0) => {
                         ui.label(format!("There are no lines {side_word} this one."));
@@ -6015,7 +6248,7 @@ impl PortMonitorState {
             .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
             .default_width(FORM_WIDTH)
             .show(ctx, |ui| {
-                ui.set_max_width(FORM_WIDTH);
+                ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
                 match &question.summary {
                     Ok((0, _)) => {
                         ui.label("The capture of this port is empty.");

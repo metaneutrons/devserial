@@ -6,10 +6,13 @@
 // creates its window the older way: with a frame and no scene. This bridge
 // adopts the scene life cycle for it. Every window created before the scene
 // connects is remembered and attached once it does; any window created later
-// is attached at once. Nothing else of UIKit is touched.
+// is attached at once. It also tells the Rust side how far the on-screen
+// keyboard covers the window, which winit does not report.
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
+
+extern void devserial_ios_keyboard_inset(double points);
 
 static __weak UIWindowScene *connectedScene;
 static NSHashTable<UIWindow *> *pendingWindows;
@@ -28,6 +31,31 @@ static NSHashTable<UIWindow *> *pendingWindows;
         return;
     }
     connectedScene = (UIWindowScene *)scene;
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIKeyboardWillChangeFrameNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    UIWindow *window = connectedScene.keyWindow;
+                    if (window == nil) {
+                        return;
+                    }
+                    CGRect end = [note.userInfo[UIKeyboardFrameEndUserInfoKey] CGRectValue];
+                    CGRect inWindow = [window convertRect:end fromCoordinateSpace:window.screen.coordinateSpace];
+                    CGFloat covered = CGRectGetMaxY(window.bounds) - CGRectGetMinY(inWindow);
+                    if (CGRectGetMinY(inWindow) >= CGRectGetMaxY(window.bounds)) {
+                        covered = 0;
+                    }
+                    devserial_ios_keyboard_inset(covered > 0 ? covered : 0);
+                }];
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIKeyboardWillHideNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    (void)note;
+                    devserial_ios_keyboard_inset(0);
+                }];
     for (UIWindow *window in pendingWindows.allObjects) {
         window.windowScene = connectedScene;
         [window makeKeyAndVisible];
