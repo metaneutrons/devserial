@@ -547,6 +547,76 @@ jobs:
           if-no-files-found: error
 
   # ---------------------------------------------------------------- stage 3
+  macos-app-store:
+    name: Mac App Store application bundle
+    needs: [metadata, build]
+    runs-on: macos-latest
+    # The store build is the notarized bundle without Sparkle: the App Store
+    # updates it. It is not a release asset and nothing downstream depends on
+    # it yet; signing with the Apple Distribution identity and the upload to
+    # App Store Connect follow once those credentials exist. Until then the job
+    # proves that the variant assembles and runs in the App Sandbox.
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: archive-*-apple-darwin
+          merge-multiple: true
+          path: archives
+
+      - name: Assemble the store bundle from both published archives
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          mkdir -p bin dist
+          for arch in aarch64 x86_64; do
+            tar xzf "archives/devserial-${VERSION}-${arch}-apple-darwin.tar.gz" \
+              -C bin devserial
+            mv bin/devserial "bin/devserial-${arch}"
+          done
+          ./scripts/release/make-macos-app.sh --version "$VERSION" --variant app-store \
+            --arm64 bin/devserial-aarch64 --x86_64 bin/devserial-x86_64 \
+            --output-dir dist
+
+      - name: Run the bundle in the App Sandbox
+        run: |
+          set -euo pipefail
+          app=dist/devserial.app
+          # Ad hoc here; the store signature replaces it. What matters is that
+          # the entitlements parse and the sandboxed program starts.
+          codesign --force --sign - --entitlements resources/app-store.entitlements "$app"
+          codesign --display --entitlements - --xml "$app" > entitlements.plist
+          for key in app-sandbox device.serial device.usb network.client \
+              network.server files.user-selected.read-write; do
+            /usr/libexec/PlistBuddy -c "Print :com.apple.security.${key}" entitlements.plist \
+              | grep -qx true || { echo "::error::entitlement ${key} is missing"; exit 1; }
+          done
+          test ! -e "$app/Contents/Frameworks"
+          if /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist" 2>/dev/null; then
+            echo "::error::the store bundle carries a Sparkle feed"; exit 1
+          fi
+          "$app/Contents/MacOS/devserial" --version
+          # Starts the daemon inside the container: the socket path has to fit.
+          "$app/Contents/MacOS/devserial" list
+          echo "the store bundle runs sandboxed and carries no updater"
+
+      - name: Package the unsigned store bundle for inspection
+        env:
+          VERSION: ${{ needs.metadata.outputs.version }}
+        run: |
+          set -euo pipefail
+          ditto -c -k --keepParent dist/devserial.app \
+            "dist/devserial-${VERSION}-macos-app-store-unsigned.app.zip"
+
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: macos-app-store
+          path: dist/*.zip
+          if-no-files-found: error
+
   sign:
     name: Sign, attest and describe every payload
     needs: [metadata, build, deb, macos-app]

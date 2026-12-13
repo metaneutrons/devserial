@@ -138,13 +138,15 @@ pub fn default_socket_path() -> PathBuf {
     platform_socket_path()
 }
 
+/// Set by macOS for every process that runs in the App Sandbox.
+#[cfg(target_os = "macos")]
+const ENV_SANDBOX_CONTAINER: &str = "APP_SANDBOX_CONTAINER_ID";
+
 fn platform_socket_path() -> PathBuf {
     #[cfg(target_os = "macos")]
     {
-        home_dir().map_or_else(
-            || PathBuf::from("./devserial.sock"),
-            |h| h.join("Library/Application Support/devserial/devserial.sock"),
-        )
+        let sandboxed = std::env::var_os(ENV_SANDBOX_CONTAINER).is_some_and(|v| !v.is_empty());
+        macos_socket_path(home_dir(), sandboxed)
     }
     #[cfg(target_os = "linux")]
     {
@@ -161,6 +163,19 @@ fn platform_socket_path() -> PathBuf {
     #[cfg(not(any(target_os = "macos", target_os = "linux", windows)))]
     {
         std::env::temp_dir().join("devserial.sock")
+    }
+}
+
+/// The macOS endpoint. In the App Sandbox `HOME` is the container
+/// (`~/Library/Containers/<bundle id>/Data`), and the usual path below it is
+/// longer than the 103 bytes a Unix socket path may have. The container root
+/// is the sandboxed app's own, so the socket sits there directly.
+#[cfg(target_os = "macos")]
+fn macos_socket_path(home: Option<PathBuf>, sandboxed: bool) -> PathBuf {
+    match home {
+        None => PathBuf::from("./devserial.sock"),
+        Some(h) if sandboxed => h.join("devserial.sock"),
+        Some(h) => h.join("Library/Application Support/devserial/devserial.sock"),
     }
 }
 
@@ -256,6 +271,28 @@ mod tests {
     fn archive_path_uses_archive_dir() {
         let p = archive_path(Path::new("/arch"), "/dev/ttyUSB0", "20260101_120000");
         assert_eq!(p, PathBuf::from("/arch/_dev_ttyUSB0_20260101_120000.db"));
+    }
+
+    #[cfg(target_os = "macos")]
+    #[test]
+    fn a_sandboxed_socket_fits_the_unix_path_limit() {
+        // The container path of a long user name, as macOS sets HOME in the sandbox.
+        let home = PathBuf::from(
+            "/Users/a-rather-long-user-name/Library/Containers/com.metaneutrons.devserial/Data",
+        );
+        let sandboxed = macos_socket_path(Some(home.clone()), true);
+        assert_eq!(sandboxed, home.join("devserial.sock"));
+        assert!(
+            sandboxed.as_os_str().len() <= 103,
+            "{}",
+            sandboxed.display()
+        );
+        assert!(gui_socket_path(&sandboxed).as_os_str().len() <= 103);
+        // Outside the sandbox nothing changes.
+        assert_eq!(
+            macos_socket_path(Some(PathBuf::from("/Users/x")), false),
+            PathBuf::from("/Users/x/Library/Application Support/devserial/devserial.sock")
+        );
     }
 
     #[test]

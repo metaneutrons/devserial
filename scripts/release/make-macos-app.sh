@@ -13,8 +13,15 @@
 # the release workflow, which has the credentials; the result of this script is
 # their input and is deliberately reproducible on its own.
 #
+# Two variants share everything but the updater:
+#   direct     the notarized download. Embeds Sparkle when --sparkle-framework
+#              is given and carries the feed keys Sparkle reads.
+#   app-store  the Mac App Store build. The store updates it, so it carries no
+#              Sparkle.framework and no feed keys; it gets the App Store category
+#              and is meant to be signed with resources/app-store.entitlements.
+#
 # Usage:
-#   make-macos-app.sh --version 1.2.3 \
+#   make-macos-app.sh --version 1.2.3 [--variant direct|app-store] \
 #                     --arm64 path/to/devserial --x86_64 path/to/devserial \
 #                     --output-dir dist
 #
@@ -27,7 +34,7 @@ MIN_MACOS="12.0"
 
 die() { printf '%s\n' "$*" >&2; exit 1; }
 
-version=""; arm64_bin=""; x86_64_bin=""; output_dir=""; sparkle_framework=""
+version=""; arm64_bin=""; x86_64_bin=""; output_dir=""; sparkle_framework=""; variant="direct"
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --version)    version=${2:?}; shift 2 ;;
@@ -35,6 +42,7 @@ while [[ $# -gt 0 ]]; do
     --x86_64)     x86_64_bin=${2:?}; shift 2 ;;
     --output-dir) output_dir=${2:?}; shift 2 ;;
     --sparkle-framework) sparkle_framework=${2:?}; shift 2 ;;
+    --variant)    variant=${2:?}; shift 2 ;;
     *) die "unknown argument: $1" ;;
   esac
 done
@@ -43,6 +51,15 @@ done
 [[ -n "$output_dir" ]] || die "--output-dir is required"
 [[ -f "$arm64_bin" ]]  || die "--arm64 does not name a file: $arm64_bin"
 [[ -f "$x86_64_bin" ]] || die "--x86_64 does not name a file: $x86_64_bin"
+case "$variant" in
+  direct) ;;
+  app-store)
+    # The store forbids an app that replaces its own code, and Sparkle would
+    # find no feed keys in this bundle anyway.
+    [[ -z "$sparkle_framework" ]] || die "the app-store variant cannot embed Sparkle"
+    ;;
+  *) die "--variant must be direct or app-store, not: $variant" ;;
+esac
 
 # CFBundleShortVersionString takes at most three dot-separated numbers, so a
 # prerelease suffix has to come off. The full tag stays the release identity
@@ -77,6 +94,23 @@ chmod 0755 "$app/Contents/MacOS/devserial"
 cp "$icon" "$app/Contents/Resources/icon.icns"
 chmod 0644 "$app/Contents/Resources/icon.icns"
 
+# The only keys in which the variants differ.
+if [[ "$variant" == direct ]]; then
+  variant_keys='	<key>SUFeedURL</key>
+	<string>https://devserial.metaneutrons.cc/appcast.xml</string>
+	<key>SUPublicEDKey</key>
+	<string>FrwLhvSMcMvuRFsyivyt5Vf59lVHekpT9NRaY8iRyAQ=</string>
+	<key>SUEnableAutomaticChecks</key>
+	<true/>
+	<key>SUScheduledCheckInterval</key>
+	<integer>86400</integer>
+'
+else
+  variant_keys='	<key>LSApplicationCategoryType</key>
+	<string>public.app-category.developer-tools</string>
+'
+fi
+
 cat > "$app/Contents/Info.plist" <<PLIST
 <?xml version="1.0" encoding="UTF-8"?>
 <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
@@ -104,15 +138,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<string>${MIN_MACOS}</string>
 	<key>NSHighResolutionCapable</key>
 	<true/>
-	<key>SUFeedURL</key>
-	<string>https://devserial.metaneutrons.cc/appcast.xml</string>
-	<key>SUPublicEDKey</key>
-	<string>FrwLhvSMcMvuRFsyivyt5Vf59lVHekpT9NRaY8iRyAQ=</string>
-	<key>SUEnableAutomaticChecks</key>
-	<true/>
-	<key>SUScheduledCheckInterval</key>
-	<integer>86400</integer>
-	<key>NSHumanReadableCopyright</key>
+${variant_keys}	<key>NSHumanReadableCopyright</key>
 	<string>Copyright (C) 2026 Fabian Schmieder. GPL-3.0-or-later.</string>
 </dict>
 </plist>
@@ -121,6 +147,11 @@ chmod 0644 "$app/Contents/Info.plist"
 
 # What is claimed above has to hold for the tree that was just written.
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+if [[ "$variant" == app-store ]]; then
+  [[ ! -e "$app/Contents/Frameworks" ]] || die "the app-store bundle must not carry frameworks"
+  ! grep -q '<key>SU' "$app/Contents/Info.plist" \
+    || die "the app-store bundle must not carry Sparkle keys"
+fi
 for arch in arm64 x86_64; do
   lipo -archs "$app/Contents/MacOS/devserial" | tr ' ' '\n' | grep -qx "$arch" \
     || die "the universal binary is missing $arch"
