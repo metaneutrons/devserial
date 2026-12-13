@@ -1247,16 +1247,42 @@ fn keyboard_inset(ctx: &egui::Context) -> f32 {
 /// interface fills the whole screen and keeps only its controls out of
 /// these margins.
 fn safe_insets(ctx: &egui::Context) -> egui::Margin {
+    /// What the rounded corners need on the side without the camera.
+    const CORNER: f32 = 16.0;
     let full = ctx.viewport_rect();
     let safe = ctx.content_rect();
     #[allow(clippy::cast_possible_truncation)]
     let side = |points: f32| points.clamp(0.0, 127.0).ceil() as i8;
+    let mut left = safe.left() - full.left();
+    let mut right = full.right() - safe.right();
+    // iOS reports the camera's inset on both sides of a phone held
+    // sideways. Only one side has the camera; the other keeps what its
+    // rounded corners need, so the lines do not lose that width for nothing.
+    match INTERFACE_ORIENTATION.load(std::sync::atomic::Ordering::Relaxed) {
+        LANDSCAPE_LEFT => left = left.min(CORNER),
+        LANDSCAPE_RIGHT => right = right.min(CORNER),
+        _ => {}
+    }
     egui::Margin {
-        left: side(safe.left() - full.left()),
-        right: side(full.right() - safe.right()),
+        left: side(left),
+        right: side(right),
         top: side(safe.top() - full.top()),
         bottom: side(full.bottom() - safe.bottom()),
     }
+}
+
+/// `UIKit`'s interface orientation of the window, as the iOS app shell last
+/// reported it; 0 where there is none.
+static INTERFACE_ORIENTATION: std::sync::atomic::AtomicI64 = std::sync::atomic::AtomicI64::new(0);
+/// `UIInterfaceOrientationLandscapeLeft`: the camera is on the right.
+const LANDSCAPE_LEFT: i64 = 4;
+/// `UIInterfaceOrientationLandscapeRight`: the camera is on the left.
+const LANDSCAPE_RIGHT: i64 = 3;
+
+/// Record the window's interface orientation, `UIKit`'s raw value. Called by
+/// the iOS app shell whenever it changes.
+pub fn set_interface_orientation(orientation: i64) {
+    INTERFACE_ORIENTATION.store(orientation, std::sync::atomic::Ordering::Relaxed);
 }
 
 /// Whether the app runs on a phone: on iOS, with a screen whose short side
@@ -1275,7 +1301,8 @@ fn inset_frame(frame: egui::Frame, ctx: &egui::Context, top: bool, bottom: bool)
     if top {
         margin.top = margin.top.saturating_add(safe.top);
     }
-    if bottom {
+    // Under an on-screen keyboard there is no home indicator to keep clear.
+    if bottom && keyboard_inset(ctx) <= 0.0 {
         margin.bottom = margin.bottom.saturating_add(safe.bottom);
     }
     frame.inner_margin(margin)
@@ -2845,6 +2872,17 @@ impl PortMonitorState {
             });
 
         // Input bar (bottom), or the keyboard bar of the terminal view
+        // While the on-screen keyboard is up, the input bar rides on top of
+        // it: an empty panel of its height comes first, below everything.
+        let keyboard = keyboard_inset(&ctx);
+        if keyboard > 0.0 {
+            egui::Panel::bottom(format!("keyboard_space_{}", self.view_key()))
+                .exact_size(keyboard)
+                .resizable(false)
+                .show_separator_line(false)
+                .frame(egui::Frame::NONE.fill(ui.visuals().panel_fill))
+                .show(ui, |_| {});
+        }
         egui::Panel::bottom(format!("input_panel_{}", self.view_key()))
             .frame(inset_frame(bar, &ctx, false, true))
             .show(ui, |ui| {
@@ -4972,13 +5010,6 @@ impl PortMonitorState {
         }
         if self.toolbar_open {
             self.render_toolbar_full(ui);
-            if ui
-                .button("\u{25b4} Less")
-                .on_hover_text("Fold the toolbar")
-                .clicked()
-            {
-                self.toolbar_open = false;
-            }
             return;
         }
         ui.horizontal(|ui| {
@@ -4998,7 +5029,18 @@ impl PortMonitorState {
 
     #[allow(clippy::too_many_lines)]
     fn render_toolbar_full(&mut self, ui: &mut egui::Ui) {
+        let foldable = is_phone(ui.ctx());
         ui.horizontal_wrapped(|ui| {
+            // First in the bar, where the Menu button that opened it was
+            // last, so the way back is where the eye already is.
+            if foldable
+                && ui
+                    .button("\u{25b2}")
+                    .on_hover_text("Hide the toolbar")
+                    .clicked()
+            {
+                self.toolbar_open = false;
+            }
             // Group 1: Connection status indicator & Disconnect/Connect toggle
             let (status_color, status_label) = self.link_status();
             ui.colored_label(status_color, format!("● {status_label}"));

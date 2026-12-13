@@ -59,3 +59,10 @@ pub extern "C" fn devserial_ios_keyboard_inset(points: f64) {
     #[allow(clippy::cast_possible_truncation)]
     devserial::monitor::set_keyboard_inset(points as f32);
 }
+
+/// The window's interface orientation, `UIKit`'s raw value. The scene bridge
+/// calls this when the scene connects and whenever the orientation changes.
+#[unsafe(no_mangle)]
+pub extern "C" fn devserial_ios_interface_orientation(orientation: i64) {
+    devserial::monitor::set_interface_orientation(orientation);
+}

@@ -13,6 +13,7 @@
 #import <objc/runtime.h>
 
 extern void devserial_ios_keyboard_inset(double points);
+extern void devserial_ios_interface_orientation(long orientation);
 
 static __weak UIWindowScene *connectedScene;
 static NSHashTable<UIWindow *> *pendingWindows;
@@ -31,6 +32,7 @@ static NSHashTable<UIWindow *> *pendingWindows;
         return;
     }
     connectedScene = (UIWindowScene *)scene;
+    devserial_ios_interface_orientation((long)connectedScene.effectiveGeometry.interfaceOrientation);
     [[NSNotificationCenter defaultCenter]
         addObserverForName:UIKeyboardWillChangeFrameNotification
                     object:nil
@@ -61,6 +63,16 @@ static NSHashTable<UIWindow *> *pendingWindows;
         [window makeKeyAndVisible];
     }
     [pendingWindows removeAllObjects];
+}
+
+- (void)windowScene:(UIWindowScene *)windowScene
+    didUpdateCoordinateSpace:(id<UICoordinateSpace>)previousCoordinateSpace
+        interfaceOrientation:(UIInterfaceOrientation)previousInterfaceOrientation
+             traitCollection:(UITraitCollection *)previousTraitCollection {
+    (void)previousCoordinateSpace;
+    (void)previousInterfaceOrientation;
+    (void)previousTraitCollection;
+    devserial_ios_interface_orientation((long)windowScene.effectiveGeometry.interfaceOrientation);
 }
 
 @end
