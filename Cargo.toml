@@ -189,7 +189,9 @@ devserial = { path = ".", features = ["testutil"] }
 tempfile = "3"
 tokio-test = "0.4"
 
-[target.'cfg(target_os = "macos")'.build-dependencies]
+# The build script compiles the Objective-C part for a macOS target, and it
+# decides that by the target, so a cross build from another host needs it too.
+[build-dependencies]
 cc = "1"
 
 [target.'cfg(windows)'.build-dependencies]
