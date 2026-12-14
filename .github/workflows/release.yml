@@ -548,45 +548,41 @@ jobs:
 
   # ---------------------------------------------------------------- stage 3
   macos-app-store:
-    name: Mac App Store application bundle
+    name: Mac App Store package
     needs: [metadata, build]
     runs-on: macos-latest
-    # The store build is the notarized bundle without Sparkle: the App Store
-    # updates it. It is not a release asset and nothing downstream depends on
-    # it yet; signing with the Apple Distribution identity and the upload to
-    # App Store Connect follow once those credentials exist. Until then the job
-    # proves that the variant assembles and runs in the App Sandbox.
+    # The bundle without Sparkle, signed for the store and packaged. It is
+    # uploaded by publish-app-store, once the release has been staged. Nothing
+    # else depends on this job, so a store problem cannot hold back the other
+    # channels.
+    environment: app-store
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
-          pattern: archive-*-apple-darwin
-          merge-multiple: true
+          name: archive-aarch64-apple-darwin
           path: archives
 
-      - name: Assemble the store bundle from both published archives
+      - name: Assemble the store bundle from the Apple silicon archive
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
         run: |
           set -euo pipefail
           mkdir -p bin dist
-          for arch in aarch64 x86_64; do
-            tar xzf "archives/devserial-${VERSION}-${arch}-apple-darwin.tar.gz" \
-              -C bin devserial
-            mv bin/devserial "bin/devserial-${arch}"
-          done
+          # Apple silicon only: the store offers an arm64 build to no Intel Mac.
+          tar xzf "archives/devserial-${VERSION}-aarch64-apple-darwin.tar.gz" \
+            -C bin devserial
           ./scripts/release/make-macos-app.sh --version "$VERSION" --variant app-store \
-            --arm64 bin/devserial-aarch64 --x86_64 bin/devserial-x86_64 \
-            --output-dir dist
+            --arm64 bin/devserial --output-dir dist
 
       - name: Run the bundle in the App Sandbox
         run: |
           set -euo pipefail
           app=dist/devserial.app
-          # Ad hoc here; the store signature replaces it. What matters is that
-          # the entitlements parse and the sandboxed program starts.
+          # Ad hoc first: this proves that the entitlements parse and the
+          # sandboxed program starts. The store signature replaces it below.
           codesign --force --sign - --entitlements resources/app-store.entitlements "$app"
           codesign --display --entitlements - --xml "$app" > entitlements.plist
           for key in app-sandbox device.serial device.usb network.client \
@@ -603,18 +599,106 @@ jobs:
           "$app/Contents/MacOS/devserial" list
           echo "the store bundle runs sandboxed and carries no updater"
 
-      - name: Package the unsigned store bundle for inspection
+      - name: Import the store certificates into a throwaway keychain
+        env:
+          CERT_P12: ${{ secrets.MAS_CERT_P12_BASE64 }}
+          CERT_PASSWORD: ${{ secrets.MAS_CERT_PASSWORD }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          keychain="$RUNNER_TEMP/store.keychain-db"
+          password=$(openssl rand -base64 24)
+          echo "SIGNING_KEYCHAIN=$keychain" >> "$GITHUB_ENV"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 900 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          p12="$RUNNER_TEMP/store.p12"
+          printf '%s' "$CERT_P12" | base64 --decode > "$p12"
+          security import "$p12" -k "$keychain" -P "$CERT_PASSWORD" \
+            -T /usr/bin/codesign -T /usr/bin/productbuild
+          rm -P "$p12" 2>/dev/null || rm -f "$p12"
+          security set-key-partition-list -S apple-tool:,apple:,codesign:,productbuild: \
+            -s -k "$password" "$keychain" >/dev/null
+          existing=()
+          while IFS= read -r entry; do
+            existing+=("${entry//\"/}")
+          done < <(security list-keychains -d user)
+          security list-keychains -d user -s "$keychain" "${existing[@]}"
+          app_identity="Apple Distribution: Fabian Schmieder (${TEAM_ID})"
+          installer_identity="3rd Party Mac Developer Installer: Fabian Schmieder (${TEAM_ID})"
+          security find-identity -v -p codesigning "$keychain" | grep -qF "$app_identity" \
+            || { echo "::error::the keychain holds no $app_identity"; exit 1; }
+          security find-identity -v "$keychain" | grep -qF "$installer_identity" \
+            || { echo "::error::the keychain holds no $installer_identity"; exit 1; }
+          echo "APP_IDENTITY=$app_identity" >> "$GITHUB_ENV"
+          echo "INSTALLER_IDENTITY=$installer_identity" >> "$GITHUB_ENV"
+
+      - name: Sign for the store with the provisioning profile
+        env:
+          PROFILE: ${{ secrets.MAS_PROVISIONING_PROFILE_BASE64 }}
+          TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
+        run: |
+          set -euo pipefail
+          app=dist/devserial.app
+          bundle_id=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIdentifier' "$app/Contents/Info.plist")
+          printf '%s' "$PROFILE" | base64 --decode > "$app/Contents/embedded.provisionprofile"
+          # The profile has to be the one for this app and this team.
+          security cms -D -i "$app/Contents/embedded.provisionprofile" > profile.plist
+          granted=$(/usr/libexec/PlistBuddy -c 'Print :Entitlements:com.apple.application-identifier' profile.plist)
+          [[ "$granted" == "${TEAM_ID}.${bundle_id}" ]] \
+            || { echo "::error::the profile is for $granted, not ${TEAM_ID}.${bundle_id}"; exit 1; }
+          # The store signature also names the app and the team. Those keys only
+          # hold with the profile, so the ad hoc test above runs without them.
+          cp resources/app-store.entitlements store.entitlements
+          /usr/libexec/PlistBuddy -c "Add :com.apple.application-identifier string ${TEAM_ID}.${bundle_id}" store.entitlements
+          /usr/libexec/PlistBuddy -c "Add :com.apple.developer.team-identifier string ${TEAM_ID}" store.entitlements
+          codesign --force --timestamp --options runtime \
+            --entitlements store.entitlements \
+            --sign "$APP_IDENTITY" --keychain "$SIGNING_KEYCHAIN" "$app"
+          codesign --verify --strict --verbose=2 "$app"
+          codesign --display --verbose=2 "$app" 2>&1 \
+            | grep -E 'Identifier=|Authority=|TeamIdentifier='
+
+      - name: Build the installer package
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
         run: |
           set -euo pipefail
-          ditto -c -k --keepParent dist/devserial.app \
-            "dist/devserial-${VERSION}-macos-app-store-unsigned.app.zip"
+          pkg="dist/devserial-${VERSION}-macos-app-store.pkg"
+          productbuild --component dist/devserial.app /Applications \
+            --sign "$INSTALLER_IDENTITY" --keychain "$SIGNING_KEYCHAIN" "$pkg"
+          pkgutil --check-signature "$pkg"
+          echo "PKG=$pkg" >> "$GITHUB_ENV"
+
+      - name: Validate with App Store Connect
+        # Validation keeps nothing, so it runs at once: a package App Store
+        # Connect would refuse shows here, long before the upload is due.
+        env:
+          API_KEY_ID: ${{ vars.APPLE_API_KEY }}
+          API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          set -euo pipefail
+          # altool looks for the key in this directory under this name.
+          keydir="$RUNNER_TEMP/private_keys"
+          mkdir -p "$keydir"
+          (umask 077; printf '%s' "$API_KEY_CONTENT" > "$keydir/AuthKey_${API_KEY_ID}.p8")
+          trap 'rm -P "$keydir/AuthKey_${API_KEY_ID}.p8" 2>/dev/null || rm -f "$keydir/AuthKey_${API_KEY_ID}.p8"' EXIT
+          export API_PRIVATE_KEYS_DIR="$keydir"
+          xcrun altool --validate-app -f "$PKG" -t macos \
+            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER"
+
+      - name: Remove the throwaway keychain
+        if: always()
+        run: |
+          if [[ -n "${SIGNING_KEYCHAIN:-}" ]]; then
+            security delete-keychain "$SIGNING_KEYCHAIN" || true
+          fi
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: macos-app-store
-          path: dist/*.zip
+          path: dist/*.pkg
           if-no-files-found: error
 
   sign:
@@ -1648,6 +1732,45 @@ jobs:
           python3 scripts/release/publish-sparkle.py \
             --archive "candidate/devserial-${VERSION}-macos-universal.app.zip" \
             --signer "$RUNNER_TEMP/sparkle/bin/sign_update" --version "$VERSION"
+
+  publish-app-store:
+    name: Upload to App Store Connect
+    needs: [metadata, stage, macos-app-store]
+    # Only after the release has been staged: App Store Connect accepts every
+    # build number once, so an upload of a release that then fails its gates
+    # would use up its version for the store. A prerelease shares its build
+    # number with the release that follows and is never uploaded.
+    if: >-
+      !cancelled()
+      && needs.stage.result == 'success'
+      && needs.macos-app-store.result == 'success'
+      && needs.metadata.outputs.is_prerelease == 'false'
+    runs-on: macos-latest
+    environment: app-store
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: macos-app-store
+          path: store
+
+      - name: Upload the Mac package
+        env:
+          API_KEY_ID: ${{ vars.APPLE_API_KEY }}
+          API_ISSUER: ${{ vars.APPLE_API_ISSUER }}
+          API_KEY_CONTENT: ${{ secrets.APPLE_API_KEY_CONTENT }}
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          packages=(store/*.pkg)
+          [[ ${#packages[@]} -eq 1 ]] || { echo "::error::expected one package, found ${#packages[@]}"; exit 1; }
+          # altool looks for the key in this directory under this name.
+          keydir="$RUNNER_TEMP/private_keys"
+          mkdir -p "$keydir"
+          (umask 077; printf '%s' "$API_KEY_CONTENT" > "$keydir/AuthKey_${API_KEY_ID}.p8")
+          trap 'rm -P "$keydir/AuthKey_${API_KEY_ID}.p8" 2>/dev/null || rm -f "$keydir/AuthKey_${API_KEY_ID}.p8"' EXIT
+          export API_PRIVATE_KEYS_DIR="$keydir"
+          xcrun altool --upload-app -f "${packages[0]}" -t macos \
+            --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER"
 
   promote:
     name: Promote to latest

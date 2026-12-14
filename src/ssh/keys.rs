@@ -465,6 +465,11 @@ fn write_allowed(dir: &Path, lines: &[String]) -> Result<(), String> {
 /// - **A new key** goes to the store where [`ENV_KEYCHAIN`] asks for it on
 ///   macOS, and always on Windows, whose Credential Manager does not ask.
 ///   Everywhere else it goes to the file.
+/// - **In the App Sandbox** (the Mac App Store build) the store is the app's
+///   own keychain: the data protection keychain, in the access group of the
+///   app's identifier, bound to this Mac and never synchronized. It belongs to
+///   the app, not to one build, so macOS shows no dialog, and every surface
+///   reads it and keeps a new key there.
 #[derive(Debug, Clone)]
 pub struct ClientKeyStore {
     dir: PathBuf,
@@ -487,6 +492,8 @@ pub enum Keychain {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum System {
     MacOs,
+    /// macOS in the App Sandbox, where the store is the app's own keychain.
+    MacOsSandboxed,
     Windows,
     Other,
 }
@@ -497,11 +504,11 @@ enum System {
 /// since a person is there to answer the dialog macOS may show. The CLI, the
 /// MCP server and the HTTP interface touch the keychain only when the user
 /// opted in with [`ENV_KEYCHAIN`]. On Windows the Credential Manager shows no
-/// dialog and is the store for every surface. Elsewhere there is only the
-/// file.
+/// dialog and is the store for every surface, and so is the app's own
+/// keychain in the App Sandbox. Elsewhere there is only the file.
 const fn keychain_for(system: System, interactive: bool, opted_in: bool) -> Keychain {
     match system {
-        System::Windows => Keychain::Use,
+        System::Windows | System::MacOsSandboxed => Keychain::Use,
         System::MacOs if opted_in => Keychain::Use,
         System::MacOs if interactive => Keychain::Read,
         System::MacOs | System::Other => Keychain::Off,
@@ -539,6 +546,8 @@ impl ClientKeyStore {
         let opted_in = std::env::var(ENV_KEYCHAIN).is_ok_and(|value| value.trim() == "1");
         let system = if cfg!(windows) {
             System::Windows
+        } else if cfg!(target_os = "macos") && crate::paths::in_app_sandbox() {
+            System::MacOsSandboxed
         } else if cfg!(target_os = "macos") {
             System::MacOs
         } else {
@@ -583,9 +592,11 @@ impl ClientKeyStore {
         (store, memory)
     }
 
-    const fn store_name() -> &'static str {
+    fn store_name() -> &'static str {
         if cfg!(windows) {
             "the Credential Manager"
+        } else if crate::paths::in_app_sandbox() {
+            "the app's keychain"
         } else {
             "the login keychain"
         }
@@ -792,11 +803,29 @@ mod system_store {
     const SERVICE: &str = "devserial";
     const ACCOUNT: &str = "ssh-client-key";
 
+    #[cfg(target_os = "macos")]
     fn entry() -> Result<Entry, String> {
-        #[cfg(target_os = "macos")]
+        if crate::paths::in_app_sandbox() {
+            // The data protection keychain. It needs the application
+            // identifier the store signature carries, which a sandboxed
+            // build always has. The item stays on this Mac and is readable
+            // once the user has logged in, so the daemon can use it too.
+            let store: Arc<CredentialStore> =
+                apple_native_keyring_store::protected::Store::new().map_err(|e| e.to_string())?;
+            let modifiers = std::collections::HashMap::from([(
+                "access-policy",
+                "after-first-unlock-this-device-only",
+            )]);
+            return Entry::new_in_store_with_modifiers(&store, SERVICE, ACCOUNT, &modifiers)
+                .map_err(|e| e.to_string());
+        }
         let store: Arc<CredentialStore> =
             apple_native_keyring_store::keychain::Store::new().map_err(|e| e.to_string())?;
-        #[cfg(windows)]
+        Entry::new_in_store(&store, SERVICE, ACCOUNT).map_err(|e| e.to_string())
+    }
+
+    #[cfg(windows)]
+    fn entry() -> Result<Entry, String> {
         let store: Arc<CredentialStore> =
             windows_native_keyring_store::Store::new().map_err(|e| e.to_string())?;
         Entry::new_in_store(&store, SERVICE, ACCOUNT).map_err(|e| e.to_string())
@@ -1061,10 +1090,15 @@ mod tests {
         assert_eq!(cli_mcp_http, Keychain::Off);
         assert_eq!(keychain_for(System::MacOs, false, true), Keychain::Use);
         assert_eq!(keychain_for(System::MacOs, true, true), Keychain::Use);
-        // Windows has no dialog to answer; elsewhere there is no store.
+        // Windows and the app's own keychain in the App Sandbox have no
+        // dialog to answer; elsewhere there is no store.
         for interactive in [false, true] {
             assert_eq!(
                 keychain_for(System::Windows, interactive, false),
+                Keychain::Use
+            );
+            assert_eq!(
+                keychain_for(System::MacOsSandboxed, interactive, false),
                 Keychain::Use
             );
             assert_eq!(
