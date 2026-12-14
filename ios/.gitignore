@@ -1,0 +1,4 @@
+devserial.xcodeproj/
+rust/target/
+App/Info.plist
+build/
