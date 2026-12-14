@@ -4,6 +4,16 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.21](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.20...devserial-v0.2.21) (2026-12-14)
+
+
+### Features
+
+* **ios:** run devserial as an iPhone and iPad app and ship it to the App Store ([#207](https://github.com/metaneutrons/devserial/issues/207)) ([6a83613](https://github.com/metaneutrons/devserial/commit/6a83613db3a145dc5539ae44337b88de7556fe1b))
+* **release:** build a Mac App Store bundle without Sparkle ([#203](https://github.com/metaneutrons/devserial/issues/203)) ([6ef19ce](https://github.com/metaneutrons/devserial/commit/6ef19ce1a6326325fbd0fa1b66bb5b849811522e))
+* **release:** sign and upload the Mac App Store build, keep the client key in the app's keychain ([#205](https://github.com/metaneutrons/devserial/issues/205)) ([df3e719](https://github.com/metaneutrons/devserial/commit/df3e719ba09b1f11c65d46c4dcd93d5df33c66f1))
+* **ssh:** pair by a typed code with SPAKE2 ([#206](https://github.com/metaneutrons/devserial/issues/206)) ([dd6a2ca](https://github.com/metaneutrons/devserial/commit/dd6a2ca82971fc8d0a28a106587a23a7bdcc1fc4))
+
 ## [0.2.20](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.19...devserial-v0.2.20) (2026-12-13)
 
 
