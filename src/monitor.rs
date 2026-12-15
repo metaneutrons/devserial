@@ -708,7 +708,8 @@ fn ios_system_font() -> Option<String> {
 const NO_LOCAL_PORTS: &str = "Apple does not yet allow devserial its own drivers for USB serial \
      adapters on iPad and iPhone, so this device can only reach the serial \
      ports of other machines. Choose a daemon above: one found on this \
-     network, or user@host over SSH.";
+     network, or user@host over SSH. Demo shows devserial with a simulated \
+     board, without a computer or a device.";
 
 /// Install fonts and spacing.
 ///
@@ -1388,7 +1389,14 @@ fn framing_controls(ui: &mut egui::Ui, id: &str, config: &mut PortConfig) {
 /// drawing while it waits.
 type Pending<T> = Option<std::sync::mpsc::Receiver<Result<T, String>>>;
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches of one dialog, not a state machine"
+)]
 pub struct PortConfigDialogState {
+    /// On a device without ports of its own: the demo was chosen, served by
+    /// a daemon inside the app. Elsewhere the demo is one of the local ports.
+    pub demo: bool,
     pub available_ports: Vec<String>,
     pub selected_port: String,
     pub custom_port: String,
@@ -1468,6 +1476,7 @@ impl PortConfigDialogState {
             paired: false,
             pair_offer: None,
             pair_error: None,
+            demo: false,
         };
         state.rescan(&[]);
         if !has_local_ports() && state.remote_input.trim().is_empty() {
@@ -1524,12 +1533,6 @@ impl PortConfigDialogState {
                 self.daemon_note = Some(("Asking the daemon for its ports…".to_string(), false));
                 return;
             }
-            Ok(_) if !has_local_ports() => {
-                self.available_ports.clear();
-                self.listing = None;
-                self.daemon_note = None;
-                return;
-            }
             Ok(_) => {
                 self.listing = None;
                 self.daemon_note = None;
@@ -1541,7 +1544,13 @@ impl PortConfigDialogState {
                 return;
             }
         }
-        self.available_ports = crate::port_manager::available_ports();
+        // A device without serial ports of its own still has the demo, which
+        // the daemon in the app itself serves.
+        self.available_ports = if has_local_ports() {
+            crate::demo::with_demo(crate::port_manager::available_ports())
+        } else {
+            vec![crate::demo::DEMO_PORT.to_string()]
+        };
         self.preselect(active_ports);
     }
 
@@ -1785,6 +1794,9 @@ impl PortConfigDialogState {
     /// Point the dialog at a daemon and list its ports.
     fn choose_daemon(&mut self, destination: String, discovered: bool, active_ports: &[String]) {
         self.discovered_destination = discovered.then(|| destination.clone());
+        if !destination.is_empty() {
+            self.demo = false;
+        }
         self.remote_input = destination;
         self.selected_port.clear();
         self.error_message = None;
@@ -1844,7 +1856,22 @@ impl PortConfigDialogState {
         let here = self.remote_input.trim().is_empty();
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
-            if has_local_ports() && ui.selectable_label(here, "This machine").clicked() && !here {
+            let (label, hint) = if has_local_ports() {
+                ("This machine", "The daemon on this machine")
+            } else {
+                (
+                    "Demo",
+                    "A simulated board inside the app, to try devserial without a computer \
+                     and a device",
+                )
+            };
+            let selected = here && (has_local_ports() || self.demo);
+            if ui
+                .selectable_label(selected, label)
+                .on_hover_text(hint)
+                .clicked()
+                && !selected
+            {
                 chosen = Some((String::new(), false));
             }
             for found in &self.found {
@@ -1864,6 +1891,7 @@ impl PortConfigDialogState {
             }
         });
         if let Some((destination, discovered)) = chosen {
+            self.demo = !has_local_ports() && destination.is_empty();
             self.choose_daemon(destination, discovered, active_ports);
         }
 
@@ -1946,7 +1974,7 @@ impl PortConfigDialogState {
         // Without ports of its own and without a daemon chosen, there is
         // nothing to configure yet: say why instead of showing a form that
         // cannot be used. While a daemon waits for its code, the form waits.
-        let no_daemon = !has_local_ports() && self.remote_input.trim().is_empty();
+        let no_daemon = !has_local_ports() && !self.demo && self.remote_input.trim().is_empty();
         if no_daemon || self.pair_offer.is_some() {
             if no_daemon {
                 ui.separator();
