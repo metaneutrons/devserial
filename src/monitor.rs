@@ -119,6 +119,12 @@ fn signal_control(ui: &mut egui::Ui, name: &str, state: SignalLine) -> bool {
 fn signal_control_at(ui: &mut egui::Ui, name: &str, state: SignalLine) -> SignalControl {
     let hint = signal_hint(name, state);
     let mut control = None;
+    let width = SIGNAL_LED_SIZE
+        + 4.0
+        + label_width(ui, name, egui::TextStyle::Button)
+        + ui.spacing().button_padding.x
+        + ui.spacing().button_padding.x;
+    keep_together(ui, width);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         // Keep the room; the dot is painted into it below.
@@ -1319,6 +1325,31 @@ fn field_width(ui: &egui::Ui) -> f32 {
 /// framing controls in two columns. A screen narrower than the full form gets
 /// this one, at a larger scale, rather than the full one at a smaller.
 const NARROW_FORM_WIDTH: f32 = 270.0;
+
+/// The width of the toolbar's filter field, in points.
+const FILTER_FIELD_WIDTH: f32 = 130.0;
+
+/// In a wrapping row, start the next row unless `width` points still fit on
+/// this one; elsewhere nothing.
+///
+/// A row wraps before a widget that does not fit, but not before a group of
+/// widgets laid out in a `ui.horizontal` of their own: the group is placed in
+/// what is left of the row and runs past its end. That widened the whole
+/// toolbar beyond the window on an iPad, and everything laid out after the
+/// group took the wider row for room it had.
+fn keep_together(ui: &mut egui::Ui, width: f32) {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
+}
+
+/// The width of `text` on one line, in the given style.
+fn label_width(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+        .size()
+        .x
+}
 
 /// Below this width the status bar shows only the port and the controls on
 /// its right, which otherwise run over the text on its left.
@@ -5236,19 +5267,31 @@ impl PortMonitorState {
             }
             ui.separator();
 
-            // Group 7: Instant Filter
-            ui.label("Filter:");
+            // Group 7: Instant Filter. The label and its field go to the next
+            // row together when both do not fit on this one. Laid out as two
+            // items, the bar wrapped between them on a phone.
+            let filter_width = label_width(ui, "Filter:", egui::TextStyle::Body)
+                + ui.spacing().item_spacing.x
+                + FILTER_FIELD_WIDTH
+                + ui.spacing().button_padding.x
+                + ui.spacing().button_padding.x;
+            keep_together(ui, filter_width);
             let filter_id = egui::Id::unique(format!("filter_text_{}", self.view_key()));
             if std::mem::take(&mut self.focus_filter) {
                 focus_text_field(ui.ctx(), filter_id, &self.filter);
             }
-            let filter_response = ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .id(filter_id)
-                    .desired_width(130.0)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("grep..."),
-            );
+            let filter_response = ui
+                .horizontal(|ui| {
+                    ui.label("Filter:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .id(filter_id)
+                            .desired_width(FILTER_FIELD_WIDTH)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("grep..."),
+                    )
+                })
+                .inner;
             filter_response.context_menu(|ui| {
                 text_edit_context_menu(ui, &mut self.filter);
             });
