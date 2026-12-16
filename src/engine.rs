@@ -1510,7 +1510,7 @@ impl CommandEngine {
 /// Serial ports the operating system reports, one entry per physical device.
 #[must_use]
 pub fn hardware_ports() -> Vec<String> {
-    crate::port_manager::available_ports()
+    crate::demo::with_demo(crate::port_manager::available_ports())
 }
 
 const fn level(value: bool) -> &'static str {
