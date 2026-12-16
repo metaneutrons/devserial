@@ -36,6 +36,11 @@ pub extern "C" fn devserial_ios_main() -> i32 {
     if log::set_logger(&LOG).is_ok() {
         log::set_max_level(log::LevelFilter::Info);
     }
+    // The daemon's socket is a path relative to the container, which is too
+    // deep for a Unix socket path in the simulator; see `paths`.
+    if let Some(home) = std::env::var_os("HOME") {
+        let _ = std::env::set_current_dir(home);
+    }
     // Like the command line, the app takes a daemon from DEVSERIAL_REMOTE;
     // Xcode's scheme or `simctl launch` can set it for a test run.
     let remote = std::env::var(devserial::remote::ENV_REMOTE)

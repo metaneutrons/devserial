@@ -172,9 +172,17 @@ pub fn in_app_sandbox() -> bool {
 }
 
 fn platform_socket_path() -> PathBuf {
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
+    #[cfg(target_os = "macos")]
     {
         macos_socket_path(home_dir(), in_app_sandbox())
+    }
+    // The app's container lies deeper on iOS than on macOS, and in the
+    // simulator so deep that a socket path below it is longer than the 103
+    // bytes `sun_path` holds. The app makes its container the working
+    // directory at start, so a relative path reaches the same socket.
+    #[cfg(target_os = "ios")]
+    {
+        PathBuf::from("devserial.sock")
     }
     #[cfg(target_os = "linux")]
     {
@@ -199,7 +207,7 @@ fn platform_socket_path() -> PathBuf {
 /// longer than the 103 bytes a Unix socket path may have. The container root
 /// is the sandboxed app's own, so the socket sits there directly. An iOS app's
 /// container is laid out the same way.
-#[cfg(any(target_os = "macos", target_os = "ios"))]
+#[cfg(target_os = "macos")]
 fn macos_socket_path(home: Option<PathBuf>, sandboxed: bool) -> PathBuf {
     match home {
         None => PathBuf::from("./devserial.sock"),
