@@ -590,6 +590,48 @@ impl IpcClient {
 
         transport::check_endpoint(&self.endpoint).map_err(|e| IpcError::Spawn(e.to_string()))?;
 
+        // An iOS app cannot start a process. Its daemon serves the built-in
+        // demo port only, and runs on a thread of the app.
+        #[cfg(target_os = "ios")]
+        self.start_in_app()?;
+        #[cfg(not(target_os = "ios"))]
+        self.spawn_process()?;
+
+        let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
+        while tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            if self.is_alive().await {
+                tracing::info!("daemon is ready");
+                return Ok(());
+            }
+        }
+
+        Err(IpcError::Spawn(format!(
+            "the daemon did not become reachable within {DAEMON_START_TIMEOUT:?}"
+        )))
+    }
+
+    /// Run the daemon on a thread of this process.
+    #[cfg(target_os = "ios")]
+    fn start_in_app(&self) -> Result<(), IpcError> {
+        let endpoint = self.endpoint.clone();
+        let config = self.config_path.clone();
+        std::thread::Builder::new()
+            .name("devserial-daemon".to_string())
+            .spawn(move || {
+                if let Err(e) =
+                    crate::cli::daemon::run_daemon(Some(endpoint), config.as_deref(), None)
+                {
+                    tracing::warn!(error = %e, "the daemon inside the app stopped");
+                }
+            })
+            .map(drop)
+            .map_err(|e| IpcError::Spawn(format!("could not start the daemon: {e}")))
+    }
+
+    /// Start the daemon as a background process of its own.
+    #[cfg(not(target_os = "ios"))]
+    fn spawn_process(&self) -> Result<(), IpcError> {
         let exe = std::env::current_exe()
             .map_err(|e| IpcError::Spawn(format!("cannot locate the devserial binary: {e}")))?;
 
@@ -664,20 +706,8 @@ impl IpcClient {
         }
 
         cmd.spawn()
-            .map_err(|e| IpcError::Spawn(format!("could not spawn the daemon: {e}")))?;
-
-        let deadline = tokio::time::Instant::now() + DAEMON_START_TIMEOUT;
-        while tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(25)).await;
-            if self.is_alive().await {
-                tracing::info!("daemon is ready");
-                return Ok(());
-            }
-        }
-
-        Err(IpcError::Spawn(format!(
-            "the daemon did not become reachable within {DAEMON_START_TIMEOUT:?}"
-        )))
+            .map(drop)
+            .map_err(|e| IpcError::Spawn(format!("could not spawn the daemon: {e}")))
     }
 }
 
