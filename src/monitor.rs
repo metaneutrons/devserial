@@ -119,6 +119,12 @@ fn signal_control(ui: &mut egui::Ui, name: &str, state: SignalLine) -> bool {
 fn signal_control_at(ui: &mut egui::Ui, name: &str, state: SignalLine) -> SignalControl {
     let hint = signal_hint(name, state);
     let mut control = None;
+    let width = SIGNAL_LED_SIZE
+        + 4.0
+        + label_width(ui, name, egui::TextStyle::Button)
+        + ui.spacing().button_padding.x
+        + ui.spacing().button_padding.x;
+    keep_together(ui, width);
     ui.horizontal(|ui| {
         ui.spacing_mut().item_spacing.x = 4.0;
         // Keep the room; the dot is painted into it below.
@@ -1322,6 +1328,31 @@ fn field_width(ui: &egui::Ui) -> f32 {
 /// framing controls in two columns. A screen narrower than the full form gets
 /// this one, at a larger scale, rather than the full one at a smaller.
 const NARROW_FORM_WIDTH: f32 = 270.0;
+
+/// The width of the toolbar's filter field, in points.
+const FILTER_FIELD_WIDTH: f32 = 130.0;
+
+/// In a wrapping row, start the next row unless `width` points still fit on
+/// this one; elsewhere nothing.
+///
+/// A row wraps before a widget that does not fit, but not before a group of
+/// widgets laid out in a `ui.horizontal` of their own: the group is placed in
+/// what is left of the row and runs past its end. That widened the whole
+/// toolbar beyond the window on an iPad, and everything laid out after the
+/// group took the wider row for room it had.
+fn keep_together(ui: &mut egui::Ui, width: f32) {
+    if ui.available_size_before_wrap().x < width {
+        ui.end_row();
+    }
+}
+
+/// The width of `text` on one line, in the given style.
+fn label_width(ui: &egui::Ui, text: &str, style: egui::TextStyle) -> f32 {
+    egui::WidgetText::from(text)
+        .into_galley(ui, Some(egui::TextWrapMode::Extend), f32::INFINITY, style)
+        .size()
+        .x
+}
 
 /// Below this width the status bar shows only the port and the controls on
 /// its right, which otherwise run over the text on its left.
@@ -5371,19 +5402,31 @@ impl PortMonitorState {
             }
             ui.separator();
 
-            // Group 7: Instant Filter
-            ui.label("Filter:");
+            // Group 7: Instant Filter. The label and its field go to the next
+            // row together when both do not fit on this one. Laid out as two
+            // items, the bar wrapped between them on a phone.
+            let filter_width = label_width(ui, "Filter:", egui::TextStyle::Body)
+                + ui.spacing().item_spacing.x
+                + FILTER_FIELD_WIDTH
+                + ui.spacing().button_padding.x
+                + ui.spacing().button_padding.x;
+            keep_together(ui, filter_width);
             let filter_id = egui::Id::unique(format!("filter_text_{}", self.view_key()));
             if std::mem::take(&mut self.focus_filter) {
                 focus_text_field(ui.ctx(), filter_id, &self.filter);
             }
-            let filter_response = ui.add(
-                egui::TextEdit::singleline(&mut self.filter)
-                    .id(filter_id)
-                    .desired_width(130.0)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("grep..."),
-            );
+            let filter_response = ui
+                .horizontal(|ui| {
+                    ui.label("Filter:");
+                    ui.add(
+                        egui::TextEdit::singleline(&mut self.filter)
+                            .id(filter_id)
+                            .desired_width(FILTER_FIELD_WIDTH)
+                            .font(egui::TextStyle::Monospace)
+                            .hint_text("grep..."),
+                    )
+                })
+                .inner;
             filter_response.context_menu(|ui| {
                 text_edit_context_menu(ui, &mut self.filter);
             });
@@ -5835,105 +5878,110 @@ impl PortMonitorState {
             self.render_status_narrow(ui);
             return;
         }
-        ui.horizontal(|ui| {
-            ui.label(
-                egui::RichText::new(&self.port_name)
-                    .strong()
-                    .color(egui::Color32::from_rgb(140, 200, 255)),
-            );
-            ui.label(
-                egui::RichText::new(format!("({})", self.port_info))
-                    .color(egui::Color32::from_rgb(160, 160, 160)),
-            );
-            if let Some(remote) = &self.remote {
-                ui.separator();
-                ui.label(egui::RichText::new(format!("on {remote}")).strong())
-                    .on_hover_text(
-                        "The port belongs to the daemon of another machine, reached over SSH. \
-                         This window shows a local copy of its newest lines.",
-                    );
-            }
-
+        // The controls on the right are laid out first and keep their room;
+        // what describes the port gets the rest and is cut off at its edge.
+        // Laid out the other way round, a long port name, the match count and
+        // a failure pushed past the controls, which were then drawn over them.
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            ui.checkbox(&mut self.auto_follow, "Auto-follow");
             ui.separator();
-            ui.label(format!("Lines: {}", self.lines.len()));
+            render_zoom_control(ui);
 
-            if self.filter_active {
+            #[cfg(feature = "rest")]
+            {
                 ui.separator();
-                ui.colored_label(
-                    egui::Color32::from_rgb(255, 200, 100),
-                    format!("Filtered: {} matches", self.filtered_indices.len()),
+                let unavailable = self.rest_error.is_some() || self.rest.is_none();
+                let label = rest_indicator_label(self.rest_state.as_ref(), unavailable);
+                let colour = if unavailable {
+                    egui::Color32::from_rgb(255, 180, 60)
+                } else if self
+                    .rest_state
+                    .as_ref()
+                    .is_some_and(|state| state.listening)
+                {
+                    egui::Color32::from_rgb(80, 200, 120)
+                } else {
+                    egui::Color32::from_rgb(160, 160, 160)
+                };
+                let hover_text = self.rest_error.as_ref().map_or_else(
+                    || "Show and change the global REST API state".to_string(),
+                    |error| format!("REST status unavailable: {error}"),
                 );
-            }
-
-            // Every action writes its failure to `settings_status`, not only
-            // the settings dialog, which used to be the one place it showed.
-            // A refused Disconnect or Break then changed nothing on screen and
-            // looked like a dead button. Shown here while that dialog is
-            // closed; a click dismisses it.
-            let failure = self
-                .settings_status
-                .as_ref()
-                .filter(|(_, is_err)| *is_err && !self.show_settings_dialog)
-                .map(|(message, _)| message.clone());
-            if let Some(message) = failure {
-                ui.separator();
-                let label = egui::Label::new(
-                    egui::RichText::new(format!("⚠ {message}"))
-                        .color(egui::Color32::from_rgb(255, 90, 90)),
-                )
-                .truncate()
-                .sense(egui::Sense::click());
-                // Bounded, so a long message is cut short rather than pushing
-                // the REST, zoom and follow controls off the bar.
-                let dismissed = ui
-                    .scope(|ui| {
-                        ui.set_max_width(360.0);
-                        ui.add(label)
-                            .on_hover_text(format!("{message}\n\nClick to dismiss"))
-                            .clicked()
-                    })
-                    .inner;
-                if dismissed {
-                    self.settings_status = None;
+                if ui
+                    .add(egui::Button::new(egui::RichText::new(label).color(colour)).small())
+                    .on_hover_text(hover_text)
+                    .clicked()
+                {
+                    self.show_rest_dialog = true;
+                    self.refresh_rest(ui.ctx(), true);
                 }
             }
 
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                ui.checkbox(&mut self.auto_follow, "Auto-follow");
-                ui.separator();
-                render_zoom_control(ui);
+            self.render_daemon_controls(ui);
 
-                #[cfg(feature = "rest")]
-                {
+            ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
+                ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
+                ui.label(
+                    egui::RichText::new(&self.port_name)
+                        .strong()
+                        .color(egui::Color32::from_rgb(140, 200, 255)),
+                );
+                ui.label(
+                    egui::RichText::new(format!("({})", self.port_info))
+                        .color(egui::Color32::from_rgb(160, 160, 160)),
+                );
+                if let Some(remote) = &self.remote {
                     ui.separator();
-                    let unavailable = self.rest_error.is_some() || self.rest.is_none();
-                    let label = rest_indicator_label(self.rest_state.as_ref(), unavailable);
-                    let colour = if unavailable {
-                        egui::Color32::from_rgb(255, 180, 60)
-                    } else if self
-                        .rest_state
-                        .as_ref()
-                        .is_some_and(|state| state.listening)
-                    {
-                        egui::Color32::from_rgb(80, 200, 120)
-                    } else {
-                        egui::Color32::from_rgb(160, 160, 160)
-                    };
-                    let hover_text = self.rest_error.as_ref().map_or_else(
-                        || "Show and change the global REST API state".to_string(),
-                        |error| format!("REST status unavailable: {error}"),
+                    ui.label(egui::RichText::new(format!("on {remote}")).strong())
+                        .on_hover_text(
+                            "The port belongs to the daemon of another machine, reached over SSH. \
+                             This window shows a local copy of its newest lines.",
+                        );
+                }
+
+                ui.separator();
+                ui.label(format!("Lines: {}", self.lines.len()));
+
+                if self.filter_active {
+                    ui.separator();
+                    ui.colored_label(
+                        egui::Color32::from_rgb(255, 200, 100),
+                        format!("Filtered: {} matches", self.filtered_indices.len()),
                     );
-                    if ui
-                        .add(egui::Button::new(egui::RichText::new(label).color(colour)).small())
-                        .on_hover_text(hover_text)
-                        .clicked()
-                    {
-                        self.show_rest_dialog = true;
-                        self.refresh_rest(ui.ctx(), true);
+                }
+
+                // Every action writes its failure to `settings_status`, not only
+                // the settings dialog, which used to be the one place it showed.
+                // A refused Disconnect or Break then changed nothing on screen and
+                // looked like a dead button. Shown here while that dialog is
+                // closed; a click dismisses it.
+                let failure = self
+                    .settings_status
+                    .as_ref()
+                    .filter(|(_, is_err)| *is_err && !self.show_settings_dialog)
+                    .map(|(message, _)| message.clone());
+                if let Some(message) = failure {
+                    ui.separator();
+                    let label = egui::Label::new(
+                        egui::RichText::new(format!("⚠ {message}"))
+                            .color(egui::Color32::from_rgb(255, 90, 90)),
+                    )
+                    .truncate()
+                    .sense(egui::Sense::click());
+                    // Bounded, so a long message is cut short rather than pushing
+                    // the REST, zoom and follow controls off the bar.
+                    let dismissed = ui
+                        .scope(|ui| {
+                            ui.set_max_width(360.0);
+                            ui.add(label)
+                                .on_hover_text(format!("{message}\n\nClick to dismiss"))
+                                .clicked()
+                        })
+                        .inner;
+                    if dismissed {
+                        self.settings_status = None;
                     }
                 }
-
-                self.render_daemon_controls(ui);
             });
         });
     }
