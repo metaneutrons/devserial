@@ -626,10 +626,15 @@ jobs:
           security list-keychains -d user -s "$keychain" "${existing[@]}"
           app_identity="Apple Distribution: Fabian Schmieder (${TEAM_ID})"
           installer_identity="3rd Party Mac Developer Installer: Fabian Schmieder (${TEAM_ID})"
-          security find-identity -v -p codesigning "$keychain" | grep -qF "$app_identity" \
-            || { echo "::error::the keychain holds no $app_identity"; exit 1; }
-          security find-identity -v "$keychain" | grep -qF "$installer_identity" \
-            || { echo "::error::the keychain holds no $installer_identity"; exit 1; }
+          # Each identity is chosen by its name, so the p12 has to hold exactly
+          # one of each. With two installer certificates of the same name,
+          # productbuild took the older one, which had been revoked, and App
+          # Store Connect refused the package (0.2.21).
+          for identity in "$app_identity" "$installer_identity"; do
+            count=$(security find-identity -v "$keychain" | grep -cF "\"$identity\"" || true)
+            [[ "$count" == 1 ]] \
+              || { echo "::error::the keychain holds $count identities named $identity, not one"; exit 1; }
+          done
           echo "APP_IDENTITY=$app_identity" >> "$GITHUB_ENV"
           echo "INSTALLER_IDENTITY=$installer_identity" >> "$GITHUB_ENV"
 
