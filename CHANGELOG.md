@@ -4,6 +4,20 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.22](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.21...devserial-v0.2.22) (2026-12-16)
+
+
+### Features
+
+* a built-in demo port with a simulated Linux board ([#211](https://github.com/metaneutrons/devserial/issues/211)) ([985a460](https://github.com/metaneutrons/devserial/commit/985a46058845b0cebade75dd0bb3ee32d1083dec))
+
+
+### Bug Fixes
+
+* **ios:** pinch-zoom by the spread of the fingers in pixels ([#213](https://github.com/metaneutrons/devserial/issues/213)) ([8c49959](https://github.com/metaneutrons/devserial/commit/8c49959bbe5719a923f0c362778e8dbff93b8312))
+* **monitor:** keep the toolbar and status bar inside the window ([#212](https://github.com/metaneutrons/devserial/issues/212)) ([59acbc7](https://github.com/metaneutrons/devserial/commit/59acbc7670ea464e40ecd80677d4ca174424f8ba))
+* **release:** stop when the store p12 holds an identity name twice ([#214](https://github.com/metaneutrons/devserial/issues/214)) ([d3dcbd7](https://github.com/metaneutrons/devserial/commit/d3dcbd7f0e01eafcd846e07819029116d7ab79eb))
+
 ## [0.2.21](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.20...devserial-v0.2.21) (2026-12-14)
 
 
