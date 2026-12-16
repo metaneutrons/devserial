@@ -101,7 +101,7 @@ lives in the GitHub environment `app-store`:
 
 | Name | Kind | Content |
 |---|---|---|
-| `MAS_CERT_P12_BASE64`, `MAS_CERT_PASSWORD` | secret | P12 with the Apple Distribution and the 3rd Party Mac Developer Installer identity |
+| `MAS_CERT_P12_BASE64`, `MAS_CERT_PASSWORD` | secret | P12 with exactly one Apple Distribution and one 3rd Party Mac Developer Installer identity, both current; the release stops if a name occurs twice |
 | `MAS_PROVISIONING_PROFILE_BASE64` | secret | Mac App Store profile for `cc.metaneutrons.devserial` |
 | `APPLE_API_KEY_CONTENT` | secret | App Store Connect API key |
 | `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_TEAM_ID`, `ASC_APP_ID` | variable | key id, issuer, team, app record |
