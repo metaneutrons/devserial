@@ -153,6 +153,11 @@ pub enum PortManagerError {
     Serial(String),
     #[error("port '{0}' has no hardware handle (mock port)")]
     NoHardware(String),
+    #[error(
+        "'{0}' is devserial's built-in demo, a simulated board without control lines: \
+         DTR, RTS, BREAK, reset sequences and flashing do nothing there"
+    )]
+    Demo(String),
     #[error("port manager is not running")]
     Unavailable,
     #[error("storage error: {0}")]
@@ -694,7 +699,11 @@ async fn handle_command(
                 data_dir,
                 reply,
             } => {
-                let result = open_real_port(ports, &name, config, &data_dir, flush);
+                let result = if crate::demo::is_demo(&name) {
+                    open_demo_port(ports, &name, config, &data_dir, flush)
+                } else {
+                    open_real_port(ports, &name, config, &data_dir, flush)
+                };
                 reply.send(result).ok();
             }
             PortCommand::OpenMock {
@@ -811,17 +820,14 @@ async fn handle_command(
                         .serial_port
                         .as_ref()
                         .map(Arc::clone)
-                        .ok_or(PortManagerError::NoHardware(name)),
+                        .ok_or_else(|| no_hardware(name)),
                     None => Err(PortManagerError::NotOpen(name)),
                 };
                 reply.send(result).ok();
             }
             PortCommand::Write { name, data, reply } => {
                 let writer = match ports.get(&name) {
-                    Some(port) => port
-                        .writer
-                        .clone()
-                        .ok_or(PortManagerError::NoHardware(name)),
+                    Some(port) => port.writer.clone().ok_or_else(|| no_hardware(name)),
                     None => Err(PortManagerError::NotOpen(name)),
                 };
                 let result = match writer {
@@ -885,6 +891,62 @@ fn open_real_port(
     Ok(())
 }
 
+/// The refusal for a port without a serial device behind it.
+fn no_hardware(name: String) -> PortManagerError {
+    if crate::demo::is_demo(&name) {
+        PortManagerError::Demo(name)
+    } else {
+        PortManagerError::NoHardware(name)
+    }
+}
+
+/// Open the built-in demo port: a simulated board on an in-memory line,
+/// captured like a real one.
+fn open_demo_port(
+    ports: &mut HashMap<String, ManagedPort>,
+    name: &str,
+    config: PortConfig,
+    data_dir: &std::path::Path,
+    flush: FlushSettings,
+) -> Result<(), PortManagerError> {
+    if ports.contains_key(name) {
+        return Err(PortManagerError::AlreadyManaged(name.to_string()));
+    }
+    let db_path = paths::port_db_path(data_dir, name);
+    let storage = SqliteStorage::open(&db_path)
+        .map(|s| Arc::new(std::sync::Mutex::new(s)))
+        .map_err(|e| PortManagerError::Storage(e.to_string()))?;
+
+    let (board_out, port_in) = tokio::io::duplex(16 * 1024);
+    let (port_out, board_in) = tokio::io::duplex(4 * 1024);
+    crate::demo::spawn(board_out, board_in);
+
+    let writer = PortWriter::Stream(Arc::new(tokio::sync::Mutex::new(
+        Box::new(port_out) as BoxedWriter
+    )));
+    let (terminal, sink) = port_terminal(&storage, &config, Some(writer.clone()));
+    let reader_handle = spawn_reader_with_reconnect(
+        port_in,
+        &storage,
+        &config,
+        flush,
+        crate::reader::NoReconnect,
+        Some(sink),
+    );
+    ports.insert(
+        name.to_string(),
+        ManagedPort {
+            reader_handle,
+            storage,
+            serial_port: None,
+            writer: Some(writer),
+            terminal,
+            config,
+        },
+    );
+    Ok(())
+}
+
 /// The terminal of a port being opened, rebuilt from its raw log, and the
 /// sink its reader feeds.
 ///
@@ -937,7 +999,16 @@ async fn reconfigure_managed(
         .serial_port
         .as_ref()
         .map(Arc::clone)
-        .ok_or_else(|| PortManagerError::NoHardware(name.to_string()))?;
+        .ok_or_else(|| no_hardware(name.to_string()));
+    let handle = match handle {
+        Ok(handle) => handle,
+        // The demo has no line to set; it takes the new settings as they are.
+        Err(PortManagerError::Demo(_)) => {
+            port.config = config;
+            return Ok(());
+        }
+        Err(e) => return Err(e),
+    };
 
     let mut guard = handle.lock().await;
     let result = reconfigure_serial_port(&mut guard, &config)
