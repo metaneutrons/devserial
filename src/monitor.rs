@@ -714,7 +714,8 @@ fn ios_system_font() -> Option<String> {
 const NO_LOCAL_PORTS: &str = "Apple does not yet allow devserial its own drivers for USB serial \
      adapters on iPad and iPhone, so this device can only reach the serial \
      ports of other machines. Choose a daemon above: one found on this \
-     network, or user@host over SSH.";
+     network, or user@host over SSH. Demo shows devserial with a simulated \
+     board, without a computer or a device.";
 
 /// Install fonts and spacing.
 ///
@@ -850,6 +851,7 @@ pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), St
         last_zoom: stored_zoom().unwrap_or(1.0),
         touch_scale: stored_zoom().unwrap_or(1.0),
         touch_scale_saved: stored_zoom().unwrap_or(1.0),
+        pinch: PinchTracker::default(),
         quit_question: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
@@ -912,6 +914,7 @@ fn run_monitor_inner(
         last_zoom: stored_zoom().unwrap_or(1.0),
         touch_scale: stored_zoom().unwrap_or(1.0),
         touch_scale_saved: stored_zoom().unwrap_or(1.0),
+        pinch: PinchTracker::default(),
         quit_question: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
@@ -1419,7 +1422,14 @@ fn framing_controls(ui: &mut egui::Ui, id: &str, config: &mut PortConfig) {
 /// drawing while it waits.
 type Pending<T> = Option<std::sync::mpsc::Receiver<Result<T, String>>>;
 
+#[allow(
+    clippy::struct_excessive_bools,
+    reason = "independent switches of one dialog, not a state machine"
+)]
 pub struct PortConfigDialogState {
+    /// On a device without ports of its own: the demo was chosen, served by
+    /// a daemon inside the app. Elsewhere the demo is one of the local ports.
+    pub demo: bool,
     pub available_ports: Vec<String>,
     pub selected_port: String,
     pub custom_port: String,
@@ -1499,6 +1509,7 @@ impl PortConfigDialogState {
             paired: false,
             pair_offer: None,
             pair_error: None,
+            demo: false,
         };
         state.rescan(&[]);
         if !has_local_ports() && state.remote_input.trim().is_empty() {
@@ -1555,12 +1566,6 @@ impl PortConfigDialogState {
                 self.daemon_note = Some(("Asking the daemon for its ports…".to_string(), false));
                 return;
             }
-            Ok(_) if !has_local_ports() => {
-                self.available_ports.clear();
-                self.listing = None;
-                self.daemon_note = None;
-                return;
-            }
             Ok(_) => {
                 self.listing = None;
                 self.daemon_note = None;
@@ -1572,7 +1577,13 @@ impl PortConfigDialogState {
                 return;
             }
         }
-        self.available_ports = crate::port_manager::available_ports();
+        // A device without serial ports of its own still has the demo, which
+        // the daemon in the app itself serves.
+        self.available_ports = if has_local_ports() {
+            crate::demo::with_demo(crate::port_manager::available_ports())
+        } else {
+            vec![crate::demo::DEMO_PORT.to_string()]
+        };
         self.preselect(active_ports);
     }
 
@@ -1816,6 +1827,9 @@ impl PortConfigDialogState {
     /// Point the dialog at a daemon and list its ports.
     fn choose_daemon(&mut self, destination: String, discovered: bool, active_ports: &[String]) {
         self.discovered_destination = discovered.then(|| destination.clone());
+        if !destination.is_empty() {
+            self.demo = false;
+        }
         self.remote_input = destination;
         self.selected_port.clear();
         self.error_message = None;
@@ -1875,7 +1889,22 @@ impl PortConfigDialogState {
         let here = self.remote_input.trim().is_empty();
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
-            if has_local_ports() && ui.selectable_label(here, "This machine").clicked() && !here {
+            let (label, hint) = if has_local_ports() {
+                ("This machine", "The daemon on this machine")
+            } else {
+                (
+                    "Demo",
+                    "A simulated board inside the app, to try devserial without a computer \
+                     and a device",
+                )
+            };
+            let selected = here && (has_local_ports() || self.demo);
+            if ui
+                .selectable_label(selected, label)
+                .on_hover_text(hint)
+                .clicked()
+                && !selected
+            {
                 chosen = Some((String::new(), false));
             }
             for found in &self.found {
@@ -1895,6 +1924,7 @@ impl PortConfigDialogState {
             }
         });
         if let Some((destination, discovered)) = chosen {
+            self.demo = !has_local_ports() && destination.is_empty();
             self.choose_daemon(destination, discovered, active_ports);
         }
 
@@ -1977,7 +2007,7 @@ impl PortConfigDialogState {
         // Without ports of its own and without a daemon chosen, there is
         // nothing to configure yet: say why instead of showing a form that
         // cannot be used. While a daemon waits for its code, the form waits.
-        let no_daemon = !has_local_ports() && self.remote_input.trim().is_empty();
+        let no_daemon = !has_local_ports() && !self.demo && self.remote_input.trim().is_empty();
         if no_daemon || self.pair_offer.is_some() {
             if no_daemon {
                 ui.separator();
@@ -3062,6 +3092,8 @@ struct MultiMonitorApp {
     touch_scale: f32,
     /// The touch scale as it was last written to the settings store.
     touch_scale_saved: f32,
+    /// The fingers on the screen and the pinch they make, if any.
+    pinch: PinchTracker,
     /// The question on quit while it is shown (#114).
     quit_question: Option<QuitQuestion>,
     /// Whether quitting has been decided, so the window may close.
@@ -3485,6 +3517,109 @@ impl MultiMonitorApp {
     }
 }
 
+/// Follows the fingers on a touch screen in physical pixels and turns two or
+/// more of them into a scale.
+///
+/// egui's own `zoom_delta` compares the fingers between two frames in egui
+/// points. A pinch changes the size of a point, and egui keeps the old
+/// position of a finger that did not move, so the next frames mix positions
+/// at two sizes: the scale jumped with each frame, most of all with one finger
+/// held still. Here every position is in pixels, and the scale is the spread
+/// of the fingers against their spread when the pinch began, so nothing adds
+/// up from frame to frame.
+#[derive(Default)]
+struct PinchTracker {
+    /// Each finger's position in physical pixels.
+    fingers: std::collections::HashMap<u64, egui::Vec2>,
+    /// The zoom factor the backend used for the touch events of the next frame.
+    event_zoom: Option<f32>,
+    /// The pinch in progress.
+    gesture: Option<Pinch>,
+}
+
+struct Pinch {
+    /// How many fingers make it; another finger starts a new one.
+    fingers: usize,
+    /// The spread of the fingers, in pixels, the scale is measured against.
+    spread: f32,
+    /// The scale when the fingers were at that spread.
+    scale: f32,
+    /// Whether the fingers have spread or closed far enough to count as a
+    /// pinch, so two fingers resting or scrolling do not change the size.
+    started: bool,
+}
+
+impl PinchTracker {
+    /// The relative change of spread that starts a pinch.
+    const THRESHOLD: f32 = 0.04;
+
+    /// Reads this frame's touch events and returns the scale a pinch asks for,
+    /// or `None` while fewer than two fingers touch the screen.
+    fn update(&mut self, ctx: &egui::Context, scale: f32) -> Option<f32> {
+        // egui-winit turned the pixels into points with the zoom factor of the
+        // previous frame; egui only takes over a new factor when a frame begins.
+        let zoom = ctx.zoom_factor();
+        let points_to_pixels =
+            self.event_zoom.unwrap_or(zoom) * ctx.native_pixels_per_point().unwrap_or(1.0);
+        self.event_zoom = Some(zoom);
+        ctx.input(|input| {
+            for event in &input.raw.events {
+                if let egui::Event::Touch { id, phase, pos, .. } = *event {
+                    match phase {
+                        egui::TouchPhase::Start | egui::TouchPhase::Move => {
+                            self.fingers.insert(id.0, pos.to_vec2() * points_to_pixels);
+                        }
+                        egui::TouchPhase::End | egui::TouchPhase::Cancel => {
+                            self.fingers.remove(&id.0);
+                        }
+                    }
+                }
+            }
+        });
+
+        let Some(spread) = spread(self.fingers.values().copied()) else {
+            self.gesture = None;
+            return None;
+        };
+        let count = self.fingers.len();
+        let gesture = match &mut self.gesture {
+            Some(gesture) if gesture.fingers == count => gesture,
+            _ => self.gesture.insert(Pinch {
+                fingers: count,
+                spread,
+                scale,
+                started: false,
+            }),
+        };
+        if !gesture.started {
+            if (spread / gesture.spread - 1.0).abs() < Self::THRESHOLD {
+                return Some(gesture.scale);
+            }
+            // Measured from here, so the size does not jump by the threshold.
+            gesture.started = true;
+            gesture.spread = spread;
+        }
+        Some(gesture.scale * spread / gesture.spread)
+    }
+}
+
+/// The mean distance of the points from their centre, or `None` for fewer
+/// than two points or points too close together to measure.
+fn spread(points: impl Iterator<Item = egui::Vec2> + Clone) -> Option<f32> {
+    // A hand has few fingers: the count converts to `f32` without loss.
+    let count = u16::try_from(points.clone().count()).ok()?;
+    if count < 2 {
+        return None;
+    }
+    let count = f32::from(count);
+    let centre = points
+        .clone()
+        .fold(egui::Vec2::ZERO, |sum, point| sum + point)
+        / count;
+    let spread = points.map(|point| (point - centre).length()).sum::<f32>() / count;
+    (spread >= 1.0).then_some(spread)
+}
+
 impl MultiMonitorApp {
     /// Scale the interface for a touch screen: a size fitted to the screen
     /// width, times the person's own scale.
@@ -3510,9 +3645,9 @@ impl MultiMonitorApp {
         } else {
             self.touch_scale
         };
-        let pinch = ctx.input(|i| i.multi_touch().map(|touch| touch.zoom_delta));
-        if let Some(delta) = pinch {
-            scale *= delta;
+        let pinch = self.pinch.update(ctx, scale);
+        if let Some(pinched) = pinch {
+            scale = pinched;
         }
         // Never so large that the form no longer fits across the screen.
         let widest = (width / NEEDED_WIDTH).max(fitted);
@@ -7135,6 +7270,7 @@ mod quit_tests {
             last_zoom: 1.0,
             touch_scale: 1.0,
             touch_scale_saved: 1.0,
+            pinch: PinchTracker::default(),
             quit_question: None,
             quit_resolved: false,
             skill_offer: None,
@@ -7867,5 +8003,101 @@ mod terminal_view_tests {
             .map(|segment| segment.text.as_str())
             .collect();
         assert_eq!(text, " ab c");
+    }
+}
+
+#[cfg(test)]
+mod pinch_tests {
+    use super::PinchTracker;
+    use eframe::egui;
+
+    const NATIVE: f32 = 2.0;
+
+    /// One frame: touch events at positions in pixels, turned into points the
+    /// way egui-winit does, with the zoom factor egui had before the frame.
+    fn frame(
+        ctx: &egui::Context,
+        tracker: &mut PinchTracker,
+        scale: f32,
+        touches: &[(u64, egui::TouchPhase, f32)],
+    ) -> Option<f32> {
+        let to_points = ctx.zoom_factor() * NATIVE;
+        let mut input = egui::RawInput::default();
+        input
+            .viewports
+            .entry(egui::ViewportId::ROOT)
+            .or_default()
+            .native_pixels_per_point = Some(NATIVE);
+        for &(id, phase, x) in touches {
+            input.events.push(egui::Event::Touch {
+                device_id: egui::TouchDeviceId(1),
+                id: egui::TouchId(id),
+                phase,
+                pos: egui::pos2(x / to_points, 100.0 / to_points),
+                force: None,
+            });
+        }
+        let mut result = None;
+        let mut output = ctx.run_ui(input, |ui| result = tracker.update(ui.ctx(), scale));
+        output.textures_delta.clear();
+        result
+    }
+
+    #[test]
+    fn the_scale_follows_the_spread_of_the_fingers_across_a_zoom_change() {
+        use egui::TouchPhase::{End, Move, Start};
+        let ctx = egui::Context::default();
+        let mut tracker = PinchTracker::default();
+
+        // Two fingers 200 pixels apart: no pinch yet.
+        assert_eq!(
+            frame(
+                &ctx,
+                &mut tracker,
+                1.0,
+                &[(1, Start, 100.0), (2, Start, 300.0)]
+            ),
+            Some(1.0)
+        );
+        // Spreading past the threshold starts the pinch without a jump.
+        assert_eq!(
+            frame(&ctx, &mut tracker, 1.0, &[(2, Move, 400.0)]),
+            Some(1.0)
+        );
+        // From 300 to 450 pixels apart, the first finger held still: 1.5.
+        let scale = frame(&ctx, &mut tracker, 1.0, &[(2, Move, 550.0)]).unwrap();
+        assert!((scale - 1.5).abs() < 1e-4, "{scale}");
+
+        // The interface grows; the fingers do not move. The size stays put,
+        // although the still finger's position in points is now stale.
+        ctx.set_zoom_factor(1.5);
+        let _ = frame(&ctx, &mut tracker, scale, &[]);
+        let still = frame(&ctx, &mut tracker, scale, &[]).unwrap();
+        assert!((still - 1.5).abs() < 1e-4, "{still}");
+
+        // From 300 to 600 pixels apart, measured at the new zoom: 2.0.
+        let wider = frame(&ctx, &mut tracker, still, &[(2, Move, 700.0)]).unwrap();
+        assert!((wider - 2.0).abs() < 1e-4, "{wider}");
+
+        // Lifting a finger ends the pinch.
+        assert_eq!(frame(&ctx, &mut tracker, wider, &[(2, End, 700.0)]), None);
+    }
+
+    #[test]
+    fn two_resting_fingers_do_not_change_the_size() {
+        use egui::TouchPhase::{Move, Start};
+        let ctx = egui::Context::default();
+        let mut tracker = PinchTracker::default();
+        frame(
+            &ctx,
+            &mut tracker,
+            1.3,
+            &[(1, Start, 100.0), (2, Start, 300.0)],
+        );
+        // Three percent wider is within the threshold.
+        assert_eq!(
+            frame(&ctx, &mut tracker, 1.3, &[(2, Move, 306.0)]),
+            Some(1.3)
+        );
     }
 }

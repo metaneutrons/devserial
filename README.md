@@ -424,6 +424,8 @@ devserial close /dev/ttyUSB0
 
 `open` is idempotent. Applying it to an already open port reconfigures that port instead of failing. Invalid values are rejected by the parser, so a typo in `--parity` can never be silently downgraded to no parity.
 
+**The demo port.** `list` always ends with `demo`, a simulated Linux board that the daemon plays itself, so devserial can be tried without a device. It boots, asks for a login (any name and password), answers a small shell (`help` lists what it knows) and logs a kernel message or a warning now and then. It is captured, searched and exported like any other port. It has no control lines: DTR, RTS, BREAK, the reset sequences and flashing are refused, and a new baud rate is taken without effect. The iPhone and iPad app, which has no serial ports of its own, offers it as Demo in the connect form and runs a daemon inside the app for it.
+
 ### Reading
 
 ```bash

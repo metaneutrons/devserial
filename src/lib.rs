@@ -14,6 +14,7 @@ pub mod cli;
 pub mod color;
 pub mod config;
 pub mod control;
+pub mod demo;
 pub mod discovery;
 pub mod engine;
 #[cfg(feature = "esp")]
