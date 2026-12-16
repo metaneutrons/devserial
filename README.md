@@ -1422,3 +1422,7 @@ for it. The `or later` option applies from the next release onwards.
 The GUI embeds five typefaces under OFL-1.1, UFL-1.0 and MIT. Their notices and
 licence texts travel with every binary, in
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [licenses/](licenses).
+
+Contributions are licensed under Apache-2.0 through the
+[Contribution Licence](CONTRIBUTION-LICENSE.md). See the
+[contribution guide](CONTRIBUTING.md) for the acceptance process.
