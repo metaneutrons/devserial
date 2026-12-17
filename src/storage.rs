@@ -94,6 +94,15 @@ const PRAGMAS: &str = "PRAGMA busy_timeout=5000;";
 const WRITE_PRAGMAS: &str = "PRAGMA journal_mode=WAL;
      PRAGMA synchronous=NORMAL;";
 
+/// One command of the send history, as the searchable list shows it.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SendHistoryEntry {
+    /// What was sent, without the line ending.
+    pub command: String,
+    /// When it was last sent, in nanoseconds since the Unix epoch.
+    pub timestamp_ns: i64,
+}
+
 /// Capture schema. The single definition, used by file and in-memory databases
 /// alike so that tests exercise the same tables as production.
 const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS lines (
@@ -812,6 +821,69 @@ impl SqliteStorage {
         Ok(history)
     }
 
+    /// The send history for the searchable list: each command once, at the
+    /// time it was last sent, newest first.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn load_send_history_entries(
+        &self,
+        limit: u32,
+    ) -> Result<Vec<SendHistoryEntry>, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare_cached(
+            // Older daemons kept a command with the line ending it was sent
+            // with; without it, it is the same command.
+            "SELECT rtrim(command, char(13, 10)) AS bare, MAX(timestamp_ns), MAX(id) AS last \
+             FROM send_history WHERE bare <> '' GROUP BY bare ORDER BY last DESC LIMIT ?1",
+        )?;
+        let rows = stmt.query_map(params![limit], |row| {
+            Ok(SendHistoryEntry {
+                command: row.get(0)?,
+                timestamp_ns: row.get(1)?,
+            })
+        })?;
+        let entries = rows.collect::<Result<Vec<_>, _>>()?;
+        drop(stmt);
+        drop(conn);
+        Ok(entries)
+    }
+
+    /// Delete every occurrence of a command from the send history, also
+    /// where it was kept with a line ending.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn delete_send_history_command(&self, command: &str) -> Result<(), StorageError> {
+        let conn = self
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute(
+            "DELETE FROM send_history WHERE rtrim(command, char(13, 10)) = ?1",
+            params![command],
+        )?;
+        drop(conn);
+        Ok(())
+    }
+
+    /// Delete the whole send history of this port.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn clear_send_history(&self) -> Result<(), StorageError> {
+        let conn = self
+            .write_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        conn.execute("DELETE FROM send_history", [])?;
+        drop(conn);
+        Ok(())
+    }
+
     /// Trim buffer to keep only the most recent `max_lines`. No-op if 0.
     ///
     /// # Errors
@@ -872,6 +944,43 @@ mod tests {
 
     fn make_storage() -> SqliteStorage {
         SqliteStorage::open_memory().unwrap()
+    }
+
+    #[test]
+    fn send_history_entries_are_unique_and_newest_first() {
+        let s = make_storage();
+        for command in ["ls", "uname -a", "ls", "df -h"] {
+            s.append_send_history(command).unwrap();
+        }
+        let entries = s.load_send_history_entries(10).unwrap();
+        let commands: Vec<_> = entries.iter().map(|e| e.command.as_str()).collect();
+        assert_eq!(commands, ["df -h", "ls", "uname -a"]);
+        assert_eq!(s.load_send_history_entries(2).unwrap().len(), 2);
+    }
+
+    #[test]
+    fn send_history_entries_ignore_a_kept_line_ending() {
+        let s = make_storage();
+        for command in ["ls\r\n", "ls", "uname -a\n", "\r\n"] {
+            s.append_send_history(command).unwrap();
+        }
+        let entries = s.load_send_history_entries(10).unwrap();
+        let commands: Vec<_> = entries.iter().map(|e| e.command.as_str()).collect();
+        assert_eq!(commands, ["uname -a", "ls"]);
+        s.delete_send_history_command("ls").unwrap();
+        assert_eq!(s.load_send_history(10).unwrap(), ["uname -a\n", "\r\n"]);
+    }
+
+    #[test]
+    fn send_history_delete_removes_every_occurrence() {
+        let s = make_storage();
+        for command in ["ls", "reboot", "ls", "reboot"] {
+            s.append_send_history(command).unwrap();
+        }
+        s.delete_send_history_command("reboot").unwrap();
+        assert_eq!(s.load_send_history(10).unwrap(), ["ls", "ls"]);
+        s.clear_send_history().unwrap();
+        assert_eq!(s.load_send_history(10).unwrap(), Vec::<String>::new());
     }
 
     #[test]

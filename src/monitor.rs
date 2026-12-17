@@ -59,6 +59,214 @@ fn filter_shortcut_pressed(input: &egui::InputState) -> bool {
         && input.key_pressed(egui::Key::F)
 }
 
+/// How many distinct commands the send history list reads.
+const HISTORY_LIST_LIMIT: u32 = 1000;
+
+/// Whether Cmd+L (Ctrl+L off Apple systems) was pressed: the send field,
+/// as Cmd+L is the address field of a browser.
+fn input_shortcut_pressed(input: &egui::InputState) -> bool {
+    input.modifiers.command
+        && !input.modifiers.shift
+        && !input.modifiers.alt
+        && input.key_pressed(egui::Key::L)
+}
+
+/// Whether the key of the send history was pressed: Cmd+Y on Apple systems,
+/// the key of Safari's history, and Ctrl+H elsewhere, where Ctrl+Y is redo.
+fn history_shortcut_pressed(input: &egui::InputState, apple: bool) -> bool {
+    input.modifiers.command
+        && !input.modifiers.shift
+        && !input.modifiers.alt
+        && input.key_pressed(if apple { egui::Key::Y } else { egui::Key::H })
+}
+
+/// The key of the send history, as the hover texts name it.
+const fn history_shortcut_label(apple: bool) -> &'static str {
+    if apple { "Cmd+Y" } else { "Ctrl+H" }
+}
+
+/// The key of the send field, as the hover texts name it.
+const fn input_shortcut_label(apple: bool) -> &'static str {
+    if apple { "Cmd+L" } else { "Ctrl+L" }
+}
+
+/// The searchable list of what was sent, open above the send field.
+struct HistoryPopup {
+    /// What is typed into its search field.
+    query: String,
+    /// The history of the port, each command once, newest first.
+    entries: Vec<crate::storage::SendHistoryEntry>,
+    /// The highlighted row, counted among the matches.
+    selected: usize,
+    /// The search field takes the cursor in the next frame.
+    focus_query: bool,
+    /// The question before the whole history is deleted is showing.
+    confirm_clear: bool,
+    /// Reading or changing the history failed.
+    error: Option<String>,
+}
+
+/// What the send history list asks the window to do.
+enum HistoryAction {
+    /// Put the command into the send field, to be edited or sent.
+    Take(String),
+    /// Send the command at once.
+    Send(String),
+    /// Delete every occurrence of the command from the history.
+    Delete(String),
+    /// Delete the whole history of the port.
+    Clear,
+    /// Close the list.
+    Close,
+}
+
+/// The keys of the send history list. They are taken before its search field
+/// sees them: Enter would end its editing and the arrows would move its cursor.
+fn history_keys(
+    ctx: &egui::Context,
+    popup: &mut HistoryPopup,
+    matches: &[usize],
+) -> Option<HistoryAction> {
+    let last = matches.len().saturating_sub(1);
+    ctx.input_mut(|i| {
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::Escape) {
+            return Some(HistoryAction::Close);
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowDown) {
+            popup.selected = (popup.selected + 1).min(last);
+        }
+        if i.consume_key(egui::Modifiers::NONE, egui::Key::ArrowUp) {
+            popup.selected = popup.selected.saturating_sub(1);
+        }
+        let chosen = matches
+            .get(popup.selected)
+            .map(|&index| popup.entries[index].command.clone());
+        if i.consume_key(egui::Modifiers::COMMAND, egui::Key::Enter) {
+            chosen.map(HistoryAction::Send)
+        } else if i.consume_key(egui::Modifiers::NONE, egui::Key::Enter) {
+            chosen.map(HistoryAction::Take)
+        } else {
+            None
+        }
+    })
+}
+
+/// The matching commands of the send history, one row each: the command, its
+/// age and a button that deletes it. Rows are taller on a touch screen.
+fn history_rows(
+    ui: &mut egui::Ui,
+    popup: &HistoryPopup,
+    matches: &[usize],
+    touch: bool,
+) -> Option<HistoryAction> {
+    if matches.is_empty() {
+        ui.weak(if popup.entries.is_empty() {
+            "Nothing sent yet."
+        } else {
+            "No command matches."
+        });
+        return None;
+    }
+    let now_ns = chrono::Utc::now().timestamp_nanos_opt().unwrap_or(0);
+    let row_height = if touch { 36.0 } else { 0.0 };
+    let mut action = None;
+    for (row, &index) in matches.iter().enumerate() {
+        let entry = &popup.entries[index];
+        let selected = row == popup.selected;
+        ui.horizontal(|ui| {
+            ui.set_min_height(row_height);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .small_button("\u{2715}")
+                    .on_hover_text("Delete from the history")
+                    .clicked()
+                {
+                    action = Some(HistoryAction::Delete(entry.command.clone()));
+                }
+                ui.weak(crate::send_history::age(entry.timestamp_ns, now_ns));
+                let response = history_row(ui, &entry.command, selected, row_height)
+                    .on_hover_text("Click to put it into the send field, double-click to send it");
+                if selected {
+                    response.scroll_to_me(None);
+                }
+                if response.double_clicked() {
+                    action = Some(HistoryAction::Send(entry.command.clone()));
+                } else if response.clicked() {
+                    action = Some(HistoryAction::Take(entry.command.clone()));
+                }
+            });
+        });
+    }
+    action
+}
+
+/// One command in the send history list: left-aligned in the font of the
+/// send field, cut off with an ellipsis where the row ends, highlighted when
+/// chosen. A selectable button would centre the text.
+fn history_row(ui: &mut egui::Ui, command: &str, selected: bool, height: f32) -> egui::Response {
+    let height = height.max(ui.spacing().interact_size.y);
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), height),
+        egui::Sense::click(),
+    );
+    let visuals = ui.style().interact_selectable(&response, selected);
+    if selected || response.hovered() {
+        ui.painter()
+            .rect_filled(rect, visuals.corner_radius, visuals.weak_bg_fill);
+    }
+    let padding = ui.spacing().button_padding.x;
+    let font = egui::TextStyle::Monospace.resolve(ui.style());
+    let mut job =
+        egui::text::LayoutJob::simple_singleline(command.to_owned(), font, visuals.text_color());
+    job.wrap =
+        egui::text::TextWrapping::truncate_at_width((rect.width() - padding - padding).max(0.0));
+    let galley = ui.painter().layout_job(job);
+    let top_left = egui::pos2(
+        rect.left() + padding,
+        rect.center().y - galley.size().y / 2.0,
+    );
+    ui.painter().galley(top_left, galley, visuals.text_color());
+    response
+}
+
+/// The foot of the send history list: the keys, and clearing the history
+/// after a question.
+fn history_footer(
+    ui: &mut egui::Ui,
+    popup: &mut HistoryPopup,
+    apple: bool,
+) -> Option<HistoryAction> {
+    let mut action = None;
+    ui.horizontal(|ui| {
+        if popup.confirm_clear {
+            ui.label("Delete the whole send history of this port?");
+            if ui.button("Delete").clicked() {
+                action = Some(HistoryAction::Clear);
+            }
+            if ui.button("Keep").clicked() {
+                popup.confirm_clear = false;
+            }
+            return;
+        }
+        ui.weak(format!(
+            "\u{2191}\u{2193} choose \u{00b7} Enter edit \u{00b7} {} send \u{00b7} Esc close",
+            if apple { "Cmd+Enter" } else { "Ctrl+Enter" }
+        ));
+        ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+            if ui
+                .add_enabled(
+                    !popup.entries.is_empty(),
+                    egui::Button::new("Clear History\u{2026}").small(),
+                )
+                .clicked()
+            {
+                popup.confirm_clear = true;
+            }
+        });
+    });
+    action
+}
+
 /// Give a text field the cursor and select what is in it, so that typing
 /// replaces the old text, as in the find field of other applications.
 fn focus_text_field(ctx: &egui::Context, id: egui::Id, text: &str) {
@@ -2176,6 +2384,15 @@ pub struct PortMonitorState {
     control_codes: bool,
     /// The filter field takes the cursor in the next frame (Cmd+F).
     focus_filter: bool,
+    /// The send field takes the cursor in the next frame (Cmd+L).
+    focus_input: bool,
+    /// The searchable send history, while it is open.
+    history_popup: Option<HistoryPopup>,
+    /// Where the send field was drawn, to anchor the history above it.
+    input_rect: Option<egui::Rect>,
+    /// Where the button of the history was drawn: a click there toggles
+    /// the list and does not count as a click outside it.
+    history_button_rect: Option<egui::Rect>,
     dtr_state: SignalLine,
     rts_state: SignalLine,
     last_id: i64,
@@ -2364,6 +2581,10 @@ impl PortMonitorState {
             hex_view: false,
             control_codes: true,
             focus_filter: false,
+            focus_input: false,
+            history_popup: None,
+            input_rect: None,
+            history_button_rect: None,
             dtr_state: SignalLine::Unknown,
             rts_state: SignalLine::Unknown,
             last_id: i64::MAX,
@@ -2922,6 +3143,7 @@ impl PortMonitorState {
         }
 
         self.poll_filter_shortcut(ui);
+        self.poll_input_shortcuts(ui);
 
         // Toolbar (top)
         let ctx = ui.ctx().clone();
@@ -3010,6 +3232,10 @@ impl PortMonitorState {
         }
 
         self.render_capture_questions(ui.ctx());
+
+        if self.history_popup.is_some() {
+            self.render_history_popup(ui.ctx());
+        }
 
         // Compute context-aware edit state for macOS menu bar (Cut / Copy / Paste / Select All)
         let focused_id = ui.ctx().memory(egui::Memory::focused);
@@ -5807,13 +6033,26 @@ impl PortMonitorState {
     fn render_input(&mut self, ui: &mut egui::Ui) {
         ui.horizontal(|ui| {
             let input_id = egui::Id::unique(format!("input_text_{}", self.view_key()));
-            let response = ui.add(
-                egui::TextEdit::singleline(&mut self.input)
-                    .id(input_id)
-                    .desired_width(ui.available_width() - 130.0)
-                    .font(egui::TextStyle::Monospace)
-                    .hint_text("Send data... (Up/Down for history)"),
-            );
+            if std::mem::take(&mut self.focus_input) {
+                focus_text_field(ui.ctx(), input_id, &self.input);
+            }
+            let apple = ui.ctx().os().is_mac();
+            let response = ui
+                .add(
+                    egui::TextEdit::singleline(&mut self.input)
+                        .id(input_id)
+                        .desired_width(ui.available_width() - 168.0)
+                        .font(egui::TextStyle::Monospace)
+                        .hint_text(format!(
+                            "Send data... (Up/Down for history, {} to search)",
+                            history_shortcut_label(apple)
+                        )),
+                )
+                .on_hover_text(format!(
+                    "{} puts the cursor here from anywhere in the window",
+                    input_shortcut_label(apple)
+                ));
+            self.input_rect = Some(response.rect);
 
             response.context_menu(|ui| {
                 text_edit_context_menu(ui, &mut self.input);
@@ -5834,7 +6073,27 @@ impl PortMonitorState {
                     self.history_up();
                 } else if ui.input(|i| i.key_pressed(egui::Key::ArrowDown)) {
                     self.history_down();
+                } else if ui.input(|i| {
+                    // Ctrl+R, the history search of the shells.
+                    i.modifiers.ctrl
+                        && !i.modifiers.shift
+                        && !i.modifiers.alt
+                        && i.key_pressed(egui::Key::R)
+                }) && self.history_popup.is_none()
+                {
+                    self.toggle_history_popup();
                 }
+            }
+
+            let history_button = ui
+                .add(egui::Button::new("\u{1f558}").selected(self.history_popup.is_some()))
+                .on_hover_text(format!(
+                    "Search everything sent on this port ({})",
+                    history_shortcut_label(apple)
+                ));
+            self.history_button_rect = Some(history_button.rect);
+            if history_button.clicked() {
+                self.toggle_history_popup();
             }
 
             let send = ui.button("Send").clicked()
@@ -6245,6 +6504,192 @@ impl PortMonitorState {
             || ui.input(filter_shortcut_pressed)
         {
             self.focus_filter = true;
+        }
+    }
+
+    /// Cmd+L puts the cursor in the send field and Cmd+Y opens the send
+    /// history; on macOS both come from the Edit menu. From the terminal view
+    /// either returns to the lines, where the send field is.
+    fn poll_input_shortcuts(&mut self, ui: &egui::Ui) {
+        let apple = ui.ctx().os().is_mac();
+        // Where Ctrl is the command key, the terminal needs Ctrl+L and
+        // Ctrl+H for the device while it holds the keyboard.
+        let free = !self.terminal_focused || apple;
+        if platform::take_menu_request(MenuRequest::FocusInput)
+            || (free && ui.input(input_shortcut_pressed))
+        {
+            self.leave_terminal_view();
+            self.history_popup = None;
+            self.focus_input = true;
+        }
+        if platform::take_menu_request(MenuRequest::SendHistory)
+            || (free && ui.input(|i| history_shortcut_pressed(i, apple)))
+        {
+            self.leave_terminal_view();
+            self.toggle_history_popup();
+        }
+    }
+
+    /// Back from the terminal view to the lines, giving up the keyboard.
+    fn leave_terminal_view(&mut self) {
+        if !self.terminal_view {
+            return;
+        }
+        self.terminal_view = false;
+        self.terminal_focused = false;
+        if let Some(link) = self.terminal_link() {
+            link.set_active(false);
+        }
+    }
+
+    /// Open the send history, or close it when it is open.
+    fn toggle_history_popup(&mut self) {
+        if self.history_popup.take().is_some() {
+            self.focus_input = true;
+            return;
+        }
+        let (entries, error) = match self.storage.load_send_history_entries(HISTORY_LIST_LIMIT) {
+            Ok(entries) => (entries, None),
+            Err(e) => (
+                Vec::new(),
+                Some(format!("Cannot read the send history: {e}")),
+            ),
+        };
+        self.history_popup = Some(HistoryPopup {
+            query: String::new(),
+            entries,
+            selected: 0,
+            focus_query: true,
+            confirm_clear: false,
+            error,
+        });
+    }
+
+    /// The send history above the send field: a search field, the matching
+    /// commands newest first, and the keys to pick one.
+    fn render_history_popup(&mut self, ctx: &egui::Context) {
+        let Some(anchor) = self.input_rect else {
+            return;
+        };
+        if self.terminal_view {
+            self.history_popup = None;
+            return;
+        }
+        let apple = ctx.os().is_mac();
+        let touch = ctx.input(egui::InputState::any_touches) || cfg!(target_os = "ios");
+        let view_key = self.view_key();
+        let Some(popup) = self.history_popup.as_mut() else {
+            return;
+        };
+
+        let query = crate::send_history::Query::parse(&popup.query);
+        let matches = crate::send_history::matching(&popup.entries, &query);
+        popup.selected = popup.selected.min(matches.len().saturating_sub(1));
+        let mut action = history_keys(ctx, popup, &matches);
+
+        let width = anchor.width().clamp(280.0, 640.0);
+        let shown = egui::Area::new(egui::Id::unique(format!("send_history_{view_key}")))
+            .order(egui::Order::Foreground)
+            .pivot(egui::Align2::LEFT_BOTTOM)
+            .fixed_pos(anchor.left_top() - egui::vec2(0.0, 6.0))
+            .constrain(true)
+            .show(ctx, |ui| {
+                egui::Frame::popup(ui.style()).show(ui, |ui| {
+                    ui.set_width(width);
+                    let query_id = egui::Id::unique(format!("send_history_query_{view_key}"));
+                    let field = ui.add(
+                        egui::TextEdit::singleline(&mut popup.query)
+                            .id(query_id)
+                            .desired_width(f32::INFINITY)
+                            .hint_text("Search the send history (re: for a regular expression)"),
+                    );
+                    if std::mem::take(&mut popup.focus_query) {
+                        field.request_focus();
+                    }
+                    if field.changed() {
+                        popup.selected = 0;
+                    }
+                    let red = egui::Color32::from_rgb(255, 120, 100);
+                    if let crate::send_history::Query::Invalid(reason) = &query {
+                        ui.colored_label(red, reason);
+                    }
+                    if let Some(error) = &popup.error {
+                        ui.colored_label(red, error);
+                    }
+                    egui::ScrollArea::vertical()
+                        .max_height(if touch { 420.0 } else { 300.0 })
+                        .auto_shrink([false, true])
+                        .show(ui, |ui| {
+                            if let Some(chosen) = history_rows(ui, popup, &matches, touch) {
+                                action = Some(chosen);
+                            }
+                        });
+                    ui.separator();
+                    if let Some(chosen) = history_footer(ui, popup, apple) {
+                        action = Some(chosen);
+                    }
+                });
+            });
+
+        // A click outside closes the list, except on its own button, which
+        // closes it by itself.
+        let on_button = ctx
+            .pointer_interact_pos()
+            .zip(self.history_button_rect)
+            .is_some_and(|(pos, rect)| rect.contains(pos));
+        if action.is_none() && shown.response.clicked_elsewhere() && !on_button {
+            action = Some(HistoryAction::Close);
+        }
+        if let Some(action) = action {
+            self.apply_history_action(action);
+        }
+    }
+
+    /// Carry out what the send history list asked for.
+    fn apply_history_action(&mut self, action: HistoryAction) {
+        match action {
+            HistoryAction::Close => {
+                self.history_popup = None;
+                self.focus_input = true;
+            }
+            HistoryAction::Take(command) => {
+                self.history_popup = None;
+                self.input = command;
+                self.history_idx = None;
+                self.focus_input = true;
+            }
+            HistoryAction::Send(command) => {
+                self.history_popup = None;
+                self.input = command;
+                self.history_idx = None;
+                self.send_input();
+                self.focus_input = true;
+            }
+            HistoryAction::Delete(command) => {
+                let result = self.storage.delete_send_history_command(&command);
+                self.history.retain(|c| *c != command);
+                self.history_idx = None;
+                if let Some(popup) = self.history_popup.as_mut() {
+                    popup.entries.retain(|e| e.command != command);
+                    popup.error = result
+                        .err()
+                        .map(|e| format!("Cannot delete from the send history: {e}"));
+                    popup.focus_query = true;
+                }
+            }
+            HistoryAction::Clear => {
+                let result = self.storage.clear_send_history();
+                self.history.clear();
+                self.history_idx = None;
+                if let Some(popup) = self.history_popup.as_mut() {
+                    popup.entries.clear();
+                    popup.confirm_clear = false;
+                    popup.error = result
+                        .err()
+                        .map(|e| format!("Cannot clear the send history: {e}"));
+                    popup.focus_query = true;
+                }
+            }
         }
     }
 
@@ -8098,6 +8543,258 @@ mod pinch_tests {
         assert_eq!(
             frame(&ctx, &mut tracker, 1.3, &[(2, Move, 306.0)]),
             Some(1.3)
+        );
+    }
+}
+
+#[cfg(test)]
+mod send_history_ui_tests {
+    use super::*;
+
+    /// Bytes the window wrote to the port.
+    #[derive(Clone, Default)]
+    struct Port(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Port {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    /// A window over a port that has sent three commands, `df -h` last.
+    fn window() -> (PortMonitorState, Port) {
+        let storage = crate::storage::SqliteStorage::open_memory().expect("storage");
+        for command in ["uname -a", "ls", "df -h"] {
+            storage.append_send_history(command).unwrap();
+        }
+        let history = storage.load_send_history(500).unwrap();
+        let mut monitor = PortMonitorState::new(
+            "demo".to_string(),
+            "115200 8N1".to_string(),
+            storage,
+            history,
+            None,
+        );
+        let port = Port::default();
+        monitor.writer = Some(Arc::new(std::sync::Mutex::new(Box::new(port.clone()))));
+        (monitor, port)
+    }
+
+    fn key(key: egui::Key, modifiers: egui::Modifiers) -> Vec<egui::Event> {
+        vec![
+            egui::Event::ModifiersChanged(modifiers),
+            egui::Event::Key {
+                key,
+                physical_key: Some(key),
+                pressed: true,
+                repeat: false,
+                modifiers,
+            },
+        ]
+    }
+
+    /// Draw the whole window for one frame with these events.
+    fn frame(ctx: &egui::Context, monitor: &mut PortMonitorState, events: Vec<egui::Event>) {
+        let raw = egui::RawInput {
+            events,
+            screen_rect: Some(egui::Rect::from_min_size(
+                egui::Pos2::ZERO,
+                egui::vec2(1000.0, 700.0),
+            )),
+            ..Default::default()
+        };
+        let mut output = ctx.run_ui(raw, |ui| monitor.render_ui(ui, None));
+        output.textures_delta.clear();
+    }
+
+    fn input_focused(ctx: &egui::Context, monitor: &PortMonitorState) -> bool {
+        let id = egui::Id::unique(format!("input_text_{}", monitor.view_key()));
+        ctx.memory(|memory| memory.has_focus(id))
+    }
+
+    fn history_key(ctx: &egui::Context) -> Vec<egui::Event> {
+        if ctx.os().is_mac() {
+            key(
+                egui::Key::Y,
+                egui::Modifiers::MAC_CMD | egui::Modifiers::COMMAND,
+            )
+        } else {
+            key(
+                egui::Key::H,
+                egui::Modifiers::CTRL | egui::Modifiers::COMMAND,
+            )
+        }
+    }
+
+    #[test]
+    fn the_shortcuts_are_the_keys_and_nothing_near_them() {
+        let pressed = |events: Vec<egui::Event>, apple: bool| {
+            let ctx = egui::Context::default();
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut seen = (false, false);
+            let mut output = ctx.run_ui(raw, |ui| {
+                seen = (
+                    ui.input(input_shortcut_pressed),
+                    ui.input(|i| history_shortcut_pressed(i, apple)),
+                );
+            });
+            output.textures_delta.clear();
+            seen
+        };
+        let command = egui::Modifiers::COMMAND;
+        assert_eq!(pressed(key(egui::Key::L, command), true), (true, false));
+        assert_eq!(pressed(key(egui::Key::Y, command), true), (false, true));
+        assert_eq!(pressed(key(egui::Key::H, command), false), (false, true));
+        // Ctrl+Y is redo off Apple systems, and Cmd+H hides the app on them.
+        assert_eq!(pressed(key(egui::Key::Y, command), false), (false, false));
+        assert_eq!(pressed(key(egui::Key::H, command), true), (false, false));
+        assert_eq!(
+            pressed(key(egui::Key::L, egui::Modifiers::NONE), true),
+            (false, false)
+        );
+        assert_eq!(
+            pressed(key(egui::Key::L, command | egui::Modifiers::SHIFT), true),
+            (false, false)
+        );
+    }
+
+    #[test]
+    fn the_send_field_takes_the_cursor_on_its_key() {
+        let (mut monitor, _) = window();
+        monitor.input = "half typed".to_string();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut monitor, Vec::new());
+        assert!(!input_focused(&ctx, &monitor));
+        frame(
+            &ctx,
+            &mut monitor,
+            key(egui::Key::L, egui::Modifiers::COMMAND),
+        );
+        frame(&ctx, &mut monitor, Vec::new());
+        assert!(
+            input_focused(&ctx, &monitor),
+            "the send field has no cursor"
+        );
+        assert_eq!(monitor.input, "half typed", "the text was lost");
+    }
+
+    /// Off Apple systems Ctrl is the command key: while the terminal holds the
+    /// keyboard, Ctrl+L and Ctrl+H belong to the device.
+    #[test]
+    fn the_terminal_keeps_ctrl_l_and_ctrl_h_off_apple_systems() {
+        for (os, taken) in [
+            (egui::os::OperatingSystem::Windows, false),
+            (egui::os::OperatingSystem::Mac, true),
+        ] {
+            let (mut monitor, _) = window();
+            monitor.terminal_focused = true;
+            let ctx = egui::Context::default();
+            ctx.set_os(os);
+            let command = egui::Modifiers::COMMAND;
+            let history = if os.is_mac() {
+                egui::Key::Y
+            } else {
+                egui::Key::H
+            };
+            let mut events = key(egui::Key::L, command);
+            events.extend(key(history, command));
+            let raw = egui::RawInput {
+                events,
+                ..Default::default()
+            };
+            let mut output = ctx.run_ui(raw, |ui| monitor.poll_input_shortcuts(ui));
+            output.textures_delta.clear();
+            assert_eq!(monitor.focus_input, taken, "{os:?}");
+            assert_eq!(monitor.history_popup.is_some(), taken, "{os:?}");
+        }
+    }
+
+    #[test]
+    fn the_history_opens_newest_first_and_a_search_narrows_it() {
+        let (mut monitor, _) = window();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut monitor, Vec::new());
+        frame(&ctx, &mut monitor, history_key(&ctx));
+        let popup = monitor.history_popup.as_ref().expect("the list is open");
+        let commands: Vec<_> = popup.entries.iter().map(|e| e.command.as_str()).collect();
+        assert_eq!(commands, ["df -h", "ls", "uname -a"]);
+
+        frame(
+            &ctx,
+            &mut monitor,
+            vec![egui::Event::Text("UNA".to_string())],
+        );
+        assert_eq!(monitor.history_popup.as_ref().unwrap().query, "UNA");
+        frame(
+            &ctx,
+            &mut monitor,
+            key(egui::Key::Enter, egui::Modifiers::NONE),
+        );
+        assert!(monitor.history_popup.is_none(), "Enter left the list open");
+        assert_eq!(monitor.input, "uname -a");
+        frame(&ctx, &mut monitor, Vec::new());
+        assert!(
+            input_focused(&ctx, &monitor),
+            "the send field has no cursor"
+        );
+    }
+
+    #[test]
+    fn cmd_enter_sends_the_chosen_command_at_once() {
+        let (mut monitor, port) = window();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut monitor, Vec::new());
+        frame(&ctx, &mut monitor, history_key(&ctx));
+        frame(
+            &ctx,
+            &mut monitor,
+            key(egui::Key::ArrowDown, egui::Modifiers::NONE),
+        );
+        assert_eq!(monitor.history_popup.as_ref().unwrap().selected, 1);
+        frame(
+            &ctx,
+            &mut monitor,
+            key(egui::Key::Enter, egui::Modifiers::COMMAND),
+        );
+        assert!(monitor.history_popup.is_none());
+        assert_eq!(*port.0.lock().unwrap(), b"ls\r");
+        assert!(monitor.input.is_empty(), "the send field kept the command");
+        assert_eq!(monitor.history.last().map(String::as_str), Some("ls"));
+    }
+
+    #[test]
+    fn escape_closes_and_deleting_reaches_the_storage_and_the_arrows() {
+        let (mut monitor, _) = window();
+        let ctx = egui::Context::default();
+        frame(&ctx, &mut monitor, Vec::new());
+        frame(&ctx, &mut monitor, history_key(&ctx));
+        frame(
+            &ctx,
+            &mut monitor,
+            key(egui::Key::Escape, egui::Modifiers::NONE),
+        );
+        assert!(monitor.history_popup.is_none());
+
+        monitor.toggle_history_popup();
+        monitor.apply_history_action(HistoryAction::Delete("ls".to_string()));
+        assert_eq!(monitor.history, ["uname -a", "df -h"]);
+        assert_eq!(
+            monitor.storage.load_send_history(10).unwrap(),
+            ["uname -a", "df -h"]
+        );
+        assert_eq!(monitor.history_popup.as_ref().unwrap().entries.len(), 2);
+        monitor.apply_history_action(HistoryAction::Clear);
+        assert_eq!(monitor.history, Vec::<String>::new());
+        assert_eq!(
+            monitor.storage.load_send_history(10).unwrap(),
+            Vec::<String>::new()
         );
     }
 }

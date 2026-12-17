@@ -255,13 +255,17 @@ Every device is offered once. On macOS a port exists twice in `/dev`, as a callo
 | `Cmd+Shift+P` | Port settings |
 | `Cmd+E` | Export buffer |
 | `Cmd+F` | Filter output: puts the cursor in the filter field and selects its text (Edit > Filter Output) |
+| `Cmd+L` | Send field: puts the cursor in the send field from anywhere in the window, leaving the terminal view (Edit > Send Field) |
+| `Cmd+Y` | Send history: everything sent on the port, searchable (Edit > Send History) |
 | `Cmd+Plus`, `Cmd+Minus` | Enlarge or shrink the interface |
 | `Cmd+0` | Back to 100 % |
 | `Cmd+Ctrl+F` | Full screen |
 | `Cmd+W` | Close window |
 | `Cmd+Q` | Quit, asking about the daemon unless the quit setting says otherwise |
 
-Off macOS the same shortcut is `Ctrl+F`, which is the usual one for finding on Windows and Linux. Both keys for opening a port reach the same dialog, which raises the existing window when the port is already shown. The dialog offers a port that can actually be opened rather than the first one in the list.
+Off macOS the same shortcuts are `Ctrl+F` and `Ctrl+L`, and the send history is `Ctrl+H`, because `Ctrl+Y` is redo there. While the terminal view holds the keyboard there, these keys go to the device. Both keys for opening a port reach the same dialog, which raises the existing window when the port is already shown. The dialog offers a port that can actually be opened rather than the first one in the list.
+
+**Send history.** `Up` and `Down` in the send field step through what was sent. The clock button next to Send, `Cmd+Y` or `Ctrl+R` in the send field open the whole history of the port in a list above the field, each command once and newest first, with its age. Typing narrows the list, case-insensitively; a query starting with `re:` is a regular expression. `Up` and `Down` choose, `Enter` puts the command into the send field to be edited, `Cmd+Enter` or a double click sends it at once, and `Esc` or a click outside closes the list. A command can be deleted from the history, or the whole history of the port cleared. The history belongs to the port's capture database, so each port has its own.
 
 The buffer view is virtualized and keeps the most recent 100 000 lines on screen. The full history stays in the database and is reachable through search and export.
 
