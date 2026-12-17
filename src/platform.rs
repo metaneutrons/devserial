@@ -190,7 +190,48 @@ mod macos {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+mod ios {
+    use super::{EditState, MenuRequest};
+
+    // SAFETY CONTRACT for the block: these symbols are implemented in
+    // `ios/App/SceneBridge.m`, which the app target compiles and links with
+    // this library. They take no arguments and clear a flag that a key
+    // command of the app's view controller set.
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn devserial_ios_take_focus_filter() -> bool;
+        fn devserial_ios_take_focus_input() -> bool;
+        fn devserial_ios_take_send_history() -> bool;
+    }
+
+    pub const fn init_app(_icon_png: &'static [u8], _version: &str) {}
+
+    pub const fn clipboard_text() -> Option<String> {
+        None
+    }
+
+    /// The key commands iPadOS lists while Cmd is held. They take their keys
+    /// before the window sees them, so they arrive here as requests.
+    pub fn take_menu_request(request: MenuRequest) -> bool {
+        // SAFETY: see the block contract.
+        #[allow(unsafe_code)]
+        unsafe {
+            match request {
+                MenuRequest::FocusFilter => devserial_ios_take_focus_filter(),
+                MenuRequest::FocusInput => devserial_ios_take_focus_input(),
+                MenuRequest::SendHistory => devserial_ios_take_send_history(),
+                _ => false,
+            }
+        }
+    }
+
+    pub const fn update_color_state(_color_enabled: bool, _locked: bool) {}
+
+    pub const fn update_edit_state(_state: EditState) {}
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod fallback {
     use super::{EditState, MenuRequest};
 
@@ -212,7 +253,10 @@ mod fallback {
 #[cfg(target_os = "macos")]
 use macos as imp;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+use ios as imp;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use fallback as imp;
 
 // The wrappers below cannot be const: on macOS `imp` is the Objective-C
