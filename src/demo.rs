@@ -27,6 +27,21 @@ pub fn is_demo(port: &str) -> bool {
     port == DEMO_PORT
 }
 
+/// What the interface calls the demo port. Its name, `demo`, reads like one
+/// more device in a list of ports, which hid the demo from the people it is
+/// for.
+pub const DEMO_TITLE: &str = "Demo board";
+
+/// One line on what the demo is, for the places that offer it.
+pub const DEMO_SUMMARY: &str = "A simulated Linux board inside devserial: it boots, \
+     asks for a login and answers a small shell. No device and no computer needed.";
+
+/// The name the interface shows for `port`.
+#[must_use]
+pub fn shown_name(port: &str) -> &str {
+    if is_demo(port) { DEMO_TITLE } else { port }
+}
+
 /// The ports a list of serial hardware offers, with the demo port at its end.
 #[must_use]
 pub fn with_demo(mut ports: Vec<String>) -> Vec<String> {

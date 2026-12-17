@@ -920,10 +920,9 @@ fn ios_system_font() -> Option<String> {
 /// machine." That text
 /// waits until attached adapters are also detected and offered here.
 const NO_LOCAL_PORTS: &str = "Apple does not yet allow devserial its own drivers for USB serial \
-     adapters on iPad and iPhone, so this device can only reach the serial \
-     ports of other machines. Choose a daemon above: one found on this \
-     network, or user@host over SSH. Demo shows devserial with a simulated \
-     board, without a computer or a device.";
+     adapters on iPad and iPhone, so this device reaches the serial ports of \
+     other machines through their daemon: one found on this network, or \
+     user@host over SSH.";
 
 /// Install fonts and spacing.
 ///
@@ -1342,6 +1341,16 @@ fn list_remote_ports(
     rx
 }
 
+/// How the port list names `port`: the demo by what it is, a device by its
+/// path.
+fn port_choice_label(port: &str) -> String {
+    if crate::demo::is_demo(port) {
+        format!("{} (simulated)", crate::demo::DEMO_TITLE)
+    } else {
+        port.to_string()
+    }
+}
+
 fn is_active(active_ports: &[String], port: &str) -> bool {
     active_ports
         .iter()
@@ -1356,6 +1365,36 @@ fn is_active(active_ports: &[String], port: &str) -> bool {
 /// previously carried two copies of this list.
 /// Content width of the connection form, shared by both places that draw it.
 const FORM_WIDTH: f32 = 344.0;
+
+/// How much larger the connection form is drawn on a touch screen.
+///
+/// At the scale of a desktop window the form took up a quarter of an iPad's
+/// width, in type too small to read at arm's length and with targets too
+/// small for a finger.
+const TOUCH_FORM_SCALE: f32 = 1.25;
+
+/// Content width of the connection form on this kind of device.
+fn connect_form_width() -> f32 {
+    if has_local_ports() {
+        FORM_WIDTH
+    } else {
+        FORM_WIDTH * TOUCH_FORM_SCALE
+    }
+}
+
+/// Enlarge type, spacing and targets of `ui` for a finger, by
+/// [`TOUCH_FORM_SCALE`]. Only `ui` and what is drawn inside it change.
+fn touch_form_style(ui: &mut egui::Ui) {
+    let style = ui.style_mut();
+    for font in style.text_styles.values_mut() {
+        font.size *= TOUCH_FORM_SCALE;
+    }
+    style.spacing.interact_size *= TOUCH_FORM_SCALE;
+    style.spacing.button_padding *= TOUCH_FORM_SCALE;
+    style.spacing.item_spacing *= TOUCH_FORM_SCALE;
+    style.spacing.icon_width *= TOUCH_FORM_SCALE;
+    style.spacing.icon_width_inner *= TOUCH_FORM_SCALE;
+}
 
 /// Window size while only the connection form is shown.
 const CONNECT_WINDOW_SIZE: [f32; 2] = [560.0, 620.0];
@@ -1529,7 +1568,8 @@ fn inset_frame(frame: egui::Frame, ctx: &egui::Context, top: bool, bottom: bool)
 /// daemon field and Find: 260 points where there is room, less on a narrow
 /// screen so the button stays beside it.
 fn field_width(ui: &egui::Ui) -> f32 {
-    (ui.available_width() - 100.0).clamp(150.0, 260.0)
+    let widest = connect_form_width() - 84.0;
+    (ui.available_width() - 100.0).clamp(150.0, widest)
 }
 
 /// The narrowest form that still reads well: a field and its button, and the
@@ -1635,9 +1675,6 @@ type Pending<T> = Option<std::sync::mpsc::Receiver<Result<T, String>>>;
     reason = "independent switches of one dialog, not a state machine"
 )]
 pub struct PortConfigDialogState {
-    /// On a device without ports of its own: the demo was chosen, served by
-    /// a daemon inside the app. Elsewhere the demo is one of the local ports.
-    pub demo: bool,
     pub available_ports: Vec<String>,
     pub selected_port: String,
     pub custom_port: String,
@@ -1717,7 +1754,6 @@ impl PortConfigDialogState {
             paired: false,
             pair_offer: None,
             pair_error: None,
-            demo: false,
         };
         state.rescan(&[]);
         if !has_local_ports() && state.remote_input.trim().is_empty() {
@@ -2035,9 +2071,6 @@ impl PortConfigDialogState {
     /// Point the dialog at a daemon and list its ports.
     fn choose_daemon(&mut self, destination: String, discovered: bool, active_ports: &[String]) {
         self.discovered_destination = discovered.then(|| destination.clone());
-        if !destination.is_empty() {
-            self.demo = false;
-        }
         self.remote_input = destination;
         self.selected_port.clear();
         self.error_message = None;
@@ -2055,7 +2088,14 @@ impl PortConfigDialogState {
                 .request_repaint_after(std::time::Duration::from_millis(150));
         }
 
-        ui.label(egui::RichText::new("Daemon:").strong());
+        ui.label(
+            egui::RichText::new(if has_local_ports() {
+                "Daemon:"
+            } else {
+                "Or connect to a devserial daemon:"
+            })
+            .strong(),
+        );
         ui.horizontal(|ui| {
             let response = ui
                 .add(
@@ -2097,21 +2137,15 @@ impl PortConfigDialogState {
         let here = self.remote_input.trim().is_empty();
         let mut chosen = None;
         ui.horizontal_wrapped(|ui| {
-            let (label, hint) = if has_local_ports() {
-                ("This machine", "The daemon on this machine")
-            } else {
-                (
-                    "Demo",
-                    "A simulated board inside the app, to try devserial without a computer \
-                     and a device",
-                )
-            };
-            let selected = here && (has_local_ports() || self.demo);
-            if ui
-                .selectable_label(selected, label)
-                .on_hover_text(hint)
-                .clicked()
-                && !selected
+            // A device without ports of its own has no daemon of its own to
+            // choose: the demo it runs inside the app is offered above the
+            // picker instead, where it cannot pass for one more machine.
+            if has_local_ports()
+                && ui
+                    .selectable_label(here, "This machine")
+                    .on_hover_text("The daemon on this machine")
+                    .clicked()
+                && !here
             {
                 chosen = Some((String::new(), false));
             }
@@ -2132,7 +2166,6 @@ impl PortConfigDialogState {
             }
         });
         if let Some((destination, discovered)) = chosen {
-            self.demo = !has_local_ports() && destination.is_empty();
             self.choose_daemon(destination, discovered, active_ports);
         }
 
@@ -2148,8 +2181,41 @@ impl PortConfigDialogState {
             } else {
                 egui::Color32::from_rgb(170, 170, 180)
             };
-            ui.add(egui::Label::new(egui::RichText::new(note).color(color).size(11.5)).wrap());
+            let size = if has_local_ports() {
+                11.5
+            } else {
+                11.5 * TOUCH_FORM_SCALE
+            };
+            ui.add(egui::Label::new(egui::RichText::new(note).color(color).size(size)).wrap());
         }
+    }
+
+    /// The way into the demo on a device without ports of its own: a button
+    /// across the form and a line on what it opens.
+    ///
+    /// Returns whether it was pressed, with the dialog already pointed at the
+    /// demo port of the daemon inside the app.
+    fn render_demo_entry(&mut self, ui: &mut egui::Ui, active_ports: &[String]) -> bool {
+        let label = egui::RichText::new("\u{25b6}  Try the demo")
+            .strong()
+            .color(egui::Color32::WHITE);
+        let pressed = ui
+            .add_sized(
+                [ui.available_width(), 44.0],
+                egui::Button::new(label).fill(egui::Color32::from_rgb(10, 132, 255)),
+            )
+            .clicked();
+        ui.add_space(4.0);
+        ui.label(egui::RichText::new(crate::demo::DEMO_SUMMARY).weak());
+        if !pressed {
+            return false;
+        }
+        if !self.remote_input.trim().is_empty() {
+            self.choose_daemon(String::new(), false, active_ports);
+        }
+        self.use_custom_port = false;
+        self.selected_port = crate::demo::DEMO_PORT.to_string();
+        true
     }
 
     #[must_use]
@@ -2208,6 +2274,19 @@ impl PortConfigDialogState {
         cancellable: bool,
     ) -> Option<bool> {
         ui.add_space(4.0);
+        if !has_local_ports() {
+            touch_form_style(ui);
+            // The demo comes first on a device without ports of its own: it
+            // is the one thing that works there without another machine, and
+            // the only way into the app for someone who has none, App Review
+            // among them. One tap opens it; it has no line settings to choose.
+            if self.render_demo_entry(ui, active_ports) {
+                return Some(true);
+            }
+            ui.add_space(12.0);
+            ui.separator();
+            ui.add_space(8.0);
+        }
 
         self.render_daemon_picker(ui, active_ports);
         ui.add_space(8.0);
@@ -2215,11 +2294,10 @@ impl PortConfigDialogState {
         // Without ports of its own and without a daemon chosen, there is
         // nothing to configure yet: say why instead of showing a form that
         // cannot be used. While a daemon waits for its code, the form waits.
-        let no_daemon = !has_local_ports() && !self.demo && self.remote_input.trim().is_empty();
+        let no_daemon = !has_local_ports() && self.remote_input.trim().is_empty();
         if no_daemon || self.pair_offer.is_some() {
             if no_daemon {
-                ui.separator();
-                ui.add_space(8.0);
+                ui.add_space(4.0);
                 ui.label(egui::RichText::new(NO_LOCAL_PORTS).weak());
             }
             if cancellable {
@@ -2262,21 +2340,26 @@ impl PortConfigDialogState {
                     let display_title = if self.selected_port.is_empty() {
                         "Select Port...".to_string()
                     } else if selected_is_open {
-                        format!("{} (Already Open)", self.selected_port)
+                        format!("{} (Already Open)", port_choice_label(&self.selected_port))
                     } else {
-                        self.selected_port.clone()
+                        port_choice_label(&self.selected_port)
                     };
 
                     egui::ComboBox::from_id_salt("port_selection_combo")
                         .selected_text(display_title)
                         .width(field_width(ui))
                         .show_ui(ui, |ui| {
-                            for p in &self.available_ports {
+                            for (index, p) in self.available_ports.iter().enumerate() {
                                 let is_open = is_active(active_ports, p);
+                                // The demo is not one more device: a line sets
+                                // it apart from the hardware above it.
+                                if index > 0 && crate::demo::is_demo(p) {
+                                    ui.separator();
+                                }
                                 let label = if is_open {
-                                    format!("{p} (Already Open)")
+                                    format!("{} (Already Open)", port_choice_label(p))
                                 } else {
-                                    p.clone()
+                                    port_choice_label(p)
                                 };
                                 if is_open {
                                     ui.add_enabled_ui(false, |ui| {
@@ -2306,8 +2389,34 @@ impl PortConfigDialogState {
                 .on_hover_text("Type a path instead of picking a detected port");
         }
 
+        // With a few devices attached the demo sits at the end of a list that
+        // has to be scrolled, so it is also offered here, where it opens at
+        // once. A touch device has its own button above the form.
+        let offers_demo = has_local_ports()
+            && self.listing.is_none()
+            && self.remote_input.trim().is_empty()
+            && !crate::demo::is_demo(&self.effective_port())
+            && self.available_ports.iter().any(|p| crate::demo::is_demo(p));
+        if offers_demo {
+            ui.add_space(2.0);
+            let link = ui
+                .link("\u{25b6} No device at hand? Try the demo board")
+                .on_hover_text(crate::demo::DEMO_SUMMARY);
+            if link.clicked() {
+                self.use_custom_port = false;
+                self.selected_port = crate::demo::DEMO_PORT.to_string();
+                return Some(true);
+            }
+        }
+
         let eff_port = self.effective_port();
         let is_already_open = is_active(active_ports, &eff_port);
+        let demo = crate::demo::is_demo(&eff_port);
+
+        if demo && self.listing.is_none() {
+            ui.add_space(4.0);
+            ui.label(egui::RichText::new(crate::demo::DEMO_SUMMARY).weak());
+        }
 
         if is_already_open {
             ui.add_space(4.0);
@@ -2317,25 +2426,28 @@ impl PortConfigDialogState {
             );
         }
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
+        // The simulated board has no line to set, so the demo is opened
+        // without asking for settings it would ignore.
+        if !demo {
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
 
-        // Baud rate
-        ui.label(egui::RichText::new("Baud Rate:").strong());
-        baud_controls(
-            ui,
-            "connect_dialog",
-            &mut self.config.baudrate,
-            &mut self.custom_baud,
-        );
+            ui.label(egui::RichText::new("Baud Rate:").strong());
+            baud_controls(
+                ui,
+                "connect_dialog",
+                &mut self.config.baudrate,
+                &mut self.custom_baud,
+            );
 
-        ui.add_space(8.0);
-        ui.separator();
-        ui.add_space(8.0);
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(8.0);
 
-        ui.label(egui::RichText::new("Framing & Flow Control:").strong());
-        framing_controls(ui, "connect_dialog", &mut self.config);
+            ui.label(egui::RichText::new("Framing & Flow Control:").strong());
+            framing_controls(ui, "connect_dialog", &mut self.config);
+        }
 
         if let Some(ref err) = self.error_message {
             ui.add_space(8.0);
@@ -2343,10 +2455,24 @@ impl PortConfigDialogState {
         }
 
         let has_port = !eff_port.is_empty() && !is_already_open;
-        match MacosDialogButtons::new("🔌 Connect / Open Port")
+        let (primary, tooltip) = if demo {
+            (
+                "\u{25b6} Open Demo",
+                "Start the simulated board and watch it boot",
+            )
+        } else {
+            (
+                "🔌 Connect / Open Port",
+                "Open connection to serial port and start live monitoring",
+            )
+        };
+        if demo {
+            ui.add_space(8.0);
+        }
+        match MacosDialogButtons::new(primary)
             .with_cancel(if cancellable { "Cancel" } else { "" })
             .with_enabled(has_port)
-            .with_tooltip("Open connection to serial port and start live monitoring")
+            .with_tooltip(tooltip)
             .show(ui)
         {
             DialogAction::Primary => Some(true),
@@ -2524,10 +2650,20 @@ impl PortMonitorState {
     /// port on another machine.
     #[must_use]
     pub fn display_name(&self) -> String {
-        self.remote.as_ref().map_or_else(
-            || self.port_name.clone(),
-            |remote| format!("{} ({remote})", self.port_name),
-        )
+        let name = crate::demo::shown_name(&self.port_name);
+        self.remote
+            .as_ref()
+            .map_or_else(|| name.to_string(), |remote| format!("{name} ({remote})"))
+    }
+
+    /// The line settings as the header shows them: for the demo, which has
+    /// no line, what it is instead.
+    fn shown_info(&self) -> &str {
+        if crate::demo::is_demo(&self.port_name) {
+            "simulated"
+        } else {
+            &self.port_info
+        }
     }
 
     /// Whether this window shows `port` of the daemon `remote` names.
@@ -4119,7 +4255,9 @@ impl MultiMonitorApp {
                                     // combo plus the rescan button. A panel wider than
                                     // that puts dead space to the right of every row
                                     // while the separators keep spanning it.
-                                    ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
+                                    ui.set_max_width(
+                                        connect_form_width().min(ui.available_width()),
+                                    );
                                     if let Some(action) =
                                         self.config_dialog.render_form(ui, &active_ports, false)
                                         && action
@@ -4203,7 +4341,7 @@ impl MultiMonitorApp {
 
         // Render root viewport for the primary open monitor
         let primary_port_name = self.monitors[p_idx].display_name();
-        let primary_port_info = self.monitors[p_idx].port_info.clone();
+        let primary_port_info = self.monitors[p_idx].shown_info().to_string();
         ui.ctx()
             .send_viewport_cmd(egui::ViewportCommand::Title(format!(
                 "{primary_port_name} ({primary_port_info}) — devserial v{}",
@@ -4245,13 +4383,13 @@ impl MultiMonitorApp {
                 .resizable(false)
                 .collapsible(false)
                 .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
-                .default_width(FORM_WIDTH)
+                .default_width(connect_form_width())
                 .show(ui.ctx(), |ui| {
                     // The same clamp the opening screen puts on the form.
                     // Without it the dialog grew with the longest port name
                     // while the opening screen wrapped, and the same form came
                     // out two different widths.
-                    ui.set_max_width(FORM_WIDTH.min(ui.available_width()));
+                    ui.set_max_width(connect_form_width().min(ui.available_width()));
                     if let Some(action) = self.config_dialog.render_form(ui, &active_ports, true) {
                         if action {
                             connect_req = true;
@@ -4274,7 +4412,7 @@ impl MultiMonitorApp {
                 continue;
             }
             let port_name = mon.display_name();
-            let port_info = mon.port_info.clone();
+            let port_info = mon.shown_info().to_string();
             let viewport_id = egui::ViewportId::from_hash_of(mon.view_key());
             let icon_tex_ref = icon_tex.clone();
 
@@ -5472,53 +5610,57 @@ impl PortMonitorState {
             }
             ui.separator();
 
-            // Group 3: Hardware Macros
-            if ui
-                .button("Reset")
-                .on_hover_text("DTR toggle reset")
-                .clicked()
-            {
-                self.run_macro("reset");
-            }
-            if ui
-                .button("Bootloader")
-                .on_hover_text("Enter bootloader mode through a UART bridge")
-                .clicked()
-            {
-                self.run_macro("enter_bootloader");
-            }
-            if ui
-                .button("USB Bootloader")
-                .on_hover_text("Enter the ESP native USB Serial/JTAG ROM loader")
-                .clicked()
-            {
-                self.run_macro("enter_usb_bootloader");
-            }
-            if ui
-                .button("Break")
-                .on_hover_text("Send an RS-232 BREAK pulse")
-                .clicked()
-            {
-                self.request(&MonitorEvent::Break { duration_ms: None });
-            }
-            ui.separator();
+            // The simulated board has no control lines: these would only
+            // answer with an error, so the demo does not offer them.
+            if !crate::demo::is_demo(&self.port_name) {
+                // Group 3: Hardware Macros
+                if ui
+                    .button("Reset")
+                    .on_hover_text("DTR toggle reset")
+                    .clicked()
+                {
+                    self.run_macro("reset");
+                }
+                if ui
+                    .button("Bootloader")
+                    .on_hover_text("Enter bootloader mode through a UART bridge")
+                    .clicked()
+                {
+                    self.run_macro("enter_bootloader");
+                }
+                if ui
+                    .button("USB Bootloader")
+                    .on_hover_text("Enter the ESP native USB Serial/JTAG ROM loader")
+                    .clicked()
+                {
+                    self.run_macro("enter_usb_bootloader");
+                }
+                if ui
+                    .button("Break")
+                    .on_hover_text("Send an RS-232 BREAK pulse")
+                    .clicked()
+                {
+                    self.request(&MonitorEvent::Break { duration_ms: None });
+                }
+                ui.separator();
 
-            // Group 4: DTR / RTS live toggles
-            if signal_control(ui, "DTR", self.dtr_state) {
-                self.dtr_state = self.dtr_state.after_click();
-                self.request(&MonitorEvent::Signal {
-                    dtr: Some(self.dtr_state == SignalLine::High),
-                    rts: None,
-                });
+                // Group 4: DTR / RTS live toggles
+                if signal_control(ui, "DTR", self.dtr_state) {
+                    self.dtr_state = self.dtr_state.after_click();
+                    self.request(&MonitorEvent::Signal {
+                        dtr: Some(self.dtr_state == SignalLine::High),
+                        rts: None,
+                    });
+                }
+                if signal_control(ui, "RTS", self.rts_state) {
+                    self.rts_state = self.rts_state.after_click();
+                    self.request(&MonitorEvent::Signal {
+                        dtr: None,
+                        rts: Some(self.rts_state == SignalLine::High),
+                    });
+                }
+                ui.separator();
             }
-            if signal_control(ui, "RTS", self.rts_state) {
-                self.rts_state = self.rts_state.after_click();
-                self.request(&MonitorEvent::Signal {
-                    dtr: None,
-                    rts: Some(self.rts_state == SignalLine::High),
-                });
-            }
-            ui.separator();
 
             // Group 5: View toggles & Clear/Pause
             // The zone is named here, once, rather than on every line. A
@@ -5605,11 +5747,13 @@ impl PortMonitorState {
                 self.show_transfer_dialog = !self.show_transfer_dialog;
             }
 
+            // An ESP chip is what a flash writes to; the demo has none.
             #[cfg(feature = "esp")]
-            if ui
-                .button("Flash ▾")
-                .on_hover_text("Write firmware to an ESP device with espflash")
-                .clicked()
+            if !crate::demo::is_demo(&self.port_name)
+                && ui
+                    .button("Flash ▾")
+                    .on_hover_text("Write firmware to an ESP device with espflash")
+                    .clicked()
             {
                 self.flash.open = !self.flash.open;
             }
@@ -6181,12 +6325,12 @@ impl PortMonitorState {
             ui.with_layout(egui::Layout::left_to_right(egui::Align::Center), |ui| {
                 ui.set_clip_rect(ui.max_rect().intersect(ui.clip_rect()));
                 ui.label(
-                    egui::RichText::new(&self.port_name)
+                    egui::RichText::new(crate::demo::shown_name(&self.port_name))
                         .strong()
                         .color(egui::Color32::from_rgb(140, 200, 255)),
                 );
                 ui.label(
-                    egui::RichText::new(format!("({})", self.port_info))
+                    egui::RichText::new(format!("({})", self.shown_info()))
                         .color(egui::Color32::from_rgb(160, 160, 160)),
                 );
                 if let Some(remote) = &self.remote {
@@ -6281,13 +6425,20 @@ impl PortMonitorState {
                         .map_or_else(String::new, |remote| format!(" on {remote}"));
                     ui.add(
                         egui::Label::new(
-                            egui::RichText::new(format!("{}{place}", self.port_name))
-                                .strong()
-                                .color(egui::Color32::from_rgb(140, 200, 255)),
+                            egui::RichText::new(format!(
+                                "{}{place}",
+                                crate::demo::shown_name(&self.port_name)
+                            ))
+                            .strong()
+                            .color(egui::Color32::from_rgb(140, 200, 255)),
                         )
                         .truncate(),
                     )
-                    .on_hover_text(format!("{} ({}){place}", self.port_name, self.port_info));
+                    .on_hover_text(format!(
+                        "{} ({}){place}",
+                        crate::demo::shown_name(&self.port_name),
+                        self.shown_info()
+                    ));
                 }
             });
         });
