@@ -4,6 +4,20 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.23](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.22...devserial-v0.2.23) (2026-12-17)
+
+
+### Features
+
+* **gui:** Cmd+L for the send field and a searchable send history ([9ada66d](https://github.com/metaneutrons/devserial/commit/9ada66d80cc39bf94af9bf8bb3e4d9501f7b5aac))
+* **ios:** list Cmd+F, Cmd+L and Cmd+Y while Cmd is held on an iPad ([9ada66d](https://github.com/metaneutrons/devserial/commit/9ada66d80cc39bf94af9bf8bb3e4d9501f7b5aac))
+
+
+### Bug Fixes
+
+* **engine:** keep sent commands without their line ending in the history ([9ada66d](https://github.com/metaneutrons/devserial/commit/9ada66d80cc39bf94af9bf8bb3e4d9501f7b5aac))
+* **history:** keep the answer to a password prompt out of the send history ([9ada66d](https://github.com/metaneutrons/devserial/commit/9ada66d80cc39bf94af9bf8bb3e4d9501f7b5aac))
+
 ## [0.2.22](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.21...devserial-v0.2.22) (2026-12-16)
 
 
