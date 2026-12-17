@@ -7,7 +7,9 @@
 // adopts the scene life cycle for it. Every window created before the scene
 // connects is remembered and attached once it does; any window created later
 // is attached at once. It also tells the Rust side how far the on-screen
-// keyboard covers the window, which winit does not report.
+// keyboard covers the window, which winit does not report, and gives the
+// window's view controller the key commands that iPadOS lists while Cmd is
+// held on a hardware keyboard.
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -16,6 +18,64 @@ extern void devserial_ios_keyboard_inset(double points);
 extern void devserial_ios_interface_orientation(long orientation);
 
 static __weak UIWindowScene *connectedScene;
+
+// Set by a key command, taken once by the Rust side (`platform.rs`).
+static BOOL focusFilterRequested = NO;
+static BOOL focusInputRequested = NO;
+static BOOL sendHistoryRequested = NO;
+static char keyCommandsInstalled;
+
+static BOOL take(BOOL *flag) {
+    BOOL was = *flag;
+    *flag = NO;
+    return was;
+}
+
+BOOL devserial_ios_take_focus_filter(void) { return take(&focusFilterRequested); }
+BOOL devserial_ios_take_focus_input(void) { return take(&focusInputRequested); }
+BOOL devserial_ios_take_send_history(void) { return take(&sendHistoryRequested); }
+
+// The action of the key commands, added to winit's view controller class.
+static void devserialKeyCommand(id self, SEL _cmd, UIKeyCommand *command) {
+    (void)_cmd;
+    NSString *input = command.input;
+    if ([input isEqualToString:@"f"]) {
+        focusFilterRequested = YES;
+    } else if ([input isEqualToString:@"l"]) {
+        focusInputRequested = YES;
+    } else if ([input isEqualToString:@"y"]) {
+        sendHistoryRequested = YES;
+    }
+    // The command took the key, so winit sees no event: ask for a frame, in
+    // which the Rust side takes the request.
+    [((UIViewController *)self).view setNeedsDisplay];
+}
+
+// Cmd+F, Cmd+L and Cmd+Y as key commands of the window's view controller,
+// once: as on the Mac, where they are menu items. The Rust side handles the
+// same keys itself on systems without them.
+static void installKeyCommands(UIWindow *window) {
+    UIViewController *controller = window.rootViewController;
+    if (controller == nil || objc_getAssociatedObject(controller, &keyCommandsInstalled) != nil) {
+        return;
+    }
+    objc_setAssociatedObject(controller, &keyCommandsInstalled, @YES, OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    SEL action = NSSelectorFromString(@"devserialKeyCommand:");
+    class_addMethod([controller class], action, (IMP)devserialKeyCommand, "v@:@");
+    NSArray<NSArray<NSString *> *> *commands = @[
+        @[ @"f", @"Filter Output" ],
+        @[ @"l", @"Send Field" ],
+        @[ @"y", @"Send History" ],
+    ];
+    for (NSArray<NSString *> *command in commands) {
+        [controller addKeyCommand:[UIKeyCommand commandWithTitle:command[1]
+                                                           image:nil
+                                                          action:action
+                                                           input:command[0]
+                                                   modifierFlags:UIKeyModifierCommand
+                                                    propertyList:nil]];
+    }
+}
 static NSHashTable<UIWindow *> *pendingWindows;
 
 @interface DevserialSceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -57,6 +117,15 @@ static NSHashTable<UIWindow *> *pendingWindows;
                 usingBlock:^(NSNotification *note) {
                     (void)note;
                     devserial_ios_keyboard_inset(0);
+                }];
+    // winit sets the view controller after it creates the window, so the key
+    // commands are added once the window is shown.
+    [[NSNotificationCenter defaultCenter]
+        addObserverForName:UIWindowDidBecomeKeyNotification
+                    object:nil
+                     queue:[NSOperationQueue mainQueue]
+                usingBlock:^(NSNotification *note) {
+                    installKeyCommands((UIWindow *)note.object);
                 }];
     for (UIWindow *window in pendingWindows.allObjects) {
         window.windowScene = connectedScene;

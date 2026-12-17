@@ -38,6 +38,7 @@ pub mod reader;
 pub mod remote;
 #[cfg(feature = "rest")]
 pub mod rest;
+pub mod send_history;
 pub mod serial_params;
 pub mod server;
 pub mod ssh;

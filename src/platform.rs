@@ -48,6 +48,10 @@ pub enum MenuRequest {
     ZoomReset,
     /// Put the cursor in the filter field.
     FocusFilter,
+    /// Put the cursor in the send field.
+    FocusInput,
+    /// Open the searchable send history.
+    SendHistory,
     /// Toggle semantic colours in the monitor display.
     ToggleColor,
     /// Quit the application, as closing every window would (#114).
@@ -65,6 +69,8 @@ impl MenuRequest {
         Self::ZoomOut,
         Self::ZoomReset,
         Self::FocusFilter,
+        Self::FocusInput,
+        Self::SendHistory,
         Self::ToggleColor,
         Self::Quit,
     ];
@@ -94,6 +100,8 @@ mod macos {
         fn devserial_check_zoom_out_requested() -> bool;
         fn devserial_check_zoom_reset_requested() -> bool;
         fn devserial_check_focus_filter_requested() -> bool;
+        fn devserial_check_focus_input_requested() -> bool;
+        fn devserial_check_send_history_requested() -> bool;
         fn devserial_check_toggle_color_requested() -> bool;
         fn devserial_check_quit_requested() -> bool;
         fn devserial_update_color_state(color_enabled: bool, locked: bool);
@@ -149,6 +157,8 @@ mod macos {
                 MenuRequest::ZoomOut => devserial_check_zoom_out_requested(),
                 MenuRequest::ZoomReset => devserial_check_zoom_reset_requested(),
                 MenuRequest::FocusFilter => devserial_check_focus_filter_requested(),
+                MenuRequest::FocusInput => devserial_check_focus_input_requested(),
+                MenuRequest::SendHistory => devserial_check_send_history_requested(),
                 MenuRequest::ToggleColor => devserial_check_toggle_color_requested(),
                 MenuRequest::Quit => devserial_check_quit_requested(),
             }
@@ -180,7 +190,48 @@ mod macos {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+mod ios {
+    use super::{EditState, MenuRequest};
+
+    // SAFETY CONTRACT for the block: these symbols are implemented in
+    // `ios/App/SceneBridge.m`, which the app target compiles and links with
+    // this library. They take no arguments and clear a flag that a key
+    // command of the app's view controller set.
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn devserial_ios_take_focus_filter() -> bool;
+        fn devserial_ios_take_focus_input() -> bool;
+        fn devserial_ios_take_send_history() -> bool;
+    }
+
+    pub const fn init_app(_icon_png: &'static [u8], _version: &str) {}
+
+    pub const fn clipboard_text() -> Option<String> {
+        None
+    }
+
+    /// The key commands iPadOS lists while Cmd is held. They take their keys
+    /// before the window sees them, so they arrive here as requests.
+    pub fn take_menu_request(request: MenuRequest) -> bool {
+        // SAFETY: see the block contract.
+        #[allow(unsafe_code)]
+        unsafe {
+            match request {
+                MenuRequest::FocusFilter => devserial_ios_take_focus_filter(),
+                MenuRequest::FocusInput => devserial_ios_take_focus_input(),
+                MenuRequest::SendHistory => devserial_ios_take_send_history(),
+                _ => false,
+            }
+        }
+    }
+
+    pub const fn update_color_state(_color_enabled: bool, _locked: bool) {}
+
+    pub const fn update_edit_state(_state: EditState) {}
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod fallback {
     use super::{EditState, MenuRequest};
 
@@ -202,7 +253,10 @@ mod fallback {
 #[cfg(target_os = "macos")]
 use macos as imp;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+use ios as imp;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use fallback as imp;
 
 // The wrappers below cannot be const: on macOS `imp` is the Objective-C
@@ -289,6 +343,10 @@ mod tests {
             MenuRequest::ZoomOut => ("devserial_check_zoom_out_requested", "zoomOut:"),
             MenuRequest::ZoomReset => ("devserial_check_zoom_reset_requested", "zoomReset:"),
             MenuRequest::FocusFilter => ("devserial_check_focus_filter_requested", "focusFilter:"),
+            MenuRequest::FocusInput => ("devserial_check_focus_input_requested", "focusInput:"),
+            MenuRequest::SendHistory => {
+                ("devserial_check_send_history_requested", "showSendHistory:")
+            }
             MenuRequest::ToggleColor => ("devserial_check_toggle_color_requested", "toggleColor:"),
             MenuRequest::Quit => ("devserial_check_quit_requested", "quitApp:"),
         }

@@ -821,13 +821,29 @@ impl CommandEngine {
             data.as_bytes().to_vec()
         };
 
+        // A prompt without a line ending, such as `Password: `, is still the
+        // open line and not yet in the capture. It is read before the write,
+        // because the answer may close it.
+        let secret = self
+            .port_manager
+            .get_open_line(port)
+            .await
+            .ok()
+            .flatten()
+            .is_some_and(|open| crate::send_history::asks_for_secret(&open.payload));
+
         let bytes_written = bytes.len();
         self.port_manager.write(port, bytes).await?;
 
         // Recorded for every transport, so the GUI history is complete no
         // matter which client sent the command.
-        if let Ok(storage) = self.storage(port).await {
-            let command = data.to_string();
+        // It is kept without its line ending, as the windows keep what they
+        // send, so that the same command is one entry however it was sent.
+        let command = data.trim_end_matches(['\r', '\n']).to_string();
+        if !command.is_empty()
+            && !secret
+            && let Ok(storage) = self.storage(port).await
+        {
             tokio::task::spawn_blocking(move || {
                 let guard = storage
                     .lock()
@@ -1696,6 +1712,46 @@ mod tests {
             .await
             .unwrap();
         ctrl
+    }
+
+    /// The answer to an open `Password: ` prompt is written to the device
+    /// but kept out of the send history; the next command is recorded.
+    #[tokio::test]
+    async fn the_answer_to_an_open_password_prompt_is_not_recorded() {
+        let (engine, _dir) = make_test_engine();
+        let (mock, ctrl) = mock_serial(4096);
+        let storage = Arc::new(Mutex::new(SqliteStorage::open_memory().unwrap()));
+        engine
+            .port_manager()
+            .open_with_writer(
+                "mock_secret".into(),
+                mock,
+                ctrl.writer(),
+                PortConfig::default(),
+                storage,
+            )
+            .await
+            .unwrap();
+        let write = |data: &str| {
+            engine.execute(RequestPayload::WriteData {
+                port: "mock_secret".into(),
+                data: format!("{data}\r\n"),
+                is_hex: false,
+            })
+        };
+        ctrl.feed_data(b"board login: ").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        write("root").await.unwrap();
+        ctrl.feed_data(b"root\r\nPassword: ").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        write("hunter2").await.unwrap();
+        ctrl.feed_data(b"\r\nroot@board:~# ").await;
+        tokio::time::sleep(std::time::Duration::from_millis(200)).await;
+        write("uptime").await.unwrap();
+
+        let storage = engine.storage("mock_secret").await.unwrap();
+        let history = storage.lock().unwrap().load_send_history(10).unwrap();
+        assert_eq!(history, ["root", "uptime"]);
     }
 
     #[tokio::test]
