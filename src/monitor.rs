@@ -7039,10 +7039,13 @@ impl PortMonitorState {
     fn send_input(&mut self) {
         let input = self.input.trim().to_string();
 
+        // The answer to a password prompt is sent, but not remembered and
+        // not shown.
+        let secret = self.awaits_secret();
         // An empty line is sent too: Enter alone answers a prompt, wakes a
         // console or accepts a default, and sends just the line ending. It is
         // not worth a place in the history.
-        if !input.is_empty() && self.history.last().is_none_or(|last| *last != input) {
+        if !input.is_empty() && !secret && self.history.last().is_none_or(|last| *last != input) {
             self.history.push(input.clone());
             self.storage.append_send_history(&input).ok();
         }
@@ -7081,7 +7084,11 @@ impl PortMonitorState {
         self.push_display_line(DisplayLine {
             timestamp: crate::export::now_time_of_day(),
             timestamp_ns,
-            payload: input,
+            payload: if secret {
+                "\u{2022}".repeat(input.chars().count())
+            } else {
+                input
+            },
             is_sent: true,
             id: None,
         });
@@ -7090,6 +7097,23 @@ impl PortMonitorState {
         }
 
         self.input.clear();
+    }
+
+    /// Whether the device asks for a password or another secret: in the
+    /// open line, where a prompt without a line ending stays, or else in the
+    /// last line this window received.
+    fn awaits_secret(&self) -> bool {
+        let asks = |line: &DisplayLine| crate::send_history::asks_for_secret(&line.payload);
+        self.open_line().map_or_else(
+            || {
+                self.lines
+                    .iter()
+                    .rev()
+                    .find(|line| !line.is_sent)
+                    .is_some_and(asks)
+            },
+            |open| asks(&open),
+        )
     }
 
     fn history_up(&mut self) {
@@ -8767,6 +8791,29 @@ mod send_history_ui_tests {
         assert_eq!(*port.0.lock().unwrap(), b"ls\r");
         assert!(monitor.input.is_empty(), "the send field kept the command");
         assert_eq!(monitor.history.last().map(String::as_str), Some("ls"));
+    }
+
+    #[test]
+    fn the_answer_to_a_password_prompt_is_sent_but_not_kept_or_shown() {
+        let (mut monitor, port) = window();
+        monitor.push_display_line(DisplayLine {
+            timestamp: "12:00:00.000".to_string(),
+            timestamp_ns: 1,
+            payload: "Password: ".to_string(),
+            is_sent: false,
+            id: Some(1),
+        });
+        monitor.input = "hunter2".to_string();
+        monitor.send_input();
+        assert_eq!(*port.0.lock().unwrap(), b"hunter2\r");
+        assert_eq!(monitor.history, ["uname -a", "ls", "df -h"]);
+        assert_eq!(
+            monitor.storage.load_send_history(10).unwrap(),
+            ["uname -a", "ls", "df -h"]
+        );
+        let echo = monitor.lines.back().expect("the echo");
+        assert!(echo.is_sent);
+        assert_eq!(echo.payload, "\u{2022}".repeat(7));
     }
 
     #[test]

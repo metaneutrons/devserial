@@ -57,6 +57,45 @@ impl Query {
     }
 }
 
+/// Whether a line from the device asks for something secret, such as
+/// `Password:`, `[sudo] password for pi:` or `Enter passphrase:`. What is
+/// typed in answer is sent, but kept out of the history and not shown.
+#[must_use]
+pub fn asks_for_secret(line: &str) -> bool {
+    // Colour and cursor codes around a prompt do not change what it asks.
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if !c.is_control() {
+            plain.push(c);
+        }
+    }
+    let prompt = plain.trim_end().to_lowercase();
+    let Some(question) = prompt.strip_suffix(':') else {
+        return false;
+    };
+    [
+        "password",
+        "passphrase",
+        "pass phrase",
+        "passwort",
+        "kennwort",
+        "secret",
+    ]
+    .iter()
+    .any(|word| question.contains(word))
+        || question == "pin"
+        || question.ends_with(" pin")
+}
+
 /// The positions in `entries` of those that match `query`, in their order.
 #[must_use]
 pub fn matching(entries: &[SendHistoryEntry], query: &Query) -> Vec<usize> {
@@ -123,6 +162,28 @@ mod tests {
         let invalid = Query::parse("re:(");
         assert!(matches!(invalid, Query::Invalid(_)));
         assert_eq!(matching(&list, &invalid), Vec::<usize>::new());
+    }
+
+    #[test]
+    fn secret_prompts_are_recognised_and_nothing_else() {
+        for prompt in [
+            "Password: ",
+            "[sudo] password for pi:",
+            "Enter passphrase for key '/root/.ssh/id_ed25519':",
+            "\u{1b}[1mPasswort:\u{1b}[0m ",
+            "Enter PIN:",
+        ] {
+            assert!(asks_for_secret(prompt), "{prompt:?}");
+        }
+        for line in [
+            "devserial-demo login:",
+            "demo@devserial-demo:~$",
+            "ping:",
+            "password changed",
+            "",
+        ] {
+            assert!(!asks_for_secret(line), "{line:?}");
+        }
     }
 
     #[test]

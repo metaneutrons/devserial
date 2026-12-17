@@ -1040,7 +1040,14 @@ impl AppState {
     /// purely so the tests can exercise the recall without one.
     fn remember_sent(&mut self, storage: Option<&Arc<std::sync::Mutex<SqliteStorage>>>) {
         let line = self.input.clone();
-        if self.history.last().is_none_or(|last| *last != line) {
+        // The answer to a password prompt, in the open line or the last one,
+        // is sent but not remembered.
+        let secret = self
+            .open_line
+            .as_ref()
+            .or_else(|| self.lines.back())
+            .is_some_and(|prompt| crate::send_history::asks_for_secret(&prompt.payload));
+        if !secret && self.history.last().is_none_or(|last| *last != line) {
             if let Some(storage) = storage {
                 storage
                     .lock()
@@ -3617,6 +3624,24 @@ mod tests {
         }
         // The repeat is not recorded: holding Enter must not fill the history.
         assert_eq!(state.history, ["a", "b", "c"]);
+    }
+
+    #[test]
+    fn the_answer_to_a_password_prompt_is_not_remembered() {
+        let mut state = AppState::new("/dev/x", &PortConfig::default());
+        let prompt = |payload: &str| TuiLine {
+            id: None,
+            timestamp: String::new(),
+            payload: payload.to_string(),
+        };
+        state.open_line = Some(prompt("Password: "));
+        state.input = "hunter2".to_string();
+        state.remember_sent(None);
+        assert!(state.history.is_empty(), "{:?}", state.history);
+        state.open_line = Some(prompt("root@board:~# "));
+        state.input = "uptime".to_string();
+        state.remember_sent(None);
+        assert_eq!(state.history, ["uptime"]);
     }
 
     #[test]
