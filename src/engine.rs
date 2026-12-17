@@ -826,8 +826,12 @@ impl CommandEngine {
 
         // Recorded for every transport, so the GUI history is complete no
         // matter which client sent the command.
-        if let Ok(storage) = self.storage(port).await {
-            let command = data.to_string();
+        // It is kept without its line ending, as the windows keep what they
+        // send, so that the same command is one entry however it was sent.
+        let command = data.trim_end_matches(['\r', '\n']).to_string();
+        if !command.is_empty()
+            && let Ok(storage) = self.storage(port).await
+        {
             tokio::task::spawn_blocking(move || {
                 let guard = storage
                     .lock()
