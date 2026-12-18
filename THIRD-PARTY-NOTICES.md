@@ -6,15 +6,22 @@ every copy of it. Their licences require their notices to be distributed
 alongside them, which is what this file and the `licenses/` directory do.
 
 Ordinary Rust dependencies are not listed here. They are linked rather than
-embedded as data, and their licences are declared in `Cargo.lock`. The one
-exception is the crate below, whose licence asks for a statement of where its
-source is.
+embedded as data. Each crate declares its licence in its own manifest, and
+`cargo deny check` tests every crate in the dependency tree against the allow
+list in `deny.toml`. The full licence texts of those crates are not yet
+shipped with the binary. The one exception to the omission is the crate below,
+whose licence asks for a statement of where its source is.
 
 ## Font software
 
-The GUI (`--features monitor`) embeds five typefaces. One is vendored in this
-repository, the other four come from the `epaint_default_fonts` crate and are
-compiled in through `egui::FontDefinitions::default()`.
+The GUI (`--features monitor`) embeds five typefaces in six font files. One
+typeface is vendored in this repository, the other four come from the
+`epaint_default_fonts` crate (0.38.0) and are compiled in through
+`egui::FontDefinitions::default()`. The crate also ships `egui-icons.ttf`, a
+subset of emoji-icon-font that holds only the five glyphs behind
+`egui::special_emojis` (the Android, Windows and GitHub logos, the word `git`
+and the Apple logo). It is bundled unconditionally and is under the licence of
+emoji-icon-font.
 
 | Typeface | Origin | Licence | Text |
 | --- | --- | --- | --- |
@@ -23,6 +30,7 @@ compiled in through `egui::FontDefinitions::default()`.
 | Ubuntu Light 0.83 | `epaint_default_fonts` | UFL-1.0 | [licenses/UFL-1.0.txt](licenses/UFL-1.0.txt) |
 | Hack 3.003 | `epaint_default_fonts` | MIT, over public-domain DejaVu and Bitstream Vera | [licenses/Hack.txt](licenses/Hack.txt) |
 | emoji-icon-font 1.1 | `epaint_default_fonts` | MIT | [licenses/emoji-icon-font-MIT.txt](licenses/emoji-icon-font-MIT.txt) |
+| egui-icons (subset of emoji-icon-font 1.1) | `epaint_default_fonts` | MIT, as emoji-icon-font | [licenses/emoji-icon-font-MIT.txt](licenses/emoji-icon-font-MIT.txt) |
 
 Copyright, as stated by each work itself:
 
@@ -39,10 +47,9 @@ Copyright, as stated by each work itself:
 OFL-1.1 and UFL-1.0 both carry a reserved-font-name clause. A modified copy of
 one of these faces may not be distributed under its original name.
 
-The four texts under `licenses/` were taken verbatim from
-`epaint_default_fonts` 0.36.1 and are byte for byte identical to the copies
-that crate ships. The four typeface files themselves are unchanged between
-0.34.3 and 0.36.1, so the versions named above still hold.
+The four texts under `licenses/` that come from `epaint_default_fonts` are
+byte for byte identical to the copies that crate 0.38.0 ships, and the font
+versions in the table are those read from the font files of that release.
 
 ## Platform faces loaded at run time
 

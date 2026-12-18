@@ -15,7 +15,7 @@ platform matrix and the per-feature-set clippy runs.
 The toolchain is not your choice: [rust-toolchain.toml](rust-toolchain.toml)
 pins it and rustup installs that version automatically, locally and in CI.
 
-Two further gates are CI only because they need the network:
+One further gate is CI only because it needs the network:
 
 ```bash
 just audit          # cargo deny check: advisories, licences, duplicates, registries

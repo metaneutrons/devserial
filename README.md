@@ -1331,7 +1331,7 @@ Three environment variables override the defaults without a configuration file. 
 | IPC endpoint, macOS | `~/Library/Application Support/devserial/devserial.sock` |
 | IPC endpoint, Linux | `$XDG_RUNTIME_DIR/devserial/devserial.sock`, otherwise under `~/.local/state` |
 | IPC endpoint, Windows | `\\.\pipe\devserial` |
-| Window socket, so a second invocation opens a window in the running instance | `gui.sock` beside the IPC endpoint, `\\.\pipe\devserial-gui` on Windows |
+| Window socket, so a second invocation opens a window in the running instance | `<name of the IPC endpoint>.gui.sock` beside it (`devserial.gui.sock` by default), `\\.\pipe\devserial-gui` on Windows |
 | SSH state: host key, allowed keys, pending invitations, `known_hosts`, the client key (except on Windows) | `<data_dir>/ssh/` |
 | Files that requests through the daemon's SSH server may name | `<data_dir>/ssh-files/` |
 
@@ -1408,7 +1408,7 @@ cargo check --no-default-features --features esp,tui
 cargo check --no-default-features --features full
 ```
 
-Continuous integration runs lints, tests and documentation on Linux, macOS and Windows across four feature sets, plus a job that checks the declared minimum supported Rust version.
+Continuous integration runs lints, tests and documentation on Linux, macOS and Windows across four feature sets.
 
 Architecture in one paragraph: `engine.rs` is the only place an operation is carried out. `protocol.rs` holds the vocabulary of requests and responses. The CLI, the IPC daemon, the MCP server and both monitors are transports over that vocabulary and contain no operation logic, which is what keeps their behaviour identical. `port_manager.rs` owns the open ports, `storage.rs` the SQLite layer, `transport.rs` the platform-specific IPC. `standalone.rs` turns an IPC endpoint into the writer and the three closures a surface needs, so neither the window nor the terminal knows it is not holding the port. `surface.rs` keeps the window and the terminal from drifting apart.
 
@@ -1424,8 +1424,12 @@ change retroactively: whoever received one of those versions keeps those terms
 for it. The `or later` option applies from the next release onwards.
 
 The GUI embeds five typefaces under OFL-1.1, UFL-1.0 and MIT. Their notices and
-licence texts travel with every binary, in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [licenses/](licenses).
+licence texts, in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and
+[licenses/](licenses), go with the release archives (`LICENSE` as well), the
+macOS and iOS app bundles, the Debian package and both AUR packages. The
+Homebrew formula installs the notices and `licenses/` into the formula's
+documentation directory. The licence texts of the ordinary Rust dependencies
+are not shipped yet.
 
 Contributions are licensed under Apache-2.0 through the
 [Contribution Licence](CONTRIBUTION-LICENSE.md). See the

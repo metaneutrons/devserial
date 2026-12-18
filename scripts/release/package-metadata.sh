@@ -292,7 +292,8 @@ build() {
   cd "\$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --release --all-features
+  # The feature set of the release builds, without `testutil`.
+  cargo build --frozen --release --no-default-features --features full
 }
 
 check() {

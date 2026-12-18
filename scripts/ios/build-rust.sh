@@ -22,7 +22,7 @@ export PATH="${HOME}/.cargo/bin:${PATH}"
 # Xcode's SDK settings are for the app; the build scripts of dependencies run
 # on this Mac and must not see them.
 env -u SDKROOT -u SDK_DIR -u PLATFORM_DIR -u LLVM_TARGET_TRIPLE_SUFFIX \
-  cargo build --manifest-path "${root}/ios/rust/Cargo.toml" --target "${target}" ${flag}
+  cargo build --locked --manifest-path "${root}/ios/rust/Cargo.toml" --target "${target}" ${flag}
 
 mkdir -p "${BUILT_PRODUCTS_DIR:?}"
 cp -f "${root}/ios/rust/target/${target}/${profile}/libdevserial_ios.a" "${BUILT_PRODUCTS_DIR}/libdevserial_ios.a"

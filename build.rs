@@ -81,7 +81,18 @@ fn build_identity() {
             .filter(|out| out.status.success())
             .map(|out| String::from_utf8_lossy(&out.stdout).trim().to_string())
     };
-    let commit = git(&["rev-parse", "--short=12", "HEAD"]).unwrap_or_default();
+    // A build without a git checkout, such as the Debian package built in a
+    // container that has no git, hands the commit in through the environment.
+    // It is cut to the length `--short=12` gives, and a value that is not hex
+    // is ignored rather than put into the binary.
+    println!("cargo:rerun-if-env-changed=DEVSERIAL_BUILD_COMMIT");
+    let from_env = std::env::var("DEVSERIAL_BUILD_COMMIT")
+        .ok()
+        .map(|value| value.trim().chars().take(12).collect::<String>())
+        .filter(|value| !value.is_empty() && value.chars().all(|c| c.is_ascii_hexdigit()));
+    let commit = from_env
+        .or_else(|| git(&["rev-parse", "--short=12", "HEAD"]))
+        .unwrap_or_default();
     let dirty = if commit.is_empty() {
         ""
     } else {
@@ -94,9 +105,20 @@ fn build_identity() {
     // Tells two builds of the same modified tree apart: the daemon may still
     // run the binary from before the last rebuild. Only compared when both
     // sides are modified.
-    let stamp = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map_or(0, |since| since.as_nanos());
+    // SOURCE_DATE_EPOCH, when set, makes the stamp reproducible: it is whole
+    // seconds, scaled to the nanoseconds the stamp is in otherwise.
+    println!("cargo:rerun-if-env-changed=SOURCE_DATE_EPOCH");
+    let stamp = std::env::var("SOURCE_DATE_EPOCH")
+        .ok()
+        .and_then(|value| value.trim().parse::<u64>().ok())
+        .map_or_else(
+            || {
+                std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map_or(0, |since| since.as_nanos())
+            },
+            |seconds| u128::from(seconds) * 1_000_000_000,
+        );
     println!("cargo:rustc-env=DEVSERIAL_COMMIT={commit}");
     println!("cargo:rustc-env=DEVSERIAL_DIRTY={dirty}");
     println!("cargo:rustc-env=DEVSERIAL_BUILD_STAMP={stamp}");

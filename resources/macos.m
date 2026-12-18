@@ -520,7 +520,10 @@ const char *devserial_get_clipboard_text(void) {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSString *str = [pb stringForType:NSPasteboardTypeString];
         if (!str) return NULL;
-        return strdup([str UTF8String]);
+        // UTF8String is NULL when the text cannot be converted; strdup(NULL)
+        // would crash.
+        const char *utf8 = [str UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
     }
 }
 
@@ -533,7 +536,14 @@ void devserial_free_clipboard_text(const char *ptr) {
 void devserial_init_macos_app(const char *version_cstr, const uint8_t *icon_png_data, size_t icon_png_len) {
     @autoreleasepool {
         if (version_cstr && strlen(version_cstr) > 0) {
-            g_version = [NSString stringWithUTF8String:version_cstr];
+            // Built without ARC, so an autoreleased string would be gone after
+            // this pool drains. Own the new one and give up the old one (the
+            // initial literal ignores the release).
+            NSString *version = [[NSString alloc] initWithUTF8String:version_cstr];
+            if (version) {
+                [g_version release];
+                g_version = version;
+            }
         }
 
         [[NSProcessInfo processInfo] setProcessName:@"devserial"];

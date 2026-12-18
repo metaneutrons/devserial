@@ -30,6 +30,23 @@ updates:
         patterns: ['*']
         update-types: [minor, patch]
 
+  # Die iOS-Bibliothek hat ein eigenes Cargo.lock und steht nicht im
+  # Workspace des Wurzelverzeichnisses.
+  - package-ecosystem: cargo
+    directory: /ios/rust
+    schedule:
+      interval: weekly
+      day: monday
+      time: '05:10'
+    open-pull-requests-limit: 5
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    groups:
+      ios-rust-minor-patch:
+        patterns: ['*']
+        update-types: [minor, patch]
+
   # Ein eigener Eintrag, weil die Toolchain den ganzen Build betrifft und sich
   # keinen Pull Request mit etwas anderem teilen soll.
   - package-ecosystem: rust-toolchain

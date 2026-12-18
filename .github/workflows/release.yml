@@ -46,6 +46,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: The tag, the commit and both manifests must agree
         id: identity
         env:
@@ -149,6 +150,8 @@ jobs:
       SOURCE_DATE_EPOCH: ${{ needs.metadata.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # No dtolnay/rust-toolchain: the channel lives in rust-toolchain.toml.
       # rustup installs it from there, only the extra target is added here.
       - name: Install the toolchain the repository pins
@@ -182,6 +185,9 @@ jobs:
         # downloaded archive is never missing a subcommand, but not `testutil`,
         # which is test scaffolding and has no business in a signed artefact.
         # --locked keeps the build reproducible from the committed Cargo.lock.
+        env:
+          # Recorded in the binary next to the commit git would give.
+          DEVSERIAL_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --no-default-features --features full --target ${{ matrix.target }}
 
       - name: Audit dynamic linkage
@@ -307,6 +313,8 @@ jobs:
         include: ${{ fromJSON(needs.metadata.outputs.deb_arches) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install build prerequisites
         run: |
           set -euo pipefail
@@ -321,12 +329,15 @@ jobs:
       - name: Install the Rust toolchain
         run: |
           set -euo pipefail
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: deb-${{ matrix.arch }}
       - name: Build the binary
+        env:
+          # The container has no git, so build.rs cannot ask it for the commit.
+          DEVSERIAL_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --no-default-features --features full
       - name: Build the package
         env:
@@ -404,6 +415,10 @@ jobs:
           ./scripts/release/make-macos-app.sh --version "$VERSION" \
             --arm64 bin/devserial-aarch64 --x86_64 bin/devserial-x86_64 \
             --output-dir dist --sparkle-framework "$RUNNER_TEMP/sparkle/Sparkle.framework"
+          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt; do
+            test -f "dist/devserial.app/Contents/Resources/$f" \
+              || { echo "::error::the bundle lacks $f"; exit 1; }
+          done
 
       - name: Import the Developer ID certificate into a throwaway keychain
         env:
@@ -576,6 +591,10 @@ jobs:
             -C bin devserial
           ./scripts/release/make-macos-app.sh --version "$VERSION" --variant app-store \
             --arm64 bin/devserial --output-dir dist
+          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt; do
+            test -f "dist/devserial.app/Contents/Resources/$f" \
+              || { echo "::error::the bundle lacks $f"; exit 1; }
+          done
 
       - name: Run the bundle in the App Sandbox
         run: |
@@ -980,6 +999,7 @@ jobs:
             payloads/*.tar.gz
             payloads/*.zip
             payloads/*.deb
+            payloads/*.spdx.json
 
       - name: Verify the attestations against the bytes on disk
         env:
@@ -989,10 +1009,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           cd payloads
-          for payload in *.tar.gz *.zip *.deb; do
-            gh attestation verify "$payload" --repo "$REPO"
+          for subject in *.tar.gz *.zip *.deb *.spdx.json; do
+            gh attestation verify "$subject" --repo "$REPO"
           done
-          echo "every payload attestation verifies"
+          echo "every payload and SBOM attestation verifies"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1052,6 +1072,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed-payloads
@@ -1506,21 +1528,26 @@ jobs:
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      # No secret is in the environment while pip runs.
+      - name: Install the bucket client
+        run: python3 -m pip install --quiet 'boto3==1.43.105'
       - name: Required signing and bucket secrets exist
         env:
-          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          # Only whether the signing key is set matters here, not its value.
+          HAS_SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY != '' }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          for name in SPARKLE_ED_PRIVATE_KEY R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+          [[ "$HAS_SPARKLE_ED_PRIVATE_KEY" == true ]] || {
+            echo "::error::missing Sparkle configuration: SPARKLE_ED_PRIVATE_KEY"; exit 1; }
+          for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
             [[ -n "${!name:-}" ]] || { echo "::error::missing Sparkle configuration: $name"; exit 1; }
           done
           status=$(curl --silent --show-error --output /dev/null \
             --write-out '%{http_code}' https://devserial.metaneutrons.cc/appcast.xml)
           [[ "$status" == 200 || "$status" == 404 ]] || {
             echo "::error::Sparkle host returned HTTP $status"; exit 1; }
-          python3 -m pip install --quiet 'boto3==1.43.105'
           python3 - <<'PY'
           import boto3, os
           from botocore.config import Config
@@ -1709,7 +1736,13 @@ jobs:
           fi
 
           git commit -m "devserial ${VERSION}"
-          git push --set-upstream origin "$branch"
+          # A rerun after a partial failure finds the branch from the first
+          # attempt. The clone is shallow and single-branch, so the lease
+          # names the commit the remote branch has now (empty: no such
+          # branch), and a push by anyone else in the meantime is not
+          # overwritten.
+          remote_sha=$(git ls-remote --heads origin "$branch" | cut -f1)
+          git push --force-with-lease="${branch}:${remote_sha}" --set-upstream origin "$branch"
 
           # A pull request rather than a direct push: the tap's own checks are
           # the qualification, and pushing straight to its default branch would
@@ -1720,10 +1753,17 @@ jobs:
           # reported "branch 'devserial-0.1.7' set up to track
           # 'origin/devserial-0.1.7'". Inference from a shallow clone is not
           # something to rely on when the alternative is one flag.
-          pr=$(gh pr create --repo "$TAP" --base "$base" --head "$branch" \
-                 --title "devserial ${VERSION}" \
-                 --body "Generated by the devserial release pipeline for ${VERSION}.")
-          echo "opened $pr"
+          # A pull request left open by an earlier attempt is reused.
+          pr=$(gh pr list --repo "$TAP" --head "$branch" --state open \
+                 --json number --jq '.[0].number // empty')
+          if [[ -n "$pr" ]]; then
+            echo "pull request #$pr is already open for $branch"
+          else
+            pr=$(gh pr create --repo "$TAP" --base "$base" --head "$branch" \
+                   --title "devserial ${VERSION}" \
+                   --body "Generated by the devserial release pipeline for ${VERSION}.")
+            echo "opened $pr"
+          fi
 
           # gh pr checks exits with "no checks reported on the '<branch>'
           # branch" when the tap has not registered a check run yet, and the
@@ -1899,6 +1939,9 @@ jobs:
         with:
           name: macos-app
           path: candidate
+      # No secret is in the environment while pip runs.
+      - name: Install the publisher's Python dependencies
+        run: python3 -m pip install 'boto3==1.43.105' 'cryptography==50.0.1'
       - name: Sign, verify and publish the exact notarized ZIP
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -1907,7 +1950,6 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          python3 -m pip install 'boto3==1.43.105' 'cryptography==50.0.1'
           bash scripts/release/fetch-sparkle.sh "$RUNNER_TEMP/sparkle"
           python3 scripts/release/publish-sparkle.py \
             --archive "candidate/devserial-${VERSION}-macos-universal.app.zip" \
@@ -2024,6 +2066,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Mint a token from the archive dispatch App
         id: archive-token
