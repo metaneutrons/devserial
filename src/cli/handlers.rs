@@ -514,7 +514,13 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
                 after_id: after,
                 tail,
                 since_ns: parse_time(since.as_deref())?,
-                limit: Some(limit),
+                // The last 500 lines are 500 lines: with the default limit
+                // in force, `--tail 500` gave the oldest hundred of them.
+                limit: Some(
+                    limit
+                        .or(tail)
+                        .unwrap_or(crate::protocol::DEFAULT_READ_LIMIT),
+                ),
                 wait_ms: Some(wait_ms),
             };
             if follow {
@@ -558,7 +564,7 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             println!("Sending '{file}' to {port} using {protocol:?}...");
             let response = session.request(RequestPayload::SendFile {
                 port,
-                file_path: file,
+                file_path: daemon_path(session, file)?,
                 protocol,
             })?;
             let ResponsePayload::TransferSuccess {
@@ -584,7 +590,7 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             );
             let response = session.request(RequestPayload::ReceiveFile {
                 port,
-                output_dir: out_dir,
+                output_dir: daemon_path(session, out_dir)?,
                 protocol,
             })?;
             let ResponsePayload::TransferSuccess {
@@ -659,7 +665,7 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
         } => {
             let response = session.request(RequestPayload::Export {
                 port,
-                output_path: out_path,
+                output_path: daemon_path(session, out_path)?,
                 file_format: Some(format),
                 start_line: start,
                 end_line: end,
@@ -753,18 +759,30 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             before,
             layout,
             monitor,
-        } => flash(
-            session,
-            &FlashJob {
-                port: &port,
-                firmware: &firmware,
-                baud,
-                reset: before,
-                layout,
-            },
-            monitor,
-            color,
-        ),
+        } => {
+            let firmware = daemon_path(session, firmware)?;
+            let mut layout = layout;
+            layout.partition_table = layout
+                .partition_table
+                .map(|file| daemon_path(session, file))
+                .transpose()?;
+            layout.bootloader = layout
+                .bootloader
+                .map(|file| daemon_path(session, file))
+                .transpose()?;
+            flash(
+                session,
+                &FlashJob {
+                    port: &port,
+                    firmware: &firmware,
+                    baud,
+                    reset: before,
+                    layout,
+                },
+                monitor,
+                color,
+            )
+        }
 
         #[cfg(feature = "esp")]
         Command::ReadFlash {
@@ -775,21 +793,7 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             baud,
             before,
         } => {
-            // The daemon writes the file, and its working directory is not
-            // this one, so the path goes over as an absolute one. A daemon's
-            // own SSH server takes a plain name in its file directory.
-            let builtin = session
-                .client
-                .remote()
-                .is_some_and(crate::remote::RemoteTarget::is_builtin);
-            let file_path = if builtin {
-                file
-            } else {
-                std::path::absolute(&file)
-                    .map_err(|error| CliError::msg(format!("invalid path '{file}': {error}")))?
-                    .to_string_lossy()
-                    .into_owned()
-            };
+            let file_path = daemon_path(session, file)?;
             let response = session.request(RequestPayload::EspReadFlash {
                 port,
                 file_path,
@@ -1252,11 +1256,23 @@ fn follow_until(
     // terminal can show. A pipe or JSON gets each line once, when it ends.
     let live = !style.json && std::io::IsTerminal::is_terminal(&std::io::stdout());
     let mut shown_open: Option<String> = None;
-    // Seed from the requested window, then continue by id.
-    let initial = ReadWindow {
-        tail: window.tail.or(Some(20)),
-        limit: window.limit,
-        ..ReadWindow::default()
+    // Seed from the requested window, then continue by id. A start that
+    // was asked for is where the following begins; without one it is the
+    // last lines.
+    let starts_somewhere =
+        window.start_id.is_some() || window.after_id.is_some() || window.since_ns.is_some();
+    let initial = if starts_somewhere {
+        ReadWindow {
+            tail: None,
+            wait_ms: None,
+            ..window
+        }
+    } else {
+        ReadWindow {
+            tail: window.tail.or(Some(20)),
+            limit: window.limit,
+            ..ReadWindow::default()
+        }
     };
     let mut page = read_page(session, port, initial)?;
     for line in &page.lines {
@@ -1448,6 +1464,24 @@ struct FlashJob<'a> {
     baud: Option<u32>,
     reset: crate::protocol::EspResetBefore,
     layout: crate::protocol::EspFlashLayout,
+}
+
+/// A file path as the daemon has to be given it.
+///
+/// The daemon opens the file, and its working directory is that of whichever
+/// command started it first, not this one. A relative path would there name
+/// another file, or a stale one of the same name in another project, so it
+/// goes over as an absolute one. A daemon on another machine gets the path as
+/// typed: it names a file there, and its own SSH server takes a plain name in
+/// its file directory.
+fn daemon_path(session: &Session, path: String) -> Result<String, CliError> {
+    if session.client.remote().is_some() {
+        return Ok(path);
+    }
+    Ok(std::path::absolute(&path)
+        .map_err(|error| CliError::msg(format!("invalid path '{path}': {error}")))?
+        .to_string_lossy()
+        .into_owned())
 }
 
 #[cfg(feature = "esp")]

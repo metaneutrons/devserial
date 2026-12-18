@@ -35,10 +35,16 @@ pub fn decode(input: &str) -> Result<Vec<u8>, HexError> {
         .enumerate()
         .map(|(index, pair)| {
             let text: String = pair.iter().collect();
-            u8::from_str_radix(&text, 16).map_err(|_| HexError::InvalidDigit {
-                digit: text,
+            // `from_str_radix` accepts a leading `+`, so "+1" would decode as
+            // 0x01. Both characters have to be hex digits themselves.
+            let invalid = || HexError::InvalidDigit {
+                digit: text.clone(),
                 position: index * 2,
-            })
+            };
+            if !pair.iter().all(char::is_ascii_hexdigit) {
+                return Err(invalid());
+            }
+            u8::from_str_radix(&text, 16).map_err(|_| invalid())
         })
         .collect()
 }
@@ -84,6 +90,14 @@ mod tests {
         assert_eq!(decode("414243").unwrap(), b"ABC");
         assert_eq!(decode("0x0D0A").unwrap(), vec![0x0D, 0x0A]);
         assert_eq!(decode("0X0d0a").unwrap(), vec![0x0D, 0x0A]);
+    }
+
+    #[test]
+    fn rejects_a_sign_in_place_of_a_hex_digit() {
+        assert!(decode("+1").is_err());
+        assert!(decode("0x+1").is_err());
+        assert!(decode("4+").is_err());
+        assert!(decode("-1").is_err());
     }
 
     #[test]

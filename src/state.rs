@@ -59,8 +59,13 @@ impl StateDb {
     /// # Errors
     /// Returns error if the database cannot be opened.
     pub fn open(data_dir: &Path) -> Result<Self, StateError> {
-        std::fs::create_dir_all(data_dir)?;
-        let conn = Connection::open(paths::state_db_path(data_dir))?;
+        paths::create_data_dir(data_dir)?;
+        let db_path = paths::state_db_path(data_dir);
+        let existed = db_path.exists();
+        let conn = Connection::open(&db_path)?;
+        if !existed {
+            paths::restrict_to_owner(&db_path)?;
+        }
         conn.execute_batch(PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })

@@ -4,7 +4,7 @@
 //! XMODEM protocol implementation (Standard, CRC, 1K).
 
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::{
     ACK, CAN, CRC_C, EOT, MAX_RETRIES, NAK, PAD, SOH, STX, TIMEOUT, check_receive_growth,
@@ -219,8 +219,7 @@ where
     let check_size = if use_crc { 2 } else { 1 };
 
     let mut buf = vec![0u8; 2 + block_size + check_size];
-    stream
-        .read_exact(&mut buf)
+    super::read_block(stream, &mut buf)
         .await
         .map_err(|e| format!("XMODEM read block error: {e}"))?;
 

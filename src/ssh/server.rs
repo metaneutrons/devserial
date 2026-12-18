@@ -295,6 +295,15 @@ impl Connection {
                 let recorded = russh::keys::PublicKey::from_openssh(&client_key)
                     .map_err(|e| e.to_string())
                     .and_then(|mut key| {
+                        // A key of a kind that cannot log in would be
+                        // recorded, the code would be spent, and the client
+                        // told it is paired while every login fails.
+                        if !keys::can_log_in(&key) {
+                            return Err(format!(
+                                "a {} key cannot log in; devserial accepts Ed25519 and ECDSA keys",
+                                key.algorithm()
+                            ));
+                        }
                         key.set_comment(format!(
                             "paired by code {} from {}",
                             chrono::Local::now().format("%Y-%m-%d %H:%M"),
@@ -642,7 +651,16 @@ pub async fn run(socket: PathBuf, config: &crate::config::Config) -> Result<(), 
         waited += Duration::from_millis(200);
     }
 
-    let address = format!("{}:{}", config.ssh_server.bind, config.ssh_server.port);
+    // Through a socket address where the bind is an IP address: joined as
+    // text, an IPv6 address such as `::` gives `:::2222`, which is none.
+    let address = config
+        .ssh_server
+        .bind
+        .parse::<std::net::IpAddr>()
+        .map_or_else(
+            |_| format!("{}:{}", config.ssh_server.bind, config.ssh_server.port),
+            |ip| std::net::SocketAddr::new(ip, config.ssh_server.port).to_string(),
+        );
     let listener = TcpListener::bind(&address)
         .await
         .map_err(|e| format!("cannot listen on {address}: {e}"))?;

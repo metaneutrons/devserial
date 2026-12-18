@@ -1155,7 +1155,7 @@ fn attach_session(
     target: &DaemonTarget,
     kind: crate::protocol::LeaseKind,
 ) -> Result<SessionParts, String> {
-    crate::paths::create_private_dir(data_dir)
+    crate::paths::create_data_dir(data_dir)
         .map_err(|e| format!("failed to create data directory: {e}"))?;
 
     let runtime = tokio::runtime::Builder::new_multi_thread()

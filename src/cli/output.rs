@@ -9,6 +9,30 @@ use crate::protocol::PortInfoResponse;
 use crate::reader::{ConnectionState, OpenLine};
 use crate::storage::{BufferStats, StoredLine};
 
+/// Write one line to stdout.
+///
+/// `println!` panics when the reader has gone, as in
+/// `devserial read PORT --follow | head`. A closed pipe is how a reader says
+/// it has enough, so that ends the program quietly with success.
+fn emit(args: std::fmt::Arguments<'_>) {
+    use std::io::Write as _;
+
+    if let Err(error) = writeln!(std::io::stdout().lock(), "{args}") {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: cannot write to stdout: {error}");
+        std::process::exit(1);
+    }
+}
+
+/// `println!` that ends the program quietly on a closed pipe.
+macro_rules! out {
+    ($($arg:tt)*) => {
+        emit(format_args!($($arg)*))
+    };
+}
+
 /// How `read` prints a line.
 ///
 /// Four independent switches from the command line, which is what the bools
@@ -28,7 +52,7 @@ pub struct LineStyle {
 
 /// Print a stored serial line as text, timestamped text, or JSON.
 pub fn print_line(line: &StoredLine, style: LineStyle) {
-    println!("{}", format_line(line, style));
+    out!("{}", format_line(line, style));
 }
 
 /// Print the text received after the last stored line.
@@ -43,9 +67,9 @@ pub fn print_open_line(open: &OpenLine, style: LineStyle) {
             "timestamp_ns": open.timestamp_ns,
             "payload": open.payload,
         });
-        println!("{object}");
+        out!("{object}");
     } else {
-        println!("{}", format_text(open.timestamp_ns, &open.payload, style));
+        out!("{}", format_text(open.timestamp_ns, &open.payload, style));
     }
 }
 
@@ -99,17 +123,17 @@ pub fn print_port_list(
             "managed": managed,
             "available_hardware": hardware,
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        out!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
-    println!("Managed Ports:");
+    out!("Managed Ports:");
     match managed {
-        None => println!("  (daemon not running)"),
-        Some([]) => println!("  (none)"),
+        None => out!("  (daemon not running)"),
+        Some([]) => out!("  (none)"),
         Some(ports) => {
             for port in ports {
-                println!(
+                out!(
                     "  • {} ({}, {} lines)",
                     port.name,
                     describe_state(&port.state),
@@ -119,12 +143,12 @@ pub fn print_port_list(
         }
     }
 
-    println!("\nAvailable Serial Hardware:");
+    out!("\nAvailable Serial Hardware:");
     if hardware.is_empty() {
-        println!("  (no hardware ports detected)");
+        out!("  (no hardware ports detected)");
     }
     for port in hardware {
-        println!("  • {port}");
+        out!("  • {port}");
     }
     Ok(())
 }
@@ -146,18 +170,18 @@ pub fn print_discovered(found: &[crate::discovery::Found], json: bool) -> Result
                 })
             })
             .collect();
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        out!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
     if found.is_empty() {
-        println!(
+        out!(
             "No daemon answered. Only daemons with `[discovery] advertise = true` do, and only \
              on this network segment."
         );
         return Ok(());
     }
     for f in found {
-        println!(
+        out!(
             "  • {}  --remote {}  (devserial {})",
             f.name,
             f.destination(),
@@ -165,13 +189,13 @@ pub fn print_discovered(found: &[crate::discovery::Found], json: bool) -> Result
         );
     }
     if found.iter().any(|f| !f.own_server) {
-        println!(
+        out!(
             "\nA machine reached over ssh needs its host key known to ssh. \
              Connect once with `ssh <host>` to accept it."
         );
     }
     if found.iter().any(|f| f.own_server) {
-        println!(
+        out!(
             "\nA devserial:// machine needs pairing once: `devserial remote invite` there, \
              then `devserial remote pair <link>` here."
         );
@@ -198,19 +222,19 @@ pub fn print_status(
             "db_size_bytes": stats.db_size_bytes,
             "last_timestamp_ns": stats.last_timestamp_ns,
         });
-        println!("{}", serde_json::to_string_pretty(&out)?);
+        out!("{}", serde_json::to_string_pretty(&out)?);
         return Ok(());
     }
 
-    println!("Statistics for {port}:");
-    println!("  State:          {}", describe_state(connection));
-    println!("  Total Lines:    {}", stats.total_lines);
-    println!("  Total Bytes:    {}", stats.total_bytes);
-    println!("  Database Size:  {} bytes", stats.db_size_bytes);
+    out!("Statistics for {port}:");
+    out!("  State:          {}", describe_state(connection));
+    out!("  Total Lines:    {}", stats.total_lines);
+    out!("  Total Bytes:    {}", stats.total_bytes);
+    out!("  Database Size:  {} bytes", stats.db_size_bytes);
     if let Some(ts) = stats.last_timestamp_ns {
         // The one place that already named its zone, kept as the record form
         // it is: this is a reported fact, not a line on a live screen.
-        println!("  Last Activity:  {}", crate::export::format_timestamp(ts));
+        out!("  Last Activity:  {}", crate::export::format_timestamp(ts));
     }
     Ok(())
 }
@@ -231,12 +255,12 @@ pub fn describe_state(state: &ConnectionState) -> String {
 ///
 /// All values come from the package manifest, so they cannot drift from it.
 pub fn print_about() {
-    println!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
-    println!("{}", env!("CARGO_PKG_DESCRIPTION"));
-    println!();
-    println!("Author:     {}", authors());
-    println!("License:    {}", env!("CARGO_PKG_LICENSE"));
-    println!("Repository: {}", env!("CARGO_PKG_REPOSITORY"));
+    out!("{} v{}", env!("CARGO_PKG_NAME"), env!("CARGO_PKG_VERSION"));
+    out!("{}", env!("CARGO_PKG_DESCRIPTION"));
+    out!("");
+    out!("Author:     {}", authors());
+    out!("License:    {}", env!("CARGO_PKG_LICENSE"));
+    out!("Repository: {}", env!("CARGO_PKG_REPOSITORY"));
 }
 
 /// Package authors, with the manifest separator replaced by a readable one.

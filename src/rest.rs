@@ -83,6 +83,9 @@ pub const ROUTES: &[&str] = &[
 /// port rather than a delay on a busy one.
 const STREAM_WAIT_MS: u64 = 5_000;
 
+/// Shortest wait of one step of a line stream.
+const MIN_STREAM_WAIT_MS: u64 = 250;
+
 /// Why a listener could not be bound, in words a person can act on.
 ///
 /// The three kinds are separated because the reader does something different
@@ -142,6 +145,9 @@ fn tls_configured(config: &RestConfig) -> bool {
     matches!(config.tls_files(), Ok(Some(_)))
 }
 
+/// Shortest token accepted for a bind that leaves the machine.
+const MIN_NETWORK_TOKEN_CHARS: usize = 16;
+
 /// Why a bind that leaves the machine is refused, if it is.
 ///
 /// One sentence for whatever is missing, so a person who has neither a token
@@ -155,7 +161,18 @@ fn network_bind_refusal(config: &RestConfig, tls: bool) -> Option<String> {
     let tls_hint = "--tls-cert and --tls-key, or tls_cert and tls_key under [rest] in the \
                     configuration file";
     match (config.token.is_some(), tls) {
-        (true, true) => None,
+        (true, true) => config
+            .token
+            .as_ref()
+            .filter(|token| token.len() < MIN_NETWORK_TOKEN_CHARS)
+            .map(|_| {
+                format!(
+                    "binding {} exposes the device to the network, and the token is shorter \
+                     than {MIN_NETWORK_TOKEN_CHARS} characters, which can be guessed. Set a \
+                     longer one with --token-file, or bind 127.0.0.1.",
+                    config.bind
+                )
+            }),
         (false, true) => Some(format!(
             "binding {} exposes the device to the network, so it needs a token. \
              Set one with --token-file, or bind 127.0.0.1.",
@@ -489,6 +506,7 @@ fn router(guards: &Guards) -> axum::Router {
             require_local_host,
         ))
         .layer(axum::middleware::from_fn(require_json_body))
+        .layer(axum::middleware::from_fn(refuse_cross_site))
         .layer(axum::middleware::from_fn(normalize_problem_response))
 }
 
@@ -541,7 +559,21 @@ async fn run(
     engine: &crate::engine::CommandEngine,
     payload: crate::protocol::RequestPayload,
 ) -> Result<crate::protocol::ResponsePayload, axum::response::Response> {
-    engine.execute(payload).await.map_err(|e| {
+    // On a task of its own: a client that disconnects drops this handler,
+    // and an operation dropped half way leaves the device as it is at that
+    // moment, a line held in break or a port released for a chip operation
+    // and never opened again. The task runs the operation to its end.
+    let engine = engine.clone();
+    let outcome = tokio::spawn(async move { engine.execute(payload).await })
+        .await
+        .map_err(|e| {
+            problem(
+                axum::http::StatusCode::INTERNAL_SERVER_ERROR,
+                "operation-failed",
+                &format!("the operation ended unexpectedly: {e}"),
+            )
+        })?;
+    outcome.map_err(|e| {
         // The engine's own error text is what the CLI prints, so a caller here
         // reads the same sentence rather than a second wording of it.
         problem(
@@ -819,7 +851,14 @@ async fn stream_lines(
         .and_then(|value| value.parse::<i64>().ok());
 
     let mut after = query.after.or(resume).unwrap_or(0);
-    let wait_ms = query.wait_ms.or(Some(STREAM_WAIT_MS));
+    // Never less than a short wait: with none, the loop below would read
+    // storage again and again without a pause for as long as the client
+    // stays connected.
+    let wait_ms = Some(
+        query
+            .wait_ms
+            .map_or(STREAM_WAIT_MS, |ms| ms.max(MIN_STREAM_WAIT_MS)),
+    );
 
     let stream = async_stream::stream! {
         let mut last_open = None;
@@ -2264,6 +2303,49 @@ fn parse_time(value: Option<&str>) -> Result<Option<i64>, String> {
         .transpose()
 }
 
+/// Compare two secrets in time that does not depend on where they differ.
+///
+/// A plain comparison stops at the first different byte, and over a network
+/// that difference in time tells a patient caller how much of a guess was
+/// right.
+fn same_secret(presented: &str, expected: &str) -> bool {
+    let (presented, expected) = (presented.as_bytes(), expected.as_bytes());
+    let mut difference = presented.len() ^ expected.len();
+    for index in 0..presented.len().max(expected.len()) {
+        let a = presented.get(index).copied().unwrap_or(0);
+        let b = expected.get(index).copied().unwrap_or(0);
+        difference |= usize::from(a ^ b);
+    }
+    std::hint::black_box(difference) == 0
+}
+
+/// Refuse a request a browser sends on behalf of another site.
+///
+/// The host check and the JSON requirement keep a web page from posting to
+/// this interface, but a page can still make its visitor's browser send a
+/// plain `GET`, and some of those do something: asking a chip about itself
+/// resets it, a line stream costs the daemon work. Browsers say where a
+/// request comes from, and a request from another site is refused whatever
+/// its method. A caller that is not a browser sends no such header.
+async fn refuse_cross_site(
+    request: axum::extract::Request,
+    next: axum::middleware::Next,
+) -> axum::response::Response {
+    let from_elsewhere = request
+        .headers()
+        .get("sec-fetch-site")
+        .and_then(|value| value.to_str().ok())
+        .is_some_and(|site| matches!(site, "cross-site" | "same-site"));
+    if from_elsewhere {
+        return problem(
+            axum::http::StatusCode::FORBIDDEN,
+            "cross-site-request",
+            "this interface does not serve requests that a web page of another site makes",
+        );
+    }
+    next.run(request).await
+}
+
 /// Refuse a request that carries no valid bearer token, when one is required.
 ///
 /// No token is configured for a loopback bind, and then this passes everything
@@ -2283,7 +2365,7 @@ async fn require_token(
         .and_then(|value| value.to_str().ok())
         .and_then(|value| value.strip_prefix("Bearer "));
 
-    if presented == Some(expected.as_str()) {
+    if presented.is_some_and(|presented| same_secret(presented, expected)) {
         return next.run(request).await;
     }
 
@@ -2648,7 +2730,7 @@ mod tests {
     async fn a_non_loopback_bind_without_tls_is_refused() {
         let engine = test_engine().0;
         let mut with_token = config("0.0.0.0", 0);
-        with_token.token = Some("lan-secret".to_owned());
+        with_token.token = Some("lan-secret-of-sixteen".to_owned());
         let mut server = RestServer::new(&with_token);
         let refused = server
             .enable(&with_token, &engine)
@@ -2730,7 +2812,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let pair = testing::pair(dir.path(), "server");
         let mut wanted = tls_config("0.0.0.0", 0, &pair);
-        wanted.token = Some("lan-secret".to_owned());
+        wanted.token = Some("lan-secret-of-sixteen".to_owned());
         let (engine, _data) = test_engine();
         let mut server = RestServer::new(&wanted);
         let state = server.enable(&wanted, &engine).expect("token and TLS");
@@ -2752,7 +2834,14 @@ mod tests {
         let refused = https(addr, &pair.der, "/v1/version", None, &host).await;
         assert!(refused.starts_with("HTTP/1.1 401"), "{refused}");
 
-        let allowed = https(addr, &pair.der, "/v1/ports", Some("lan-secret"), &host).await;
+        let allowed = https(
+            addr,
+            &pair.der,
+            "/v1/ports",
+            Some("lan-secret-of-sixteen"),
+            &host,
+        )
+        .await;
         assert!(allowed.starts_with("HTTP/1.1 200"), "{allowed}");
 
         let plain = tokio::task::spawn_blocking(move || get(addr, "/v1/health", None))
@@ -3453,7 +3542,7 @@ mod tests {
         let dir = tempfile::tempdir().expect("temp dir");
         let pair = testing::pair(dir.path(), "server");
         let mut config = tls_config("0.0.0.0", 0, &pair);
-        config.token = Some("lan-secret".to_owned());
+        config.token = Some("lan-secret-of-sixteen".to_owned());
         let (engine, _dir) = test_engine();
         let mut server = RestServer::new(&config);
         let state = server
@@ -3468,7 +3557,7 @@ mod tests {
             addr,
             &pair.der,
             "/v1/version",
-            Some("lan-secret"),
+            Some("lan-secret-of-sixteen"),
             &lan_host,
         )
         .await;
@@ -3478,7 +3567,7 @@ mod tests {
             addr,
             &pair.der,
             "/v1/openapi.json",
-            Some("lan-secret"),
+            Some("lan-secret-of-sixteen"),
             &lan_host,
         )
         .await;
@@ -3497,7 +3586,14 @@ mod tests {
 
         // The name on the certificate is this listener.
         let named = format!("devserial.example:{}", state.port);
-        let by_name = https(addr, &pair.der, "/v1/version", Some("lan-secret"), &named).await;
+        let by_name = https(
+            addr,
+            &pair.der,
+            "/v1/version",
+            Some("lan-secret-of-sixteen"),
+            &named,
+        )
+        .await;
         assert!(by_name.starts_with("HTTP/1.1 200"), "{by_name}");
 
         // Any other DNS name is still refused on a wildcard bind, even with a token.
@@ -3505,7 +3601,7 @@ mod tests {
             addr,
             &pair.der,
             "/v1/version",
-            Some("lan-secret"),
+            Some("lan-secret-of-sixteen"),
             &format!("attacker.example:{}", state.port),
         )
         .await;
@@ -3931,9 +4027,11 @@ mod tests {
             r#"{"direction":"send","path":"/tmp/does-not-matter.bin","protocol":"zmodem"}"#,
         );
         assert!(sending.starts_with("HTTP/1.1 400"), "{sending}");
+        // The port is looked at before the file, so a request for a port
+        // that is not open reads nothing from disk.
         assert!(
-            sending.contains("does-not-matter.bin"),
-            "the refusal names the file from the body: {sending}"
+            sending.contains("port 'nope' is not open"),
+            "the refusal names the port from the path: {sending}"
         );
 
         let receiving = post(

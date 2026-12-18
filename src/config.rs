@@ -74,8 +74,11 @@ impl Config {
 }
 
 /// Global server settings.
+///
+/// Read through [`RawGlobalConfig`], which resolves a missing `archive_dir`
+/// against the configured `data_dir` and rejects an interval of zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
-#[serde(default, deny_unknown_fields)]
+#[serde(try_from = "RawGlobalConfig")]
 pub struct GlobalConfig {
     /// Directory for database files.
     pub data_dir: PathBuf,
@@ -110,6 +113,57 @@ impl GlobalConfig {
     #[must_use]
     pub const fn flush_interval(&self) -> std::time::Duration {
         std::time::Duration::from_millis(self.flush_interval_ms)
+    }
+}
+
+/// [`GlobalConfig`] as written, before defaults that depend on other fields
+/// are resolved.
+#[derive(Deserialize)]
+#[serde(default, deny_unknown_fields)]
+struct RawGlobalConfig {
+    data_dir: PathBuf,
+    /// Absent means `<data_dir>/archive`, whatever `data_dir` is.
+    archive_dir: Option<PathBuf>,
+    flush_interval_ms: u64,
+    flush_batch_size: usize,
+    log_level: String,
+}
+
+impl Default for RawGlobalConfig {
+    fn default() -> Self {
+        let GlobalConfig {
+            data_dir,
+            flush_interval_ms,
+            flush_batch_size,
+            log_level,
+            ..
+        } = GlobalConfig::default();
+        Self {
+            data_dir,
+            archive_dir: None,
+            flush_interval_ms,
+            flush_batch_size,
+            log_level,
+        }
+    }
+}
+
+impl TryFrom<RawGlobalConfig> for GlobalConfig {
+    type Error = String;
+
+    fn try_from(raw: RawGlobalConfig) -> Result<Self, Self::Error> {
+        if raw.flush_interval_ms == 0 {
+            return Err("flush_interval_ms must be greater than zero".to_string());
+        }
+        Ok(Self {
+            archive_dir: raw
+                .archive_dir
+                .unwrap_or_else(|| raw.data_dir.join("archive")),
+            data_dir: raw.data_dir,
+            flush_interval_ms: raw.flush_interval_ms,
+            flush_batch_size: raw.flush_batch_size,
+            log_level: raw.log_level,
+        })
     }
 }
 
@@ -315,7 +369,8 @@ pub const DEFAULT_REST_PORT: u16 = 9600;
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct PortConfig {
-    /// Baud rate.
+    /// Baud rate. Zero is rejected.
+    #[serde(deserialize_with = "non_zero")]
     pub baudrate: u32,
     /// Data bits (5, 6, 7, 8).
     pub data_bits: DataBits,
@@ -329,9 +384,12 @@ pub struct PortConfig {
     pub delimiter: u8,
     /// Enable auto-reconnect on disconnect.
     pub auto_reconnect: bool,
-    /// Reconnect interval in milliseconds.
+    /// Reconnect interval in milliseconds. Zero is rejected: it would retry
+    /// in a busy loop.
+    #[serde(deserialize_with = "non_zero")]
     pub reconnect_interval_ms: u64,
-    /// Maximum reconnect backoff in milliseconds.
+    /// Maximum reconnect backoff in milliseconds. Zero is rejected.
+    #[serde(deserialize_with = "non_zero")]
     pub reconnect_max_backoff_ms: u64,
     /// Maximum lines to keep in buffer (0 = unlimited).
     pub max_buffer_lines: u64,
@@ -368,8 +426,22 @@ impl fmt::Display for PortConfig {
     }
 }
 
+/// Deserialize a number that must not be zero.
+fn non_zero<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Deserialize<'de> + Default + PartialEq,
+{
+    let value = T::deserialize(deserializer)?;
+    if value == T::default() {
+        return Err(serde::de::Error::custom("must be greater than zero"));
+    }
+    Ok(value)
+}
+
 /// A user-defined macro: a sequence of steps.
 #[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct MacroConfig {
     /// Human-readable description.
     #[serde(default)]
@@ -380,7 +452,7 @@ pub struct MacroConfig {
 
 /// A single step in a macro sequence.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "action", rename_all = "lowercase")]
+#[serde(tag = "action", rename_all = "lowercase", deny_unknown_fields)]
 pub enum MacroStep {
     /// Write bytes to the port (hex string or UTF-8).
     Write { value: String },
@@ -543,9 +615,52 @@ pub fn save_daemon_settings(
     {
         std::fs::create_dir_all(parent).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
     }
-    let staging = path.with_extension("toml.saving");
-    std::fs::write(&staging, rendered).map_err(|e| ConfigError::Io(path.to_path_buf(), e))?;
-    std::fs::rename(&staging, path).map_err(|e| ConfigError::Io(path.to_path_buf(), e))
+    // Write to the file the path leads to: renaming over a symlink would
+    // replace the link with a regular file and leave its target stale.
+    let target = std::fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf());
+    write_replacing(&target, &rendered).map_err(|e| ConfigError::Io(path.to_path_buf(), e))
+}
+
+/// Replace a file through a staging file next to it, keeping its permissions.
+fn write_replacing(target: &Path, content: &str) -> std::io::Result<()> {
+    use std::io::Write as _;
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    static COUNTER: AtomicU64 = AtomicU64::new(0);
+    // Process id and a counter keep two writers, in this or another process,
+    // from sharing a staging file.
+    let name = target.file_name().map_or_else(
+        || "config".to_string(),
+        |n| n.to_string_lossy().into_owned(),
+    );
+    let staging = target.with_file_name(format!(
+        ".{name}.{}.{}.saving",
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    ));
+    let mut options = std::fs::OpenOptions::new();
+    options.write(true).create_new(true);
+    // A new file may end up holding a token, so it starts owner-only.
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        options.mode(0o600);
+    }
+    let result = (|| {
+        let mut file = options.open(&staging)?;
+        file.write_all(content.as_bytes())?;
+        // An existing file keeps the mode its owner gave it.
+        if let Ok(meta) = std::fs::metadata(target) {
+            file.set_permissions(meta.permissions())?;
+        }
+        file.sync_all()?;
+        drop(file);
+        std::fs::rename(&staging, target)
+    })();
+    if result.is_err() {
+        let _ = std::fs::remove_file(&staging);
+    }
+    result
 }
 
 /// Load configuration from an explicit path, the environment, or discovery.
@@ -915,5 +1030,83 @@ steps = [
         std::fs::write(&path, "[global\n").unwrap();
         assert!(save_daemon_settings(&path, None, Some(OnQuit::Stop)).is_err());
         assert_eq!(std::fs::read_to_string(&path).unwrap(), "[global\n");
+    }
+
+    #[test]
+    fn a_missing_archive_dir_follows_a_configured_data_dir() {
+        let config: Config = toml::from_str("[global]\ndata_dir = \"/srv/ds\"\n").unwrap();
+        assert_eq!(config.global.archive_dir, PathBuf::from("/srv/ds/archive"));
+        let pinned: Config =
+            toml::from_str("[global]\ndata_dir = \"/srv/ds\"\narchive_dir = \"/elsewhere\"\n")
+                .unwrap();
+        assert_eq!(pinned.global.archive_dir, PathBuf::from("/elsewhere"));
+        let default: Config = toml::from_str("").unwrap();
+        assert_eq!(
+            default.global.archive_dir,
+            default.global.data_dir.join("archive")
+        );
+    }
+
+    #[test]
+    fn zero_intervals_and_baud_rates_are_rejected() {
+        for text in [
+            "[global]\nflush_interval_ms = 0\n",
+            "[ports.\"/dev/x\"]\nreconnect_interval_ms = 0\n",
+            "[ports.\"/dev/x\"]\nreconnect_max_backoff_ms = 0\n",
+            "[ports.\"/dev/x\"]\nbaudrate = 0\n",
+        ] {
+            let error = toml::from_str::<Config>(text).unwrap_err().to_string();
+            assert!(error.contains("greater than zero"), "{text}: {error}");
+        }
+        assert!(toml::from_str::<Config>("[ports.\"/dev/x\"]\nbaudrate = 9600\n").is_ok());
+    }
+
+    #[test]
+    fn macros_reject_unknown_keys() {
+        assert!(
+            toml::from_str::<MacroConfig>("stepz = []\nsteps = []\n").is_err(),
+            "unknown macro key"
+        );
+        assert!(
+            toml::from_str::<MacroConfig>("steps = [{ action = \"delay\", ms = 5, mss = 1 }]\n")
+                .is_err(),
+            "unknown step key"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn saving_keeps_permissions_and_follows_a_symlink() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().unwrap();
+        let real = dir.path().join("real.toml");
+        std::fs::write(&real, "[daemon]\non_quit = \"ask\"\n").unwrap();
+        std::fs::set_permissions(&real, std::fs::Permissions::from_mode(0o640)).unwrap();
+        let link = dir.path().join("link.toml");
+        std::os::unix::fs::symlink(&real, &link).unwrap();
+
+        save_daemon_settings(&link, None, Some(OnQuit::Keep)).unwrap();
+
+        assert!(
+            std::fs::symlink_metadata(&link)
+                .unwrap()
+                .file_type()
+                .is_symlink(),
+            "the link was replaced by a file"
+        );
+        assert_eq!(saved_on_quit(&real), Some(OnQuit::Keep));
+        let mode = std::fs::metadata(&real).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode, 0o640);
+        let leftovers = std::fs::read_dir(dir.path())
+            .unwrap()
+            .filter(|e| {
+                e.as_ref()
+                    .unwrap()
+                    .file_name()
+                    .to_string_lossy()
+                    .ends_with(".saving")
+            })
+            .count();
+        assert_eq!(leftovers, 0);
     }
 }

@@ -133,6 +133,20 @@ pub(crate) fn remote_timeout(payload: &RequestPayload) -> std::time::Duration {
     }
 }
 
+/// Lines read from storage per step of an export.
+const EXPORT_PAGE_LINES: u32 = 10_000;
+
+/// Longest break the daemon holds. The port is kept from every other writer
+/// for that time, and no device needs a longer one.
+const MAX_BREAK_MS: u64 = 60_000;
+
+/// Longest a read waits for new lines, whatever the request asks for.
+const MAX_READ_WAIT_MS: u64 = 60 * 60 * 1000;
+
+/// Largest file sent to a device. It is read into memory whole, and a path
+/// that never ends, such as a device node, must not take the daemon with it.
+const MAX_SEND_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Shared storage handle for one port.
 type SharedStorage = Arc<Mutex<SqliteStorage>>;
 
@@ -533,10 +547,9 @@ impl CommandEngine {
             .limit
             .unwrap_or(DEFAULT_READ_LIMIT)
             .clamp(1, MAX_READ_LIMIT);
-        let deadline = window
-            .wait_ms
-            .filter(|ms| *ms > 0)
-            .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+        let deadline = window.wait_ms.filter(|ms| *ms > 0).map(|ms| {
+            tokio::time::Instant::now() + std::time::Duration::from_millis(ms.min(MAX_READ_WAIT_MS))
+        });
 
         // The open line at the start of the wait: a prompt that was already
         // there is not an answer, a change to it is.
@@ -684,20 +697,39 @@ impl CommandEngine {
             )));
         }
 
+        // Page by page, with the storage free between pages and while the
+        // file is written: a capture of any size neither has to fit into
+        // memory nor keeps the port's reader from storing what arrives.
         let target = path.clone();
-        let lines_exported = self
-            .with_storage(port, move |storage| {
-                let lines = storage.export_range(start, end)?;
-                let file = std::fs::File::create(&target)?;
-                let mut writer = std::io::BufWriter::new(file);
-                export::write_all(&mut writer, &lines, format).map_err(|e| match e {
-                    export::ExportError::Io(io) => StorageError::Io(io),
-                    other @ export::ExportError::UnknownFormat(_) => {
-                        StorageError::Io(std::io::Error::other(other.to_string()))
-                    }
-                })
-            })
-            .await?;
+        let storage = self.storage(port).await?;
+        let lines_exported = tokio::task::spawn_blocking(move || {
+            let as_storage = |e: export::ExportError| match e {
+                export::ExportError::Io(io) => StorageError::Io(io),
+                other @ export::ExportError::UnknownFormat(_) => {
+                    StorageError::Io(std::io::Error::other(other.to_string()))
+                }
+            };
+            let file = std::fs::File::create(&target)?;
+            let mut writer = std::io::BufWriter::new(file);
+            export::write_header(&mut writer, format).map_err(as_storage)?;
+            let mut next = start;
+            let mut written: u64 = 0;
+            while next <= end {
+                let page = storage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .read_lines(next, EXPORT_PAGE_LINES)?;
+                let Some(last) = page.last() else { break };
+                next = last.id.saturating_add(1);
+                for line in page.iter().take_while(|line| line.id <= end) {
+                    export::write_line(&mut writer, line, format).map_err(as_storage)?;
+                    written += 1;
+                }
+            }
+            std::io::Write::flush(&mut writer)?;
+            Ok::<u64, StorageError>(written)
+        })
+        .await??;
 
         let absolute = std::fs::canonicalize(&path).unwrap_or(path);
         Ok(ResponsePayload::ExportSuccess {
@@ -792,6 +824,20 @@ impl CommandEngine {
                 storage.delete_around(bound, through, target.as_deref())
             })
             .await?;
+        // The screen is drawn from the raw log, and the deletion took its
+        // share of that log: built anew, the screen and its scrollback no
+        // longer show what was deleted. Without this a password deleted from
+        // the capture stayed readable on the screen until the port closed.
+        if let Ok(terminal) = self.port_manager.get_terminal(port).await {
+            let chunks = self
+                .with_storage(port, |storage| {
+                    storage.raw_tail(crate::terminal::REPLAY_BYTES)
+                })
+                .await
+                .unwrap_or_default();
+            terminal.reset();
+            terminal.replay(chunks.iter().map(Vec::as_slice));
+        }
         if lines > 0 {
             let side = match bound {
                 crate::storage::LineBound::Above(id) => format!("above line {id}"),
@@ -958,7 +1004,7 @@ impl CommandEngine {
         port: &str,
         duration_ms: Option<u64>,
     ) -> Result<ResponsePayload, EngineError> {
-        let duration_ms = duration_ms.unwrap_or(DEFAULT_BREAK_MS);
+        let duration_ms = duration_ms.unwrap_or(DEFAULT_BREAK_MS).min(MAX_BREAK_MS);
         let handle = self.port_manager.get_serial_port(port).await?;
 
         let guard = handle.lock().await;
@@ -1098,11 +1144,29 @@ impl CommandEngine {
             .unwrap_or("file.bin")
             .to_string();
 
+        // The port first: a request for a port that is not open should not
+        // read a file at all.
+        let handle = self.port_manager.get_serial_port(port).await?;
+
+        let size = tokio::fs::metadata(file_path)
+            .await
+            .map_err(|e| EngineError::io(file_path, e))?;
+        if !size.is_file() {
+            return Err(EngineError::invalid(format!(
+                "'{file_path}' is not a regular file"
+            )));
+        }
+        if size.len() > MAX_SEND_FILE_BYTES {
+            return Err(EngineError::invalid(format!(
+                "'{file_path}' is {} bytes; the largest file that can be sent is {} bytes",
+                size.len(),
+                MAX_SEND_FILE_BYTES
+            )));
+        }
         let data = tokio::fs::read(file_path)
             .await
             .map_err(|e| EngineError::io(file_path, e))?;
 
-        let handle = self.port_manager.get_serial_port(port).await?;
         let mut guard = handle.lock().await;
         let bytes = crate::modem::send(&mut *guard, protocol, &file_name, &data)
             .await
@@ -2715,7 +2779,7 @@ mod tests {
             .execute(RequestPayload::RestEnable {
                 bind: None,
                 port: None,
-                token: Some("lan-secret".to_string()),
+                token: Some("lan-secret-of-sixteen".to_string()),
                 tls_cert: Some(pair.cert.clone()),
                 tls_key: None,
             })
@@ -2727,7 +2791,7 @@ mod tests {
             .execute(RequestPayload::RestEnable {
                 bind: None,
                 port: None,
-                token: Some("lan-secret".to_string()),
+                token: Some("lan-secret-of-sixteen".to_string()),
                 tls_cert: None,
                 tls_key: None,
             })

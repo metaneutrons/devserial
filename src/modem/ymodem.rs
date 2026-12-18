@@ -4,7 +4,7 @@
 //! YMODEM protocol implementation (YMODEM-Batch with metadata).
 
 use std::time::Duration;
-use tokio::io::{AsyncRead, AsyncReadExt, AsyncWrite, AsyncWriteExt};
+use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt};
 
 use super::{
     ACK, CAN, CRC_C, EOT, MAX_RECEIVE_BYTES, MAX_RETRIES, NAK, PAD, SOH, STX, TIMEOUT,
@@ -196,8 +196,7 @@ where
         if b == SOH || b == STX {
             let block_size = if b == STX { 1024 } else { 128 };
             let mut buf = vec![0u8; 2 + block_size + 2];
-            stream
-                .read_exact(&mut buf)
+            super::read_block(stream, &mut buf)
                 .await
                 .map_err(|e| format!("YMODEM read error: {e}"))?;
 
@@ -268,6 +267,16 @@ where
     let size_str = format!("{filesize}");
     let size_bytes = size_str.as_bytes();
 
+    // The header block has 128 bytes for the name, a separator and the
+    // size; a longer name does not fit and must not be cut silently.
+    if name_bytes.len() + 1 + size_bytes.len() > payload.len() {
+        return Err(format!(
+            "the file name '{filename}' is too long for a YMODEM header ({} bytes with the \
+             size, 128 fit); rename the file",
+            name_bytes.len() + 1 + size_bytes.len()
+        ));
+    }
+
     let mut cursor = 0;
     payload[cursor..cursor + name_bytes.len()].copy_from_slice(name_bytes);
     cursor += name_bytes.len();
@@ -325,8 +334,7 @@ where
 {
     let block_size = if header == STX { 1024 } else { 128 };
     let mut buf = vec![0u8; 2 + block_size + 2];
-    stream
-        .read_exact(&mut buf)
+    super::read_block(stream, &mut buf)
         .await
         .map_err(|e| format!("YMODEM header read error: {e}"))?;
 

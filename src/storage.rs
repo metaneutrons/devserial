@@ -139,10 +139,16 @@ impl SqliteStorage {
     /// Returns error if the database cannot be opened or initialized.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::create_private_dir(parent)?;
         }
 
+        let existed = path.exists();
         let write_conn = Connection::open(path)?;
+        // The write-ahead and shared-memory files copy the mode of the main
+        // file, so restricting it once covers all three.
+        if !existed {
+            crate::paths::restrict_to_owner(path)?;
+        }
         write_conn.execute_batch(WRITE_PRAGMAS)?;
         write_conn.execute_batch(PRAGMAS)?;
         write_conn.execute_batch(SCHEMA)?;
@@ -462,7 +468,8 @@ impl SqliteStorage {
                     conn.query_row("SELECT COUNT(*) FROM lines", [], |r| r.get::<_, i64>(0))?,
                 )?;
             let total_bytes = count_as_u64(conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lines",
+                // Bytes, not characters: `LENGTH` of text stops at a NUL.
+                "SELECT COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) FROM lines",
                 [],
                 |r| r.get::<_, i64>(0),
             )?)?;
@@ -492,13 +499,9 @@ impl SqliteStorage {
         time_range: Option<TimeRange>,
         limit: u32,
     ) -> Result<Vec<StoredLine>, StorageError> {
-        // LIKE metacharacters are data in substring mode, not user-supplied
-        // pattern syntax. Regex mode is the explicit pattern-search surface.
-        let escaped = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        // `instr` on BLOBs compares bytes: it has no pattern syntax to escape,
+        // does not stop at an embedded NUL and does not fold case, which
+        // `LIKE` would do for ASCII only.
         let conn = self
             .read_conn
             .lock()
@@ -507,19 +510,19 @@ impl SqliteStorage {
         let res = if let Some(tr) = time_range {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, timestamp_ns, payload FROM lines \
-                 WHERE payload LIKE ?1 ESCAPE '\\' AND timestamp_ns >= ?2 AND timestamp_ns <= ?3 \
+                 WHERE instr(CAST(payload AS BLOB), CAST(?1 AS BLOB)) > 0 AND timestamp_ns >= ?2 AND timestamp_ns <= ?3 \
                  ORDER BY id LIMIT ?4",
             )?;
-            let rows = stmt.query_map(params![pattern, tr.start_ns, tr.end_ns, limit], map_row)?;
+            let rows = stmt.query_map(params![query, tr.start_ns, tr.end_ns, limit], map_row)?;
             let r = rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
             drop(stmt);
             r
         } else {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, timestamp_ns, payload FROM lines \
-                 WHERE payload LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT ?2",
+                 WHERE instr(CAST(payload AS BLOB), CAST(?1 AS BLOB)) > 0 ORDER BY id LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![pattern, limit], map_row)?;
+            let rows = stmt.query_map(params![query, limit], map_row)?;
             let r = rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
             drop(stmt);
             r
@@ -567,8 +570,23 @@ impl SqliteStorage {
             Self::archive_to(&conn, archive)?;
         }
 
-        conn.execute_batch("DELETE FROM lines; DELETE FROM raw_chunks; VACUUM;")?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("DELETE FROM lines; DELETE FROM raw_chunks;")?;
+        tx.commit()?;
+        Self::compact_and_truncate(&conn)?;
         drop(conn);
+        Ok(())
+    }
+
+    /// Compact the file and empty the write-ahead log, so deleted rows do not
+    /// stay readable in free pages or in the log.
+    ///
+    /// `VACUUM` cannot run inside a transaction, so callers commit first.
+    fn compact_and_truncate(conn: &rusqlite::Connection) -> Result<(), StorageError> {
+        conn.execute_batch("VACUUM;")?;
+        // The checkpoint can be refused while a reader is busy; the deletion
+        // has happened either way, so that is not an error of the caller.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         Ok(())
     }
 
@@ -577,7 +595,7 @@ impl SqliteStorage {
         if let Some(parent) = archive.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::create_private_dir(parent)?;
         }
         if archive.exists() {
             return Err(StorageError::ArchiveExists(archive.to_path_buf()));
@@ -587,6 +605,7 @@ impl SqliteStorage {
         // silently drop the newest lines.
         let target = archive.to_string_lossy().replace('\'', "''");
         conn.execute_batch(&format!("VACUUM INTO '{target}';"))?;
+        crate::paths::restrict_to_owner(archive)?;
         Ok(())
     }
 
@@ -643,16 +662,17 @@ impl SqliteStorage {
             Self::archive_to(&conn, archive)?;
         }
 
-        Self::delete_raw_around(&conn, bound, through)?;
+        // One transaction, so a failure cannot leave the raw bytes gone and
+        // the lines still there, or the other way round.
+        let tx = conn.unchecked_transaction()?;
+        Self::delete_raw_around(&tx, bound, through)?;
         let (condition, parameters) = bound.clause(through);
-        let deleted = conn.execute(
+        let deleted = tx.execute(
             &format!("DELETE FROM lines WHERE {condition}"),
             rusqlite::params_from_iter(parameters),
         )?;
-        conn.execute_batch("VACUUM;")?;
-        // The checkpoint can be refused while a reader is busy; the deletion
-        // has happened either way, so that is not an error of this call.
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        tx.commit()?;
+        Self::compact_and_truncate(&conn)?;
         drop(conn);
         count_as_u64(i64::try_from(deleted).unwrap_or(i64::MAX))
     }
@@ -679,8 +699,24 @@ impl SqliteStorage {
                 )
                 .optional()?)
         };
-        let Some(anchor) = at(bound.id())? else {
-            return Ok(());
+        // The line the cut is made at is the bound itself. When it is gone
+        // (deleted earlier, or a stale id), the nearest line that survives on
+        // the kept side stands in for it, so the raw bytes still follow the
+        // lines. With no such line, everything on the deleted side goes.
+        let nearest = |sql: &str| -> Result<Option<i64>, StorageError> {
+            Ok(conn
+                .query_row(sql, params![bound.id()], |r| r.get(0))
+                .optional()?)
+        };
+        let anchor = match bound {
+            LineBound::Above(_) => {
+                nearest("SELECT timestamp_ns FROM lines WHERE id >= ?1 ORDER BY id LIMIT 1")?
+                    .unwrap_or(i64::MAX)
+            }
+            LineBound::Below(_) => {
+                nearest("SELECT timestamp_ns FROM lines WHERE id <= ?1 ORDER BY id DESC LIMIT 1")?
+                    .unwrap_or(i64::MIN)
+            }
         };
         match (bound, through) {
             (LineBound::Above(_), _) => conn.execute(
@@ -1461,5 +1497,118 @@ mod tests {
         assert_eq!(storage.raw_tail(u64::MAX).unwrap(), [b"old\n".to_vec()]);
         storage.clear(None).unwrap();
         assert_eq!(storage.raw_bytes().unwrap(), 0);
+    }
+
+    fn sparse_capture() -> SqliteStorage {
+        // Lines 2 and 4 are missing, as after an earlier deletion or on a
+        // mirror that holds only some ids.
+        let storage = make_storage();
+        let line = |id: i64, ts: i64| StoredLine {
+            id,
+            timestamp_ns: ts,
+            payload: format!("line {id}"),
+        };
+        storage
+            .insert_with_ids(&[line(1, 10), line(3, 30), line(5, 50)])
+            .unwrap();
+        storage
+            .insert_chunks(&[
+                (10, b"a".as_slice()),
+                (20, b"b"),
+                (30, b"c"),
+                (40, b"d"),
+                (50, b"e"),
+            ])
+            .unwrap();
+        storage
+    }
+
+    #[test]
+    fn a_missing_anchor_cuts_the_raw_bytes_at_the_nearest_kept_line() {
+        // Above(2): line 3 is the nearest survivor at or after the id.
+        let storage = sparse_capture();
+        assert_eq!(
+            storage
+                .delete_around(LineBound::Above(2), None, None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            storage.raw_tail(u64::MAX).unwrap(),
+            [b"d".to_vec(), b"e".to_vec()]
+        );
+
+        // Below(4): line 3 is the nearest survivor at or before the id.
+        let storage = sparse_capture();
+        assert_eq!(
+            storage
+                .delete_around(LineBound::Below(4), None, None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            storage.raw_tail(u64::MAX).unwrap(),
+            [b"a".to_vec(), b"b".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_missing_anchor_with_no_kept_line_deletes_all_raw_bytes_on_that_side() {
+        let storage = sparse_capture();
+        storage
+            .delete_around(LineBound::Above(9), None, None)
+            .unwrap();
+        assert_eq!(storage.line_count().unwrap(), 0);
+        assert_eq!(storage.raw_bytes().unwrap(), 0);
+
+        let storage = sparse_capture();
+        storage
+            .delete_around(LineBound::Below(0), None, None)
+            .unwrap();
+        assert_eq!(storage.line_count().unwrap(), 0);
+        assert_eq!(storage.raw_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_empties_the_write_ahead_log_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("capture.db");
+        let storage = SqliteStorage::open(&path).expect("storage");
+        storage.insert_lines(&[(1, "secret-WAL-text")]).unwrap();
+        storage.clear(None).unwrap();
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        let size = std::fs::metadata(Path::new(&log)).map_or(0, |m| m.len());
+        assert_eq!(size, 0, "the log still holds the cleared lines");
+    }
+
+    #[test]
+    fn sizes_and_search_count_bytes_past_a_nul() {
+        let s = make_storage();
+        s.insert_lines(&[(1, "ab\0cd"), (2, "Caf\u{e9}")]).unwrap();
+        // 5 bytes plus 5 bytes (the accent takes two).
+        assert_eq!(s.get_stats().unwrap().total_bytes, 10);
+        let found = s.search_substring("cd", None, 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, 1);
+        // An empty query matches every line, as the previous pattern did.
+        assert_eq!(s.search_substring("", None, 10).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_database_files_and_archives_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data").join("capture.db");
+        let storage = SqliteStorage::open(&path).expect("storage");
+        storage.insert_lines(&[(1, "x")]).unwrap();
+        let archive = directory.path().join("arch").join("copy.db");
+        storage.clear(Some(&archive)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&archive), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(archive.parent().unwrap()), 0o700);
     }
 }

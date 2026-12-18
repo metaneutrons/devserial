@@ -376,10 +376,14 @@ pub struct SetControlLinesParams {
     #[schemars(description = "Serial port name")]
     pub port_name: String,
     /// DTR line state.
-    #[schemars(description = "Set DTR line (true=high, false=low)")]
+    #[schemars(
+        description = "Set DTR state (true = asserted, false = released; modem lines are active-low)"
+    )]
     pub dtr: Option<bool>,
     /// RTS line state.
-    #[schemars(description = "Set RTS line (true=high, false=low)")]
+    #[schemars(
+        description = "Set RTS state (true = asserted, false = released; modem lines are active-low)"
+    )]
     pub rts: Option<bool>,
 }
 
@@ -1548,7 +1552,7 @@ impl DevSerialServer {
             self.spawn_event_pump(port_name.to_string(), stdout);
         }
         if let Some(stdin) = handle.take_stdin() {
-            self.spawn_change_notifier(port_name.to_string(), stdin);
+            self.spawn_change_notifier(port_name.to_string(), handle.id(), stdin);
         }
 
         self.monitors
@@ -1576,11 +1580,21 @@ impl DevSerialServer {
         }
     }
 
+    /// Whether a window for the port is still running. An entry whose window
+    /// the user has closed is dropped here, so the port can be opened again.
     fn monitor_is_open(&self, port_name: &str) -> bool {
-        self.monitors
+        let mut monitors = self
+            .monitors
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(port_name)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = monitors.get_mut(port_name) else {
+            return false;
+        };
+        if state.handle.is_open() {
+            return true;
+        }
+        monitors.remove(port_name);
+        false
     }
 
     /// Turn user actions reported by a monitor window into engine operations.
@@ -1614,9 +1628,12 @@ impl DevSerialServer {
         });
     }
 
-    /// Notify a monitor window when new lines arrive.
-    fn spawn_change_notifier(&self, port: String, stdin: std::process::ChildStdin) {
+    /// Notify a monitor window when new lines arrive, until that window is
+    /// gone. `window` is the process id of the window, so a newer window for
+    /// the same port does not keep the notifier of the old one alive.
+    fn spawn_change_notifier(&self, port: String, window: u32, stdin: std::process::ChildStdin) {
         let engine = self.engine.clone();
+        let monitors = Arc::clone(&self.monitors);
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
 
@@ -1626,6 +1643,14 @@ impl DevSerialServer {
             let mut last_id = 0;
             loop {
                 tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let window_open = monitors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&port)
+                    .is_some_and(|state| state.handle.id() == window && state.handle.is_open());
+                if !window_open {
+                    break;
+                }
                 // The MCP engine may be an IPC proxy. Read the latest retained
                 // id through the shared engine instead of the local port manager.
                 let Ok(ResponsePayload::Lines(page)) = engine
@@ -1639,7 +1664,11 @@ impl DevSerialServer {
                     })
                     .await
                 else {
-                    break;
+                    // A failed read says nothing about the window: the daemon
+                    // may be restarting. Try again shortly instead of leaving
+                    // the window without updates for good.
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
                 };
                 let current = page.next_after_id;
                 if current != last_id {

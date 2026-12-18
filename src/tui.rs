@@ -932,6 +932,7 @@ impl AppState {
             flash_running: None,
             #[cfg(feature = "esp")]
             flash_reset: crate::protocol::EspResetBefore::Auto,
+            #[cfg(feature = "esp")]
             flash_form: FlashForm::default(),
             export_format: crate::export::ExportFormat::default(),
             export_all: true,
@@ -1197,6 +1198,7 @@ fn run_app(
         state.build_warning = Some(warning);
     }
     state.offer_skill(context.skill_offer);
+    state.last_id = replay_start(storage);
 
     loop {
         // Poll new lines from storage.
@@ -1368,6 +1370,9 @@ fn run_app(
                     });
                     continue;
                 }
+                // A Ctrl chord nobody binds is not text. AltGr arrives as
+                // Ctrl+Alt on Windows and does type characters, so it passes.
+                KeyCode::Char(_) if !key.modifiers.contains(KeyModifiers::ALT) => continue,
                 _ => {}
             }
         }
@@ -1457,7 +1462,14 @@ fn run_app(
                 }
                 continue;
             }
-            KeyCode::Esc => {
+            // The modes with a mark or a question of their own end it in their
+            // own branch below; going straight to Normal would leave it set.
+            KeyCode::Esc
+                if !matches!(
+                    state.input_mode,
+                    InputMode::Lines | InputMode::ClearCapture | InputMode::DeleteLines
+                ) =>
+            {
                 if state.input_mode == InputMode::Filter {
                     state.filter.clear();
                     state.set_status("Filter cleared");
@@ -1662,6 +1674,11 @@ fn run_app(
             continue;
         }
 
+        // The About page only reads; Esc and F1 close it above.
+        if state.input_mode == InputMode::About {
+            continue;
+        }
+
         match key.code {
             KeyCode::Char('q')
                 if state.input_mode == InputMode::Normal && state.input.is_empty() =>
@@ -1704,6 +1721,24 @@ fn run_app(
         link.finish();
     }
     Ok(())
+}
+
+/// The id the first poll continues after: the screen keeps
+/// `MAX_VISIBLE_LINES`, so reading a long capture from its first line would
+/// only fetch what is dropped again.
+fn replay_start(storage: &Arc<std::sync::Mutex<SqliteStorage>>) -> i64 {
+    let last = storage
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner)
+        .last_id()
+        .unwrap_or(0);
+    start_after(last, MAX_VISIBLE_LINES)
+}
+
+/// The id to continue after so that at most `keep` lines follow `last`.
+fn start_after(last: i64, keep: usize) -> i64 {
+    last.saturating_sub(i64::try_from(keep).unwrap_or(i64::MAX))
+        .max(0)
 }
 
 fn toggle(current: &InputMode, target: InputMode) -> InputMode {
@@ -4656,5 +4691,13 @@ mod terminal_view_tests {
         let mut state = AppState::new("test", &PortConfig::default());
         state.enter_terminal();
         assert!(state.input_mode == InputMode::Normal);
+    }
+
+    #[test]
+    fn the_replay_keeps_at_most_the_visible_lines() {
+        assert_eq!(start_after(0, 50_000), 0);
+        assert_eq!(start_after(100, 50_000), 0);
+        assert_eq!(start_after(120_000, 50_000), 70_000);
+        assert_eq!(start_after(i64::MAX, usize::MAX), 0);
     }
 }

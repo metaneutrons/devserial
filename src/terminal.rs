@@ -778,7 +778,12 @@ impl vt100::Callbacks for Responder {
             }
             (None, 'c', 0) => self.answer(PRIMARY_ATTRIBUTES),
             // Secondary attributes: a VT100, firmware version 0.
-            (Some(b'>'), 'c', 0) => self.answer("\x1b[>0;0;0c"),
+            // Only a request without parameters (or a single 0): the reply
+            // itself is `ESC [ > 0;0;0 c` and must not answer itself when it
+            // loops back.
+            (Some(b'>'), 'c', 0) if params.len() <= 1 && params.iter().all(|p| p.len() <= 1) => {
+                self.answer("\x1b[>0;0;0c");
+            }
             // The text area in characters.
             (None, 't', 18) => {
                 let (rows, cols) = screen.size();
@@ -1246,6 +1251,9 @@ mod tests {
         assert_eq!(t.feed(b"\x1b[c"), b"\x1b[?1;2c");
         assert_eq!(t.feed(b"\x1b[0c"), b"\x1b[?1;2c");
         assert_eq!(t.feed(b"\x1b[>c"), b"\x1b[>0;0;0c");
+        assert_eq!(t.feed(b"\x1b[>0c"), b"\x1b[>0;0;0c");
+        // The reply looped back is not a request.
+        assert_eq!(t.feed(b"\x1b[>0;0;0c"), b"");
         assert_eq!(t.feed(b"\x1b[18t"), b"\x1b[8;24;80t");
         assert_eq!(t.feed(b"\x1bZ"), b"\x1b[?1;2c");
         assert_eq!(t.feed(b"plain text"), b"");

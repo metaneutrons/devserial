@@ -51,6 +51,36 @@ type RestWorkerMessage = (
 #[cfg(feature = "rest")]
 type RestWorkerReceiver = std::sync::mpsc::Receiver<RestWorkerMessage>;
 
+/// Whether a window may consume a native menu request.
+///
+/// Every window polls the same process-wide flag, so without this the first
+/// window to render took Cmd+K, Cmd+E and the others, whichever one the user
+/// was in. The focused window takes it; when no window reports focus (some
+/// platforms never do), the root window does.
+const fn owns_menu_request(this_focused: bool, any_focused: bool, is_root: bool) -> bool {
+    this_focused || (!any_focused && is_root)
+}
+
+/// Whether the window of `ctx` may consume a native menu request.
+fn window_owns_menu_request(ctx: &egui::Context) -> bool {
+    let (this_focused, any_focused) = ctx.input(|i| {
+        (
+            i.viewport().focused == Some(true),
+            i.raw.viewports.values().any(|v| v.focused == Some(true)),
+        )
+    });
+    owns_menu_request(
+        this_focused,
+        any_focused,
+        ctx.viewport_id() == egui::ViewportId::ROOT,
+    )
+}
+
+/// Consume `request` only when the window of `ctx` is the one the user is in.
+fn take_menu_request_here(ctx: &egui::Context, request: MenuRequest) -> bool {
+    window_owns_menu_request(ctx) && platform::take_menu_request(request)
+}
+
 /// Whether Cmd+F (Ctrl+F off macOS) was pressed, without Shift or Alt.
 fn filter_shortcut_pressed(input: &egui::InputState) -> bool {
     input.modifiers.command
@@ -632,6 +662,13 @@ impl MonitorHandle {
         self.shutdown.store(true, Ordering::SeqCst);
         self.child.kill().ok();
         self.child.wait().ok();
+    }
+
+    /// The process id of the monitor window, to tell one window of a port
+    /// from the next.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Check if the monitor process is still running.
@@ -1240,6 +1277,9 @@ pub struct MacosDialogButtons<'a> {
     pub primary_label: &'a str,
     pub primary_enabled: bool,
     pub primary_tooltip: Option<&'a str>,
+    /// Whether Enter and Escape press the buttons. A dialog that is not modal
+    /// turns this off while the keyboard belongs to the window behind it.
+    pub keys_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1257,6 +1297,7 @@ impl<'a> MacosDialogButtons<'a> {
             primary_label,
             primary_enabled: true,
             primary_tooltip: None,
+            keys_enabled: true,
         }
     }
 
@@ -1269,6 +1310,12 @@ impl<'a> MacosDialogButtons<'a> {
     #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.primary_enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_keys(mut self, enabled: bool) -> Self {
+        self.keys_enabled = enabled;
         self
     }
 
@@ -1315,7 +1362,9 @@ impl<'a> MacosDialogButtons<'a> {
                     primary_resp = primary_resp.on_hover_text(tt);
                 }
                 if primary_resp.clicked()
-                    || (self.primary_enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || (self.primary_enabled
+                        && self.keys_enabled
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
                     action = DialogAction::Primary;
                 }
@@ -1326,7 +1375,9 @@ impl<'a> MacosDialogButtons<'a> {
                     let cancel_btn =
                         egui::Button::new(self.cancel_label).min_size(egui::vec2(72.0, 24.0));
                     let cancel_resp = ui.add(cancel_btn);
-                    if cancel_resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if cancel_resp.clicked()
+                        || (self.keys_enabled && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                    {
                         action = DialogAction::Cancel;
                     }
                 }
@@ -3244,13 +3295,16 @@ impl PortMonitorState {
 
     fn update_lines(&mut self) {
         if !self.paused {
+            // The highest id, not the number of lines: after a trim or a
+            // delete the count is lower, and the window would replay lines
+            // that were already behind it.
             if self.last_id == i64::MAX
-                && let Ok(stats) = self.storage.get_stats()
+                && let Ok(last_id) = self.storage.last_id()
             {
-                self.last_id = i64::try_from(stats.total_lines).unwrap_or(0);
+                self.last_id = last_id;
             }
 
-            if let Ok(new_lines) = self.storage.read_lines(self.last_id + 1, 500) {
+            if let Ok(new_lines) = self.storage.read_lines(self.last_id.saturating_add(1), 500) {
                 for line in &new_lines {
                     let timestamp = crate::export::format_time_of_day(line.timestamp_ns);
                     self.last_id = line.id;
@@ -3276,7 +3330,7 @@ impl PortMonitorState {
         #[cfg(feature = "rest")]
         self.refresh_rest(ui.ctx(), false);
 
-        if platform::take_menu_request(MenuRequest::Export) {
+        if take_menu_request_here(ui.ctx(), MenuRequest::Export) {
             self.show_export_dialog = true;
             if self.export_path.is_empty() {
                 let sanitized_port = crate::paths::sanitize_port_name(&self.port_name);
@@ -3285,7 +3339,7 @@ impl PortMonitorState {
             }
         }
 
-        if platform::take_menu_request(MenuRequest::ToggleConnect) {
+        if take_menu_request_here(ui.ctx(), MenuRequest::ToggleConnect) {
             self.toggle_connection();
         }
 
@@ -4098,10 +4152,28 @@ impl eframe::App for MultiMonitorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        if platform::take_menu_request(MenuRequest::PortSettings)
-            && let Some(mon) = self.monitors.iter_mut().find(|m| m.is_open)
-        {
-            mon.show_settings_dialog = !mon.show_settings_dialog;
+        if platform::take_menu_request(MenuRequest::PortSettings) {
+            // The settings of the window the user is in. The first open
+            // monitor owns the root window, the others their own viewports.
+            let open: Vec<usize> = (0..self.monitors.len())
+                .filter(|&i| self.monitors[i].is_open)
+                .collect();
+            let focused = open.iter().enumerate().find_map(|(n, &i)| {
+                let id = if n == 0 {
+                    egui::ViewportId::ROOT
+                } else {
+                    egui::ViewportId::from_hash_of(self.monitors[i].view_key())
+                };
+                let has_focus =
+                    ctx.input(|input| input.raw.viewports.get(&id).and_then(|v| v.focused));
+                (has_focus == Some(true)).then_some(i)
+            });
+            if let Some(mon) = focused
+                .or_else(|| open.first().copied())
+                .and_then(|i| self.monitors.get_mut(i))
+            {
+                mon.show_settings_dialog = !mon.show_settings_dialog;
+            }
         }
 
         // Interface scale. The menu items, the status-bar buttons and the
@@ -4502,6 +4574,7 @@ impl PortMonitorState {
         let mut is_open = self.show_settings_dialog;
         let mut close_requested = false;
         let mut apply_requested = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new(format!("⚙ Port Settings — {}", self.port_name))
             .open(&mut is_open)
@@ -4556,6 +4629,7 @@ impl PortMonitorState {
                 match MacosDialogButtons::new("✓ Apply Changes")
                     .with_cancel("Cancel")
                     .with_tooltip("Apply new connection parameters immediately")
+                    .with_keys(keys)
                     .show(ui)
                 {
                     DialogAction::Primary => apply_requested = true,
@@ -4613,9 +4687,28 @@ impl PortMonitorState {
     }
 
     #[allow(clippy::too_many_lines)] // one contiguous egui layout description
+    /// Whether Enter and Escape belong to the open dialogs.
+    ///
+    /// The dialogs are windows, not modal, so the keys reach them while the
+    /// user types in the send field, the filter or the terminal view. Those
+    /// three keep their keys; anywhere else, or with nothing focused, the
+    /// dialog takes them.
+    fn dialog_keys_live(&self, ctx: &egui::Context) -> bool {
+        let key = self.view_key();
+        let behind = [
+            egui::Id::unique(format!("input_text_{key}")),
+            egui::Id::unique(format!("filter_text_{key}")),
+            egui::Id::unique(format!("terminal_screen_{key}")),
+        ];
+        ctx.memory(egui::Memory::focused)
+            .is_none_or(|id| !behind.contains(&id))
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_transfer_dialog(&mut self, ctx: &egui::Context) {
         let mut is_open = self.show_transfer_dialog;
         let mut close_requested = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new(format!("File Transfer — {}", self.port_name))
             .open(&mut is_open)
@@ -4731,7 +4824,7 @@ impl PortMonitorState {
                         if ui
                             .add(egui::Button::new("Cancel").min_size(egui::vec2(72.0, 24.0)))
                             .clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            || (keys && ui.input(|i| i.key_pressed(egui::Key::Escape)))
                         {
                             close_requested = true;
                         }
@@ -5166,6 +5259,7 @@ impl PortMonitorState {
     ) {
         let mut is_open = self.show_about_dialog;
         let mut close_requested = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new("About devserial")
             .open(&mut is_open)
@@ -5246,9 +5340,11 @@ impl PortMonitorState {
                         .fill(egui::Color32::from_rgb(0, 122, 255));
 
                         if ui.add(done_btn).clicked()
-                            || ui.input(|i| {
-                                i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)
-                            })
+                            || (keys
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        || i.key_pressed(egui::Key::Escape)
+                                }))
                         {
                             close_requested = true;
                         }
@@ -5265,6 +5361,7 @@ impl PortMonitorState {
         let mut close_requested = false;
         let mut do_export = false;
         let mut do_copy = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new(format!("Export Buffer — {}", self.port_name))
             .open(&mut is_open)
@@ -5427,7 +5524,7 @@ impl PortMonitorState {
                             .add(primary_btn)
                             .on_hover_text("Write data to specified file path")
                             .clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            || (keys && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
                             do_export = true;
                         }
@@ -5437,7 +5534,7 @@ impl PortMonitorState {
                         if ui
                             .add(egui::Button::new("Cancel").min_size(egui::vec2(72.0, 24.0)))
                             .clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            || (keys && ui.input(|i| i.key_pressed(egui::Key::Escape)))
                         {
                             close_requested = true;
                         }
@@ -5885,8 +5982,11 @@ impl PortMonitorState {
         };
         // Text received since the last delimiter, such as a prompt, on a row
         // of its own after the last line until it ends and is stored.
+        // The same matcher as for the stored lines, so a row does not appear
+        // or vanish when its line ends.
+        let matcher = LineFilter::new(&self.filter);
         let open_line = self.open_line().filter(|open| {
-            !self.filter_active || self.filter.is_empty() || open.payload.contains(&self.filter)
+            !self.filter_active || self.filter.is_empty() || matcher.matches(&open.payload)
         });
         let total_rows = indices.len() + usize::from(open_line.is_some());
 
@@ -6717,7 +6817,7 @@ impl PortMonitorState {
     /// the key first and reports it as a request; elsewhere, and in a window
     /// the menu does not reach, the shortcut itself arrives here.
     fn poll_filter_shortcut(&mut self, ui: &egui::Ui) {
-        if platform::take_menu_request(MenuRequest::FocusFilter)
+        if take_menu_request_here(ui.ctx(), MenuRequest::FocusFilter)
             || ui.input(filter_shortcut_pressed)
         {
             self.focus_filter = true;
@@ -6732,14 +6832,14 @@ impl PortMonitorState {
         // Where Ctrl is the command key, the terminal needs Ctrl+L and
         // Ctrl+H for the device while it holds the keyboard.
         let free = !self.terminal_focused || apple;
-        if platform::take_menu_request(MenuRequest::FocusInput)
+        if take_menu_request_here(ui.ctx(), MenuRequest::FocusInput)
             || (free && ui.input(input_shortcut_pressed))
         {
             self.leave_terminal_view();
             self.history_popup = None;
             self.focus_input = true;
         }
-        if platform::take_menu_request(MenuRequest::SendHistory)
+        if take_menu_request_here(ui.ctx(), MenuRequest::SendHistory)
             || (free && ui.input(|i| history_shortcut_pressed(i, apple)))
         {
             self.leave_terminal_view();
@@ -7254,7 +7354,10 @@ impl PortMonitorState {
     }
 
     fn send_input(&mut self) {
-        let input = self.input.trim().to_string();
+        // What was typed goes out as typed, leading and trailing spaces
+        // included, as in the terminal UI. Only hex detection looks at the
+        // trimmed text, so " 0x41" still reads as hex.
+        let input = self.input.clone();
 
         // The answer to a password prompt is sent, but not remembered and
         // not shown.
@@ -7262,15 +7365,18 @@ impl PortMonitorState {
         // An empty line is sent too: Enter alone answers a prompt, wakes a
         // console or accepts a default, and sends just the line ending. It is
         // not worth a place in the history.
-        if !input.is_empty() && !secret && self.history.last().is_none_or(|last| *last != input) {
+        if !input.trim().is_empty()
+            && !secret
+            && self.history.last().is_none_or(|last| *last != input)
+        {
             self.history.push(input.clone());
             self.storage.append_send_history(&input).ok();
         }
         self.history_idx = None;
         self.history_draft.clear();
 
-        let data = if crate::hex::has_prefix(&input) {
-            match crate::hex::decode(&input) {
+        let data = if crate::hex::has_prefix(input.trim()) {
+            match crate::hex::decode(input.trim()) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     self.settings_status = Some((format!("Invalid hex input: {e}"), true));
@@ -7372,28 +7478,44 @@ impl PortMonitorState {
             return;
         }
 
-        let is_regex =
-            self.filter.starts_with('/') && self.filter.ends_with('/') && self.filter.len() > 2;
-        let re = if is_regex {
-            regex::Regex::new(&self.filter[1..self.filter.len() - 1]).ok()
-        } else {
-            None
-        };
-
-        let filter_lower = self.filter.to_lowercase();
-
+        let matcher = LineFilter::new(&self.filter);
         self.filtered_indices = self
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| {
-                re.as_ref().map_or_else(
-                    || line.payload.to_lowercase().contains(&filter_lower),
-                    |r| r.is_match(&line.payload),
-                )
-            })
+            .filter(|(_, line)| matcher.matches(&line.payload))
             .map(|(idx, _)| idx)
             .collect();
+    }
+}
+
+/// The filter text as a matcher: `/pattern/` is a regular expression, anything
+/// else a case-insensitive substring. One type for stored lines and the open
+/// line, so both are judged the same way.
+struct LineFilter {
+    regex: Option<regex::Regex>,
+    lower: String,
+}
+
+impl LineFilter {
+    fn new(filter: &str) -> Self {
+        let is_regex = filter.starts_with('/') && filter.ends_with('/') && filter.len() > 2;
+        Self {
+            // An invalid pattern falls back to the substring match, as before.
+            regex: if is_regex {
+                regex::Regex::new(&filter[1..filter.len() - 1]).ok()
+            } else {
+                None
+            },
+            lower: filter.to_lowercase(),
+        }
+    }
+
+    fn matches(&self, payload: &str) -> bool {
+        self.regex.as_ref().map_or_else(
+            || payload.to_lowercase().contains(&self.lower),
+            |r| r.is_match(payload),
+        )
     }
 }
 
@@ -9081,5 +9203,131 @@ mod send_history_ui_tests {
             monitor.storage.load_send_history(10).unwrap(),
             Vec::<String>::new()
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    /// Bytes the window wrote to the port.
+    #[derive(Clone, Default)]
+    struct Port(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Port {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn window() -> (PortMonitorState, Port) {
+        let mut monitor = PortMonitorState::new(
+            "demo".to_string(),
+            "115200 8N1".to_string(),
+            crate::storage::SqliteStorage::open_memory().expect("storage"),
+            Vec::new(),
+            None,
+        );
+        let port = Port::default();
+        monitor.writer = Some(Arc::new(std::sync::Mutex::new(Box::new(port.clone()))));
+        (monitor, port)
+    }
+
+    #[test]
+    fn only_the_focused_window_takes_a_menu_request() {
+        assert!(owns_menu_request(true, true, false));
+        assert!(!owns_menu_request(false, true, true));
+        assert!(!owns_menu_request(false, true, false));
+        // No window reports focus: the root window answers.
+        assert!(owns_menu_request(false, false, true));
+        assert!(!owns_menu_request(false, false, false));
+    }
+
+    #[test]
+    fn the_open_line_is_filtered_like_the_stored_lines() {
+        let plain = LineFilter::new("login");
+        assert!(plain.matches("Login:"));
+        assert!(!plain.matches("password"));
+
+        let pattern = LineFilter::new("/^Log.n:$/");
+        assert!(pattern.matches("Login:"));
+        assert!(!pattern.matches("login:"));
+        assert!(!pattern.matches("Login: x"));
+
+        // A pattern that does not compile is a plain substring again.
+        let broken = LineFilter::new("/(/");
+        assert!(broken.matches("a /(/ b"));
+    }
+
+    #[test]
+    fn what_is_typed_is_sent_as_typed() {
+        let (mut monitor, port) = window();
+        monitor.input = "  ls  ".to_string();
+        monitor.send_input();
+        let mut expected = b"  ls  ".to_vec();
+        expected.extend_from_slice(monitor.line_ending.suffix());
+        assert_eq!(*port.0.lock().unwrap(), expected);
+        assert_eq!(monitor.history, ["  ls  "]);
+
+        // Hex is still recognised behind a space.
+        port.0.lock().unwrap().clear();
+        monitor.input = " 0x41 42 ".to_string();
+        monitor.send_input();
+        assert_eq!(*port.0.lock().unwrap(), [0x41, 0x42]);
+
+        // Blank input is sent as an empty line and not remembered.
+        port.0.lock().unwrap().clear();
+        monitor.input = "   ".to_string();
+        monitor.send_input();
+        assert_eq!(monitor.history, ["  ls  ", " 0x41 42 "]);
+    }
+
+    #[test]
+    fn a_new_window_starts_after_the_highest_id() {
+        let (mut monitor, _) = window();
+        // Ids 10 to 12 are what is left after an older part was trimmed, so
+        // the count (3) is below the last id.
+        let lines: Vec<_> = (10..=12)
+            .map(|id| crate::storage::StoredLine {
+                id,
+                timestamp_ns: id,
+                payload: format!("line {id}"),
+            })
+            .collect();
+        monitor.storage.insert_with_ids(&lines).expect("insert");
+        monitor.update_lines();
+        assert!(monitor.lines.is_empty(), "{:?}", monitor.lines.len());
+        assert_eq!(monitor.last_id, 12);
+    }
+
+    #[test]
+    fn dialogs_leave_the_keys_to_the_send_field_and_the_terminal() {
+        let (monitor, _) = window();
+        let ctx = egui::Context::default();
+        assert!(monitor.dialog_keys_live(&ctx));
+
+        let input = egui::Id::unique(format!("input_text_{}", monitor.view_key()));
+        ctx.memory_mut(|m| m.request_focus(input));
+        assert!(!monitor.dialog_keys_live(&ctx));
+
+        let other = egui::Id::unique("a field of the dialog");
+        ctx.memory_mut(|m| m.request_focus(other));
+        assert!(monitor.dialog_keys_live(&ctx));
+    }
+
+    #[test]
+    fn a_window_the_user_closed_is_not_open() {
+        let child = std::process::Command::new("true").spawn().expect("spawn");
+        let mut handle = MonitorHandle {
+            child,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        handle.child.wait().expect("wait");
+        assert!(!handle.is_open());
+        assert_ne!(handle.id(), 0);
     }
 }

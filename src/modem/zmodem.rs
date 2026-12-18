@@ -100,15 +100,23 @@ where
 
     // 8. Wait for ZRINIT from receiver
     let (frame_type, _) = wait_for_header(stream, TIMEOUT).await?;
-    if frame_type == ZRINIT {
-        // Send ZFIN
-        send_header32(stream, ZFIN, &[0, 0, 0, 0]).await?;
-        // Wait for ZFIN echo
-        let _ = wait_for_header(stream, TIMEOUT).await;
-        // Send final 'OO' (Over and Out)
-        stream.write_all(b"OO").await.ok();
-        stream.flush().await.ok();
+    // Only ZRINIT says the receiver has the file. Anything else, a request
+    // to send again from some offset, a refusal or an abort, means it has
+    // not, and reporting the bytes as sent would call a failed transfer a
+    // success.
+    if frame_type != ZRINIT {
+        return Err(format!(
+            "the receiver did not confirm the file (it answered with frame type {frame_type} \
+             where ZRINIT was expected); the file may be incomplete on the other side"
+        ));
     }
+    // Send ZFIN
+    send_header32(stream, ZFIN, &[0, 0, 0, 0]).await?;
+    // Wait for ZFIN echo
+    let _ = wait_for_header(stream, TIMEOUT).await;
+    // Send final 'OO' (Over and Out)
+    stream.write_all(b"OO").await.ok();
+    stream.flush().await.ok();
 
     Ok(total_bytes)
 }
@@ -335,10 +343,7 @@ where
 
         if buf[0] == ZDLE {
             let mut htype = [0u8; 1];
-            stream
-                .read_exact(&mut htype)
-                .await
-                .map_err(|e| e.to_string())?;
+            super::read_block(stream, &mut htype).await?;
 
             if htype[0] == ZBIN32 {
                 let mut raw = [0u8; 5];
@@ -382,16 +387,10 @@ where
     S: AsyncRead + Unpin,
 {
     let mut buf = [0u8; 1];
-    stream
-        .read_exact(&mut buf)
-        .await
-        .map_err(|e| format!("I/O error: {e}"))?;
+    super::read_block(stream, &mut buf).await?;
 
     if buf[0] == ZDLE {
-        stream
-            .read_exact(&mut buf)
-            .await
-            .map_err(|e| format!("I/O error: {e}"))?;
+        super::read_block(stream, &mut buf).await?;
         match buf[0] {
             ZCRCE | ZCRCG | ZCRCW => Ok((buf[0], true)),
             escaped => Ok((escaped ^ 0x40, false)),

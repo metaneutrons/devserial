@@ -710,7 +710,16 @@ impl HostCheck {
                 }
                 true
             }
-            Ok(true) => true,
+            // A link names the key it was made for. A host that is already
+            // known still has to present that key: the link carries a token
+            // that is sent as soon as this check passes.
+            Ok(true) => match &self.expected {
+                Some(expected) if *expected != fingerprint => self.refuse(format!(
+                    "{at} is known with the host key {fingerprint}, but the link names \
+                     {expected}. Nothing was sent; check that the link is for this machine."
+                )),
+                _ => true,
+            },
             Err(russh::keys::Error::KeyChanged { line }) => self.refuse(format!(
                 "the host key of {at} is not the one recorded (line {line} of {}): it is now \
                  {fingerprint}. If that machine was set up again, remove the line and pair anew; \
