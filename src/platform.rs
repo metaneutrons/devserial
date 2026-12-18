@@ -165,6 +165,11 @@ mod macos {
         }
     }
 
+    /// The Mac has no on-screen keyboard whose Return goes missing.
+    pub const fn take_soft_returns() -> u32 {
+        0
+    }
+
     pub fn update_color_state(color_enabled: bool, locked: bool) {
         // SAFETY: see the block contract. Scalar arguments only.
         #[allow(unsafe_code)]
@@ -203,6 +208,7 @@ mod ios {
         fn devserial_ios_take_focus_filter() -> bool;
         fn devserial_ios_take_focus_input() -> bool;
         fn devserial_ios_take_send_history() -> bool;
+        fn devserial_ios_take_returns() -> u32;
     }
 
     pub const fn init_app(_icon_png: &'static [u8], _version: &str) {}
@@ -226,6 +232,16 @@ mod ios {
         }
     }
 
+    /// Return presses of the on-screen keyboard, which the scene bridge
+    /// takes out of the typed text because egui would drop them.
+    pub fn take_soft_returns() -> u32 {
+        // SAFETY: see the block contract.
+        #[allow(unsafe_code)]
+        unsafe {
+            devserial_ios_take_returns()
+        }
+    }
+
     pub const fn update_color_state(_color_enabled: bool, _locked: bool) {}
 
     pub const fn update_edit_state(_state: EditState) {}
@@ -243,6 +259,10 @@ mod fallback {
 
     pub const fn take_menu_request(_request: MenuRequest) -> bool {
         false
+    }
+
+    pub const fn take_soft_returns() -> u32 {
+        0
     }
 
     pub const fn update_color_state(_color_enabled: bool, _locked: bool) {}
@@ -292,6 +312,16 @@ pub fn clipboard_text() -> Option<String> {
 #[allow(clippy::missing_const_for_fn)]
 pub fn take_menu_request(request: MenuRequest) -> bool {
     imp::take_menu_request(request)
+}
+
+/// Consume the Return presses of an on-screen keyboard that the window
+/// toolkit did not deliver as key presses.
+///
+/// Only iOS and iPadOS have such presses; elsewhere this is always zero.
+#[must_use]
+#[allow(clippy::missing_const_for_fn)]
+pub fn take_soft_returns() -> u32 {
+    imp::take_soft_returns()
 }
 
 /// Publish the monitor colour setting and whether the native control is locked.

@@ -4030,6 +4030,22 @@ impl MultiMonitorApp {
 }
 
 impl eframe::App for MultiMonitorApp {
+    fn raw_input_hook(&mut self, _ctx: &egui::Context, raw_input: &mut egui::RawInput) {
+        // The Return key of the iOS on-screen keyboard, as the Enter press a
+        // hardware keyboard gives, so a single-line field sends or confirms.
+        for _ in 0..platform::take_soft_returns() {
+            for pressed in [true, false] {
+                raw_input.events.push(egui::Event::Key {
+                    key: egui::Key::Enter,
+                    physical_key: None,
+                    pressed,
+                    repeat: false,
+                    modifiers: egui::Modifiers::NONE,
+                });
+            }
+        }
+    }
+
     fn logic(&mut self, ctx: &egui::Context, _frame: &mut eframe::Frame) {
         if platform::take_menu_request(MenuRequest::ToggleColor) && !color::ui_is_locked() {
             let color_enabled = !color::ui_enabled();
