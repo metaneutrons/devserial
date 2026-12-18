@@ -137,10 +137,63 @@ jobs:
 
           echo "release $version from tag $TAG, prerelease=$prerelease, $payloads payloads"
 
+  # ---------------------------------------------------------------- stage 1b
+  # The licence texts of the Rust crates linked into the binaries. MIT, BSD,
+  # ISC, Apache-2.0, MPL-2.0 and Unicode-3.0 all require the text to accompany
+  # a binary. Generated here, from Cargo.lock, so that it cannot go stale, and
+  # handed to every job that packages a binary. Two files, because the iOS
+  # library has a lock file and a dependency set of its own.
+  licenses:
+    name: Licence texts of the Rust dependencies
+    needs: metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # cargo-about runs `cargo metadata`, which needs the pinned toolchain.
+      - run: rustup show
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # Pinned to the version the configuration was written and tested
+          # with, so a new release of the tool cannot change the output of a
+          # release build.
+          tool: cargo-about@0.9.3
+      # --fail: a crate whose licence is not accepted in about.toml, or whose
+      # text cannot be found, stops the release instead of leaving a gap.
+      - name: Generate the desktop and iOS texts
+        run: |
+          set -euo pipefail
+          mkdir -p generated/desktop generated/ios
+          # The feature set of the release builds (`full`, not `testutil`).
+          cargo about generate --locked --fail --no-default-features --features full \
+            --output-file generated/desktop/THIRD-PARTY-LICENSES.txt about.hbs
+          cargo about generate --locked --fail --manifest-path ios/rust/Cargo.toml \
+            --output-file generated/ios/THIRD-PARTY-LICENSES.txt about.hbs
+          # An empty or truncated file would still pass the existence checks
+          # further down, so look at the content once, here.
+          for file in generated/desktop generated/ios; do
+            grep -q 'MIT License' "$file/THIRD-PARTY-LICENSES.txt" \
+              || { echo "::error::$file holds no MIT text"; exit 1; }
+            grep -q 'Apache License' "$file/THIRD-PARTY-LICENSES.txt" \
+              || { echo "::error::$file holds no Apache text"; exit 1; }
+            wc -c "$file/THIRD-PARTY-LICENSES.txt"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: generated/desktop/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses-ios
+          path: generated/ios/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
   # ---------------------------------------------------------------- stage 2
   build:
     name: Build ${{ matrix.target }}
-    needs: metadata
+    needs: [metadata, licenses]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -230,6 +283,13 @@ jobs:
             fi
           fi
 
+      # The archives carry the whole licenses/ directory, so the generated text
+      # goes in there. It is not committed (see .gitignore).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Create archive
         shell: bash
         env:
@@ -274,6 +334,7 @@ jobs:
           test -f "$room/README.md"
           test -f "$room/LICENSE"
           test -f "$room/THIRD-PARTY-NOTICES.md"
+          test -s "$room/licenses/THIRD-PARTY-LICENSES.txt"
           # The font notices are worthless without the texts they point at.
           for text in OFL-1.1 UFL-1.0 Hack emoji-icon-font-MIT; do
             test -f "$room/licenses/${text}.txt"
@@ -294,7 +355,7 @@ jobs:
 
   deb:
     name: Debian package (${{ matrix.arch }})
-    needs: metadata
+    needs: [metadata, licenses]
     runs-on: ${{ matrix.os }}
     # Built on bookworm so the package installs on Debian 12 and everything
     # newer. Building on the runner image would raise the glibc floor to 24.04.
@@ -339,6 +400,12 @@ jobs:
           # The container has no git, so build.rs cannot ask it for the commit.
           DEVSERIAL_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --no-default-features --features full
+      # cargo-deb ships licenses/* (Cargo.toml), so the generated text goes in
+      # there. build-deb.sh refuses to run without it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
       - name: Build the package
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -370,6 +437,7 @@ jobs:
           test -f /usr/share/doc/devserial/changelog.Debian.gz
           test -f /usr/share/doc/devserial/THIRD-PARTY-NOTICES.md
           test -f /usr/share/doc/devserial/licenses/OFL-1.1.txt
+          test -s /usr/share/doc/devserial/licenses/THIRD-PARTY-LICENSES.txt
           dpkg --verify devserial
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -396,6 +464,13 @@ jobs:
           merge-multiple: true
           path: archives
 
+      # make-macos-app.sh copies licenses/*.txt into the bundle and refuses to
+      # run without the generated text.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Fetch the pinned Sparkle framework
         run: bash scripts/release/fetch-sparkle.sh "$RUNNER_TEMP/sparkle"
 
@@ -415,7 +490,7 @@ jobs:
           ./scripts/release/make-macos-app.sh --version "$VERSION" \
             --arm64 bin/devserial-aarch64 --x86_64 bin/devserial-x86_64 \
             --output-dir dist --sparkle-framework "$RUNNER_TEMP/sparkle/Sparkle.framework"
-          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt; do
+          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt licenses/THIRD-PARTY-LICENSES.txt; do
             test -f "dist/devserial.app/Contents/Resources/$f" \
               || { echo "::error::the bundle lacks $f"; exit 1; }
           done
@@ -580,6 +655,11 @@ jobs:
           name: archive-aarch64-apple-darwin
           path: archives
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Assemble the store bundle from the Apple silicon archive
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -591,7 +671,7 @@ jobs:
             -C bin devserial
           ./scripts/release/make-macos-app.sh --version "$VERSION" --variant app-store \
             --arm64 bin/devserial --output-dir dist
-          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt; do
+          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt licenses/THIRD-PARTY-LICENSES.txt; do
             test -f "dist/devserial.app/Contents/Resources/$f" \
               || { echo "::error::the bundle lacks $f"; exit 1; }
           done
@@ -727,7 +807,7 @@ jobs:
 
   ios-app-store:
     name: iOS and iPadOS App Store package
-    needs: [metadata]
+    needs: [metadata, licenses]
     runs-on: macos-latest
     # The iPhone and iPad app, archived, signed for the store and validated. It
     # is uploaded by publish-app-store with the Mac package, once the release
@@ -738,6 +818,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The iOS library's own dependency set, in the folder the Xcode project
+      # bundles (ios/project.yml), so it has to be there before xcodegen runs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses-ios
+          path: licenses
 
       # The channel lives in rust-toolchain.toml; only the target is added.
       - name: Install the toolchain the repository pins
@@ -863,6 +950,10 @@ jobs:
             [[ "$got" == "$short_version" ]] \
               || { echo "::error::$key is $got, not $short_version"; exit 1; }
           done
+          # The folder reference in project.yml silently bundles nothing if
+          # the file is missing, so look into the package itself.
+          unzip -l "$ipa" | grep -q 'Payload/devserial.app/licenses/THIRD-PARTY-LICENSES.txt' \
+            || { echo "::error::the IPA lacks licenses/THIRD-PARTY-LICENSES.txt"; exit 1; }
           echo "IPA=$ipa" >> "$GITHUB_ENV"
 
       - name: Validate with App Store Connect
@@ -1354,6 +1445,7 @@ jobs:
           # The font notices have to survive into the package as well.
           test -f /tmp/from-package/usr/share/licenses/devserial-bin/THIRD-PARTY-NOTICES.md
           test -f /tmp/from-package/usr/share/licenses/devserial-bin/OFL-1.1.txt
+          test -s /tmp/from-package/usr/share/licenses/devserial-bin/THIRD-PARTY-LICENSES.txt
 
           pacman -U --noconfirm "$package"
           /usr/bin/devserial --version
@@ -1377,7 +1469,7 @@ jobs:
         run: |
           set -euo pipefail
           pacman -Syu --noconfirm --needed \
-            base-devel git rust namcap \
+            base-devel git rust cargo-about namcap \
             libxcb libxkbcommon libx11 wayland libgl
       - name: makepkg from the tagged sources, then install and run the result
         run: |
@@ -1415,6 +1507,7 @@ jobs:
           # notices travel with the binary that embeds the fonts.
           test -f /usr/share/licenses/devserial/THIRD-PARTY-NOTICES.md
           test -f /usr/share/licenses/devserial/OFL-1.1.txt
+          test -s /usr/share/licenses/devserial/THIRD-PARTY-LICENSES.txt
           echo "source package builds, installs and runs"
 
   verify-homebrew:
@@ -1475,6 +1568,10 @@ jobs:
           brew audit --strict "$tap/devserial"
           brew install "$tap/devserial"
           brew test "$tap/devserial"
+          # The formula installs licenses/ with the notices, and the generated
+          # text of the Rust dependencies is part of that directory.
+          find "$(brew --cellar devserial)" -name THIRD-PARTY-LICENSES.txt -size +0 | grep -q . \
+            || { echo "::error::the formula installed no THIRD-PARTY-LICENSES.txt"; exit 1; }
           echo "formula audits, installs and passes its own test"
 
           # The cask exists only on macOS, and on macOS it has to survive the
@@ -1525,12 +1622,18 @@ jobs:
     runs-on: ubuntu-24.04
     environment: release-sparkle
     steps:
+      # Only for the requirements file below.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
-      # No secret is in the environment while pip runs.
+      # No secret is in the environment while pip runs. The file pins every
+      # package, transitive ones included, by hash; --require-hashes makes pip
+      # refuse anything it does not list.
       - name: Install the bucket client
-        run: python3 -m pip install --quiet 'boto3==1.43.105'
+        run: python3 -m pip install --quiet --require-hashes -r scripts/release/requirements-bucket.txt
       - name: Required signing and bucket secrets exist
         env:
           # Only whether the signing key is set matters here, not its value.
@@ -1939,9 +2042,10 @@ jobs:
         with:
           name: macos-app
           path: candidate
-      # No secret is in the environment while pip runs.
+      # No secret is in the environment while pip runs. Every package is pinned
+      # by hash, see the header of the file.
       - name: Install the publisher's Python dependencies
-        run: python3 -m pip install 'boto3==1.43.105' 'cryptography==50.0.1'
+        run: python3 -m pip install --require-hashes -r scripts/release/requirements-publish.txt
       - name: Sign, verify and publish the exact notarized ZIP
         env:
           VERSION: ${{ needs.metadata.outputs.version }}

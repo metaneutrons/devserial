@@ -120,6 +120,11 @@ for notice in LICENSE THIRD-PARTY-NOTICES.md; do
   chmod 0644 "$app/Contents/Resources/$notice"
 done
 [[ -d "$repo_root/licenses" ]] || die 'the licenses directory is missing'
+# The licence texts of the Rust crates are generated, not committed (see
+# about.toml). Without them the bundle would ship binaries that need them and
+# carry none.
+[[ -f "$repo_root/licenses/THIRD-PARTY-LICENSES.txt" ]] \
+  || die 'licenses/THIRD-PARTY-LICENSES.txt is missing, generate it with: cargo about generate --locked --fail --no-default-features --features full --output-file licenses/THIRD-PARTY-LICENSES.txt about.hbs'
 mkdir -p "$app/Contents/Resources/licenses"
 for text in "$repo_root"/licenses/*.txt; do
   [[ -f "$text" ]] || die 'the licenses directory holds no texts'

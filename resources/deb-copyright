@@ -9,6 +9,9 @@ License: GPL-3.0-or-later
 Comment: Releases 0.1.1 through 0.1.4 were distributed under GPL-3.0-only.
  Whoever received one of those keeps those terms for that version; the change
  to GPL-3.0-or-later applies from the next release onwards.
+ .
+ The licence texts of the Rust crates linked into the binary are in
+ /usr/share/doc/devserial/licenses/THIRD-PARTY-LICENSES.txt.
 
 Files: resources/fonts/JetBrainsMono-Regular.ttf
 Copyright: 2020 The JetBrains Mono Project Authors

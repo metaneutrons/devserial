@@ -189,3 +189,26 @@ An embedded asset with its own licence goes into
 [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md), its licence text into
 `licenses/`, and both into every packaging channel. `deny.toml` needs the
 licence in its allow list as well.
+
+## Licences of Rust dependencies
+
+The licence texts of the crates linked into a release are generated, not
+committed. `about.toml` lists the accepted licences and the released targets,
+`about.hbs` is the template, and the release workflow writes the result to
+`licenses/THIRD-PARTY-LICENSES.txt` (git-ignored), from where every package
+takes it. When `deny.toml` gains a licence, add it to `accepted` in
+`about.toml` as well. CI runs the generation with `--fail`, so a dependency
+with an unaccepted licence, or with no licence text that `cargo-about` can
+find, fails the pull request. To generate the file locally (needed for
+`scripts/release/make-macos-app.sh` and `build-deb.sh`):
+
+```sh
+cargo install --locked cargo-about --features cli
+cargo about generate --locked --fail --no-default-features --features full \
+  --output-file licenses/THIRD-PARTY-LICENSES.txt about.hbs
+```
+
+The iOS library has its own lock file, so its text comes from a second run
+with `--manifest-path ios/rust/Cargo.toml`. Where a crate's licence file is not
+detected correctly, add a `clarify` entry to `about.toml` only after reading
+the licence from the crate's own files.

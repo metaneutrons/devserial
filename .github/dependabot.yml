@@ -75,3 +75,21 @@ updates:
       github-actions-minor-patch:
         patterns: ['*']
         update-types: [minor, patch]
+
+  # The hash-pinned requirements of the Sparkle jobs in release.yml
+  # (requirements-*.in and the compiled requirements-*.txt next to them). A
+  # new version arrives as a pull request that also carries the new hashes.
+  - package-ecosystem: pip
+    directory: /scripts/release
+    schedule:
+      interval: weekly
+      day: monday
+      time: '05:20'
+    open-pull-requests-limit: 3
+    cooldown:
+      default-days: 3
+      semver-major-days: 7
+    groups:
+      release-python-minor-patch:
+        patterns: ['*']
+        update-types: [minor, patch]

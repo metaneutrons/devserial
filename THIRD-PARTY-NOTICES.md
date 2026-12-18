@@ -6,11 +6,18 @@ every copy of it. Their licences require their notices to be distributed
 alongside them, which is what this file and the `licenses/` directory do.
 
 Ordinary Rust dependencies are not listed here. They are linked rather than
-embedded as data. Each crate declares its licence in its own manifest, and
-`cargo deny check` tests every crate in the dependency tree against the allow
-list in `deny.toml`. The full licence texts of those crates are not yet
-shipped with the binary. The one exception to the omission is the crate below,
-whose licence asks for a statement of where its source is.
+embedded as data. Their licence texts are in
+`licenses/THIRD-PARTY-LICENSES.txt`, which lists each licence text once with
+the crates under it. I generate that file with `cargo-about` (configuration in
+`about.toml` and `about.hbs`) at release time from `Cargo.lock`, so it matches
+the dependencies of the binary it accompanies and is not committed. It sits
+next to the other texts in `licenses/` and therefore travels with them. A
+checkout has no copy until `cargo about generate` has run (see
+[CONTRIBUTING.md](CONTRIBUTING.md)). `cargo deny check` tests every crate in the
+dependency tree against the allow list in `deny.toml`, and CI runs
+`cargo about generate --fail`, so a new dependency with a licence that neither
+accepts fails the pull request. The one exception to the omission here is the
+crate below, whose licence asks for a statement of where its source is.
 
 ## Font software
 

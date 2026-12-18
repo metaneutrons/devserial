@@ -83,8 +83,8 @@ confidence-threshold = 0.93
 [bans]
 multiple-versions = "warn"
 wildcards = "deny"
-# Die iOS-Bibliothek (ios/rust) bindet devserial ueber einen Pfad ohne Version
-# ein. Das ist keine Wildcard auf ein veroeffentlichtes Crate und bleibt erlaubt.
+# The iOS library (ios/rust) depends on devserial by path, without a version.
+# That is not a wildcard on a published crate, so it stays allowed.
 allow-wildcard-paths = true
 highlight = "all"
 

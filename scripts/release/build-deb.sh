@@ -32,6 +32,12 @@ done
 binary=target/release/devserial
 [[ -x "$binary" ]] || die "build the release binary first, '$binary' is missing"
 
+# cargo-deb ships licenses/* (Cargo.toml), and the licence texts of the Rust
+# crates are generated, not committed (see about.toml). A package without them
+# would pass cargo-deb without a word, so check here.
+[[ -f licenses/THIRD-PARTY-LICENSES.txt ]] \
+  || die 'licenses/THIRD-PARTY-LICENSES.txt is missing, generate it with: cargo about generate --locked --fail --no-default-features --features full --output-file licenses/THIRD-PARTY-LICENSES.txt about.hbs'
+
 extra=target/deb-extra
 rm -rf "$extra"
 mkdir -p "$extra" "$output_dir"

@@ -54,13 +54,26 @@ jobs:
 
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-deny
+          # cargo-about is pinned to the version about.toml was written and
+          # tested with, as in release.yml.
+          tool: cargo-deny,cargo-about@0.9.3
       # Advisories, licences, duplicate versions and unknown registries.
       # Replaces a plain cargo-audit run, which checked none of the last three.
       - run: cargo deny check
       # The iOS library has a lock file of its own, which the check above
       # does not read.
       - run: cargo deny --manifest-path ios/rust/Cargo.toml check
+      # The licence texts that every release ships. --fail turns a dependency
+      # with a licence that about.toml does not accept, or whose text cannot be
+      # found, into a failure of the pull request that adds it, not of the
+      # release. Both runs mirror release.yml; the output is thrown away.
+      - name: Licence texts can be generated
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --fail --no-default-features --features full \
+            --output-file "$RUNNER_TEMP/licenses-desktop.txt" about.hbs
+          cargo about generate --locked --fail --manifest-path ios/rust/Cargo.toml \
+            --output-file "$RUNNER_TEMP/licenses-ios.txt" about.hbs
 
   # Every published binary is built from one of these feature sets, on one of
   # these platforms. Linting and testing only the default set on Linux left the
