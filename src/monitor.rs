@@ -396,6 +396,34 @@ fn timestamp_text(timestamp: &str, color: Option<egui::Color32>) -> egui::RichTe
     }
 }
 
+/// The time of day a buffer row shows: `HH:MM:SS.mmm`, or `HH:MM:SS` where
+/// the screen is narrow (an iPhone held upright). There the milliseconds took
+/// four of some thirty columns from the line itself. The capture and an export
+/// keep them either way.
+fn shown_time_of_day(timestamp: &str, narrow: bool) -> &str {
+    if narrow {
+        timestamp.get(..8).unwrap_or(timestamp)
+    } else {
+        timestamp
+    }
+}
+
+/// A label without the symbol in front of it, such as the arrow of "▶ Open
+/// Demo": what a screen reader should say, which would otherwise read out the
+/// symbol's name first.
+fn spoken_label(label: &str) -> &str {
+    label
+        .trim_start_matches(|c: char| !c.is_alphanumeric())
+        .trim_end()
+}
+
+/// Give a control the name a screen reader says, without its leading symbol.
+fn speak_plainly(response: &egui::Response, role: egui::Role, label: &str) {
+    let enabled = response.enabled();
+    let spoken = spoken_label(label).to_string();
+    response.widget_info(|| egui::WidgetInfo::labeled(role, enabled, &spoken));
+}
+
 /// Wording for the global REST indicator, independent of serial-port state.
 #[cfg(feature = "rest")]
 fn rest_indicator_label(state: Option<&crate::protocol::RestState>, unavailable: bool) -> String {
@@ -919,10 +947,10 @@ fn ios_system_font() -> Option<String> {
 /// Prolific chip, or a board with native USB), or choose a daemon on another
 /// machine." That text
 /// waits until attached adapters are also detected and offered here.
-const NO_LOCAL_PORTS: &str = "Apple does not yet allow devserial its own drivers for USB serial \
-     adapters on iPad and iPhone, so this device reaches the serial ports of \
-     other machines through their daemon: one found on this network, or \
-     user@host over SSH.";
+const NO_LOCAL_PORTS: &str = "An iPhone or iPad cannot drive USB serial adapters itself yet, \
+     because Apple does not allow it. devserial reaches the serial ports of a \
+     computer instead, through the devserial daemon running there: one found \
+     on this network, or user@host over SSH.";
 
 /// Install fonts and spacing.
 ///
@@ -1282,6 +1310,7 @@ impl<'a> MacosDialogButtons<'a> {
                 }
 
                 let mut primary_resp = ui.add_enabled(self.primary_enabled, primary_btn);
+                speak_plainly(&primary_resp, egui::Role::Button, self.primary_label);
                 if let Some(tt) = self.primary_tooltip {
                     primary_resp = primary_resp.on_hover_text(tt);
                 }
@@ -1871,9 +1900,9 @@ impl PortConfigDialogState {
                 Ok(Ok(found)) => {
                     self.daemon_note = Some(if found.is_empty() {
                         (
-                            "No daemon answered. A daemon announces itself only with \
-                             [discovery] advertise = true, and mDNS stays within one network \
-                             segment: enter any other machine by hand."
+                            "No devserial daemon found on this network. A computer appears \
+                             here once its daemon has advertise = true under [discovery]. \
+                             Any other one can be entered above, for example as user@host."
                                 .to_string(),
                             false,
                         )
@@ -2088,7 +2117,7 @@ impl PortConfigDialogState {
                 .request_repaint_after(std::time::Duration::from_millis(150));
         }
 
-        ui.label(
+        let heading = ui.label(
             egui::RichText::new(if has_local_ports() {
                 "Daemon:"
             } else {
@@ -2112,7 +2141,10 @@ impl PortConfigDialogState {
                      user@host or ssh://user@host:port, as with --remote. A daemon with its own \
                      SSH server is devserial://host; pair once with the code from `devserial \
                      remote code` there, or paste the link from `devserial remote invite`.",
-                );
+                )
+                // Named by the heading above it, so a screen reader says what
+                // the field is for rather than reading out the whole tooltip.
+                .labelled_by(heading.id);
             response.context_menu(|ui| {
                 text_edit_context_menu(ui, &mut self.remote_input);
             });
@@ -2123,13 +2155,13 @@ impl PortConfigDialogState {
                 let discovered = self.discovered_destination.as_deref() == Some(typed.as_str());
                 self.choose_daemon(typed, discovered, active_ports);
             }
-            if ui
+            let find = ui
                 .add_enabled(self.search.is_none(), egui::Button::new("🔍 Find"))
                 .on_hover_text(
                     "Look for daemons that announce themselves on this network over mDNS",
-                )
-                .clicked()
-            {
+                );
+            speak_plainly(&find, egui::Role::Button, "Find");
+            if find.clicked() {
                 self.start_search();
             }
         });
@@ -2196,15 +2228,16 @@ impl PortConfigDialogState {
     /// Returns whether it was pressed, with the dialog already pointed at the
     /// demo port of the daemon inside the app.
     fn render_demo_entry(&mut self, ui: &mut egui::Ui, active_ports: &[String]) -> bool {
-        let label = egui::RichText::new("\u{25b6}  Try the demo")
+        const LABEL: &str = "\u{25b6}  Try the demo";
+        let label = egui::RichText::new(LABEL)
             .strong()
             .color(egui::Color32::WHITE);
-        let pressed = ui
-            .add_sized(
-                [ui.available_width(), 44.0],
-                egui::Button::new(label).fill(egui::Color32::from_rgb(10, 132, 255)),
-            )
-            .clicked();
+        let button = ui.add_sized(
+            [ui.available_width(), 44.0],
+            egui::Button::new(label).fill(egui::Color32::from_rgb(10, 132, 255)),
+        );
+        speak_plainly(&button, egui::Role::Button, LABEL);
+        let pressed = button.clicked();
         ui.add_space(4.0);
         ui.label(egui::RichText::new(crate::demo::DEMO_SUMMARY).weak());
         if !pressed {
@@ -2399,9 +2432,9 @@ impl PortConfigDialogState {
             && self.available_ports.iter().any(|p| crate::demo::is_demo(p));
         if offers_demo {
             ui.add_space(2.0);
-            let link = ui
-                .link("\u{25b6} No device at hand? Try the demo board")
-                .on_hover_text(crate::demo::DEMO_SUMMARY);
+            let text = "\u{25b6} No device at hand? Try the demo board";
+            let link = ui.link(text).on_hover_text(crate::demo::DEMO_SUMMARY);
+            speak_plainly(&link, egui::Role::Link, text);
             if link.clicked() {
                 self.use_custom_port = false;
                 self.selected_port = crate::demo::DEMO_PORT.to_string();
@@ -4239,7 +4272,9 @@ impl MultiMonitorApp {
                         let block = ui.vertical_centered(|ui| {
                             if let Some(ref tex) = self.icon_texture {
                                 ui.add(
-                                    egui::Image::new(tex).fit_to_exact_size(egui::vec2(64.0, 64.0)),
+                                    egui::Image::new(tex)
+                                        .fit_to_exact_size(egui::vec2(64.0, 64.0))
+                                        .alt_text("devserial"),
                                 );
                                 ui.add_space(6.0);
                             }
@@ -5142,7 +5177,11 @@ impl PortMonitorState {
                 ui.add_space(8.0);
                 ui.vertical_centered(|ui| {
                     if let Some(texture) = icon_texture {
-                        ui.add(egui::Image::new(texture).fit_to_exact_size(egui::vec2(72.0, 72.0)));
+                        ui.add(
+                            egui::Image::new(texture)
+                                .fit_to_exact_size(egui::vec2(72.0, 72.0))
+                                .alt_text("devserial"),
+                        );
                         ui.add_space(8.0);
                     }
 
@@ -5851,9 +5890,17 @@ impl PortMonitorState {
         });
         let total_rows = indices.len() + usize::from(open_line.is_some());
 
-        let scroll = egui::ScrollArea::vertical()
-            .auto_shrink(false)
-            .stick_to_bottom(self.auto_follow);
+        // Rows have one height so that only the visible ones are laid out, so
+        // a long line is not wrapped. Where the screen is narrow it can be
+        // scrolled sideways instead, rather than ending at the window's edge.
+        let narrow = ui.available_width() < NARROW_STATUS_WIDTH;
+        let scroll = if narrow {
+            egui::ScrollArea::both()
+        } else {
+            egui::ScrollArea::vertical()
+        }
+        .auto_shrink(false)
+        .stick_to_bottom(self.auto_follow);
 
         let lines_not_empty = !self.lines.is_empty();
         let has_capture = self.capture.is_some();
@@ -5874,7 +5921,10 @@ impl PortMonitorState {
                 ui.horizontal(|ui| {
                     if self.show_timestamps {
                         let weak = color_enabled.then(|| ui.visuals().weak_text_color());
-                        ui.label(timestamp_text(&line.timestamp, weak));
+                        ui.label(timestamp_text(
+                            shown_time_of_day(&line.timestamp, narrow),
+                            weak,
+                        ));
                         ui.add_space(6.0);
                     }
                     let resp = if line.is_sent {
@@ -8116,6 +8166,27 @@ mod timestamp_tests {
         // Counter-probe: the plain label this replaces is proportional, so the
         // check can tell the two apart.
         assert_eq!(family_of("21:04:31.101"), egui::FontFamily::Proportional);
+    }
+
+    /// A screen reader is given the words of a label, not the symbol before
+    /// them, and a label without one is left as it is.
+    #[test]
+    fn a_spoken_label_has_no_leading_symbol() {
+        assert_eq!(spoken_label("\u{25b6}  Try the demo"), "Try the demo");
+        assert_eq!(
+            spoken_label("🔌 Connect / Open Port"),
+            "Connect / Open Port"
+        );
+        assert_eq!(spoken_label("Cancel"), "Cancel");
+    }
+
+    /// A narrow screen drops the milliseconds and nothing else; a wide one,
+    /// and a stamp too short to cut, are shown as they are.
+    #[test]
+    fn a_narrow_screen_shows_the_time_to_the_second() {
+        assert_eq!(shown_time_of_day("21:04:31.101", true), "21:04:31");
+        assert_eq!(shown_time_of_day("21:04:31.101", false), "21:04:31.101");
+        assert_eq!(shown_time_of_day("21:04", true), "21:04");
     }
 }
 

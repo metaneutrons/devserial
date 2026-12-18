@@ -33,6 +33,18 @@ ignore = [
     # Version fest, also laeuft immer das serielle oder AVX2-Backend. Entfernen,
     # sobald spake2 curve25519-dalek >= 5.0.1 verlangt.
     { id = "RUSTSEC-2026-0620", reason = "curve25519-dalek 4.1.3 only through spake2 0.4; the AVX-512 backend is only selected on a nightly compiler, and rust-toolchain.toml pins a stable one for every build" },
+    # zvariant, zvariant_derive und zbus_names: als eigenstaendige Crates
+    # eingestellt und in zbus aufgegangen, keine Schwachstelle gemeldet. Sie
+    # stehen nur im Lockfile, weil accesskit_winit fuer Linux accesskit_unix
+    # (AT-SPI ueber zbus) zieht. devserial schaltet accesskit nur fuer macOS,
+    # iOS und Windows ein (Cargo.toml); `cargo tree -i accesskit_unix --target
+    # x86_64-unknown-linux-gnu --all-features` findet nichts, gebaut wird es
+    # also nirgends. cargo-deny prueft ohne [graph] targets alle Plattformen
+    # und sieht es trotzdem. Entfernen, sobald accesskit_unix die
+    # zusammengefuehrte zbus-Crate nutzt.
+    { id = "RUSTSEC-2026-0370", reason = "zvariant only in the lock file through accesskit_unix, which devserial never builds (accesskit is enabled for macOS, iOS and Windows only)" },
+    { id = "RUSTSEC-2026-0371", reason = "zbus_names only in the lock file through accesskit_unix, which devserial never builds (accesskit is enabled for macOS, iOS and Windows only)" },
+    { id = "RUSTSEC-2026-0372", reason = "zvariant_derive only in the lock file through accesskit_unix, which devserial never builds (accesskit is enabled for macOS, iOS and Windows only)" },
 ]
 
 [licenses]
