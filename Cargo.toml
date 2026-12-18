@@ -88,7 +88,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 # Avahi needed at build or run time, and no async runtime of its own: it runs
 # a thread, which suits a daemon that announces once and a search that listens
 # for three seconds.
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 ratatui = { version = "0.30", optional = true }
 regex = "1"
 # The daemon's own SSH server and the client that reaches it, for machines
