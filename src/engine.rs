@@ -282,6 +282,17 @@ impl CommandEngine {
         self
     }
 
+    /// Whether requests go to a daemon on another machine.
+    ///
+    /// A path in a request then names a file on that machine, and making it
+    /// absolute here would name one on this machine instead.
+    #[must_use]
+    pub fn on_another_machine(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|client| client.remote().is_some())
+    }
+
     /// Access the underlying port manager handle.
     #[must_use]
     pub const fn port_manager(&self) -> &PortManagerHandle {
@@ -1793,13 +1804,38 @@ async fn write_received_file(
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|e| EngineError::io(dir, e))?;
-    let out_path = dir.join(name);
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&out_path)
-        .await
-        .map_err(|e| EngineError::io(&out_path, e))?;
+    // A name that is taken gets a number, ` (1)` before the extension, as
+    // the Finder and Explorer do. Refusing it threw away a transfer that had
+    // already finished, which the sender cannot always repeat.
+    let stem = name
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let extension = name
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()));
+    let mut attempt = 0_u32;
+    let (out_path, mut file) = loop {
+        let candidate = if attempt == 0 {
+            dir.join(name)
+        } else {
+            dir.join(format!(
+                "{stem} ({attempt}){}",
+                extension.as_deref().unwrap_or_default()
+            ))
+        };
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 999 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(EngineError::io(&candidate, e)),
+        }
+    };
     file.write_all(data)
         .await
         .map_err(|e| EngineError::io(&out_path, e))?;
@@ -2575,12 +2611,17 @@ mod tests {
         assert!(!absolute.exists());
         assert!(!dir.path().join("outside.bin").exists());
 
-        assert!(
-            write_received_file(&destination, "firmware.bin", b"replacement")
-                .await
-                .is_err()
-        );
+        // A taken name is numbered: the existing file stays, the new one is kept.
+        let second = write_received_file(&destination, "firmware.bin", b"replacement")
+            .await
+            .unwrap();
+        assert_eq!(second, destination.join("firmware (1).bin"));
         assert_eq!(tokio::fs::read(&valid).await.unwrap(), b"first");
+        assert_eq!(tokio::fs::read(&second).await.unwrap(), b"replacement");
+        let third = write_received_file(&destination, "firmware.bin", b"again")
+            .await
+            .unwrap();
+        assert_eq!(third, destination.join("firmware (2).bin"));
     }
 
     #[tokio::test]

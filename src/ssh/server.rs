@@ -544,6 +544,11 @@ async fn serve_channel(mut channel: Channel<Msg>, shared: &Shared) {
     while let Some(message) = channel.wait().await {
         match message {
             ChannelMsg::Data { data } => {
+                // Only the new data is searched for the line end. Searching
+                // the whole buffer after each packet made a request sent in
+                // many small packets cost the square of its length, and the
+                // limit is several megabytes.
+                let ended = data.contains(&b'\n');
                 line.extend_from_slice(&data);
                 if line.len() > limit {
                     let _ = channel
@@ -553,7 +558,7 @@ async fn serve_channel(mut channel: Channel<Msg>, shared: &Shared) {
                     let _ = channel.close().await;
                     return;
                 }
-                if line.contains(&b'\n') {
+                if ended {
                     break;
                 }
             }

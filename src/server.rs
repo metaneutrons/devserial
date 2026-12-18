@@ -54,6 +54,21 @@ struct MonitorState {
 }
 
 impl DevSerialServer {
+    /// A path as the daemon has to receive it.
+    ///
+    /// The client gives a path relative to where it started this server, and
+    /// the daemon resolved it against its own directory, which is wherever
+    /// it happened to be started: an export landed somewhere else and a file
+    /// to flash was not found, or a stale one of the same name was. So it
+    /// goes over absolute, as from the CLI. A daemon on another machine gets
+    /// the path as given, because there it names a file of that machine.
+    fn local_path(&self, path: String) -> String {
+        if self.engine.on_another_machine() {
+            return path;
+        }
+        std::path::absolute(&path).map_or(path, |p| p.to_string_lossy().into_owned())
+    }
+
     /// Create a server over an existing engine.
     #[must_use]
     pub fn new(engine: CommandEngine) -> Self {
@@ -848,7 +863,7 @@ impl DevSerialServer {
         let response = self
             .run(RequestPayload::Export {
                 port: params.port_name,
-                output_path: params.output_path,
+                output_path: self.local_path(params.output_path),
                 file_format: params.file_format,
                 start_line: params.start_line,
                 end_line: params.end_line,
@@ -1263,7 +1278,7 @@ impl DevSerialServer {
         let response = self
             .run(RequestPayload::SendFile {
                 port: params.port_name,
-                file_path: params.file_path,
+                file_path: self.local_path(params.file_path),
                 protocol: params.protocol.unwrap_or(FileTransferProtocol::Zmodem),
             })
             .await?;
@@ -1298,7 +1313,7 @@ impl DevSerialServer {
         let response = self
             .run(RequestPayload::ReceiveFile {
                 port: params.port_name,
-                output_dir: params.output_dir.unwrap_or_else(|| ".".to_string()),
+                output_dir: self.local_path(params.output_dir.unwrap_or_else(|| ".".to_string())),
                 protocol: params.protocol.unwrap_or(FileTransferProtocol::Zmodem),
             })
             .await?;
@@ -1403,10 +1418,14 @@ impl DevSerialServer {
     ) -> Result<String, ToolExecutionError> {
         self.esp_output(RequestPayload::EspFlash {
             port: params.port_name,
-            firmware_path: params.firmware_path,
+            firmware_path: self.local_path(params.firmware_path),
             baud: params.baud,
             reset: params.reset,
-            layout: params.layout,
+            layout: crate::protocol::EspFlashLayout {
+                partition_table: params.layout.partition_table.map(|p| self.local_path(p)),
+                bootloader: params.layout.bootloader.map(|p| self.local_path(p)),
+                ..params.layout
+            },
         })
         .await
     }
@@ -1462,7 +1481,7 @@ impl DevSerialServer {
     ) -> Result<String, ToolExecutionError> {
         self.esp_output(RequestPayload::EspWriteBin {
             port: params.port_name,
-            file_path: params.file_path,
+            file_path: self.local_path(params.file_path),
             address: params.address,
             reset: params.reset,
         })
@@ -1484,7 +1503,7 @@ impl DevSerialServer {
     ) -> Result<String, ToolExecutionError> {
         self.esp_output(RequestPayload::EspReadFlash {
             port: params.port_name,
-            file_path: params.file_path,
+            file_path: self.local_path(params.file_path),
             address: params.address,
             length: params.length,
             baud: params.baud,
@@ -2436,6 +2455,25 @@ mod tests {
 
         let content = std::fs::read_to_string(&out_path).unwrap();
         assert!(content.starts_with("id,timestamp,timestamp_ns,payload\n"));
+    }
+
+    #[tokio::test]
+    async fn a_relative_path_is_made_absolute_where_the_client_started_the_server() {
+        let server = setup().await;
+        let resolved = server.local_path("capture.txt".to_string());
+        assert_eq!(
+            std::path::PathBuf::from(&resolved),
+            std::env::current_dir().unwrap().join("capture.txt")
+        );
+        // An absolute path stays as it is, and so does a parent step, which
+        // the engine refuses on its own.
+        #[cfg(unix)]
+        assert_eq!(server.local_path("/tmp/x.bin".to_string()), "/tmp/x.bin");
+        assert!(
+            server
+                .local_path("../evil.txt".to_string())
+                .ends_with("../evil.txt")
+        );
     }
 
     #[tokio::test]

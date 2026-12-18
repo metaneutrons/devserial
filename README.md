@@ -477,7 +477,8 @@ devserial recv /dev/ttyUSB0 --output ./downloads --protocol zmodem
 ```
 
 Received YMODEM and ZMODEM filenames must be single file names. A received
-file never replaces an existing file or symlink, and a transfer is rejected
+file never replaces an existing file or symlink: a name that is taken gets a
+number, `firmware (1).bin`. A transfer is rejected
 once its payload exceeds 256 MiB. These limits also apply through REST and
 MCP.
 
