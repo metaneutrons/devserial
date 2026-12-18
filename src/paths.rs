@@ -364,6 +364,9 @@ pub fn create_data_dir(dir: &Path) -> std::io::Result<()> {
 ///
 /// # Errors
 /// Returns an error if the permissions cannot be changed.
+// Elsewhere the body does nothing and clippy asks for a `const fn`, which
+// the Unix body cannot be.
+#[cfg_attr(not(unix), allow(clippy::missing_const_for_fn))]
 pub fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
     #[cfg(unix)]
     {
