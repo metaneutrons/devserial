@@ -693,6 +693,11 @@ jobs:
           if /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist" 2>/dev/null; then
             echo "::error::the store bundle carries a Sparkle feed"; exit 1
           fi
+          # App Review rejects a binary that references private CoreGraphics
+          # or SkyLight functions; winit's blur did (see vendor/README.md).
+          if nm -u "$app/Contents/MacOS/devserial" | grep -E '_(CGS|SLS)[A-Z]'; then
+            echo "::error::the binary references private window server functions"; exit 1
+          fi
           "$app/Contents/MacOS/devserial" --version
           # Starts the daemon inside the container: the socket path has to fit.
           "$app/Contents/MacOS/devserial" list

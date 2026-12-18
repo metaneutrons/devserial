@@ -205,3 +205,8 @@ cc = "1"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
+
+# winit without the private CoreGraphics calls App Review rejects; see
+# vendor/README.md.
+[patch.crates-io]
+winit = { path = "vendor/winit" }

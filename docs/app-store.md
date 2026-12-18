@@ -119,6 +119,21 @@ daemon, mDNS queries) and `network.server` allows listening (HTTP interface,
 SSH server, mDNS announcement). The application firewall may still ask the
 user once whether to accept incoming connections.
 
+The automated check of App Review does not see the listening code and
+rejected 0.2.23 for `network.server`. The entitlement is needed, so the answer
+was a reply and the same text under App Review Information: the daemon's SSH
+server is how the iPhone and iPad app, which has no serial ports of its own,
+and other machines reach the Mac's ports; the HTTP interface (the REST button
+in the status bar) listens on `127.0.0.1:9600` by default for scripts and
+agents; and the daemon announces itself as `_devserial._tcp` over Bonjour.
+
+## Private API
+
+The same review found `_CGSSetWindowBackgroundBlurRadius`. winit 0.30.13
+calls it for every window, so devserial builds against a patched copy in
+`vendor/winit` (see `vendor/README.md`). The store job fails when `nm -u`
+lists a private `CGS` or `SLS` function in the binary.
+
 ## Signing and upload
 
 The job then signs the bundle for the store and uploads it. Everything it needs
