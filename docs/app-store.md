@@ -62,9 +62,11 @@ a file it has to read or write cannot be reached through a picked path. For
 that case `src/staging.rs` copies an input into `<data dir>/staging/in/<unique>/`
 and hands out an output directory under `staging/out/`, which both processes
 share because it lies in the container. An output is moved to the picked
-destination after the operation succeeded, and a leftover older than a day can
-be swept at start. Nothing calls these helpers yet, because the transfer dialog
-of the window does not reach the daemon.
+destination after the operation succeeded, and a leftover older than a day is
+swept before the next transfer. The transfer dialog uses this: a file to send
+is copied in first, and received files are moved into the folder that was
+picked. A daemon on another machine gets the path as it was typed, since
+neither the sandbox nor the container means anything there.
 
 ## Inside the sandbox
 
