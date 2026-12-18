@@ -502,7 +502,19 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             timestamps,
             json,
             raw,
+            bytes,
         } => {
+            if let Some(format) = bytes {
+                let window = crate::protocol::BytesWindow {
+                    after_id: after,
+                    tail_bytes: tail.map(u64::from),
+                    since_ns: parse_time(since.as_deref())?,
+                    limit_bytes: limit.or(tail).map(u64::from),
+                    wait_ms: Some(wait_ms),
+                };
+                let printer = output::BytesPrinter::new(format, json, timestamps);
+                return read_bytes(session, &port, window, printer, follow);
+            }
             let style = output::LineStyle {
                 timestamps,
                 json,
@@ -541,8 +553,9 @@ pub fn run_remote(session: &Session, command: Command, color: bool) -> Result<()
             port,
             data,
             hex,
+            text,
             newline,
-        } => write(session, &port, data, hex, newline),
+        } => write(session, &port, data, hex, text, newline),
 
         Command::Break { port, duration_ms } => {
             let response = session.request(RequestPayload::SendBreak {
@@ -1232,6 +1245,73 @@ fn read_page(session: &Session, port: &str, window: ReadWindow) -> Result<LinesP
     }
 }
 
+/// How long one request of a byte follow waits at the daemon. The daemon
+/// answers as soon as bytes arrive, so this only sets how often an idle
+/// follow asks again and how quickly Ctrl+C is noticed.
+const BYTES_FOLLOW_WAIT_MS: u64 = 1_000;
+
+/// Print the raw log of a port, and with `follow` what arrives after it.
+fn read_bytes(
+    session: &Session,
+    port: &str,
+    window: crate::protocol::BytesWindow,
+    mut printer: output::BytesPrinter,
+    follow: bool,
+) -> Result<(), CliError> {
+    let request = |window| RequestPayload::ReadBytes {
+        port: port.to_string(),
+        window,
+    };
+    let first = if follow && window.after_id.is_none() && window.tail_bytes.is_none() {
+        // Following starts at what arrives from now on, unless a start was
+        // asked for: a full log is megabytes nobody asked to see.
+        crate::protocol::BytesWindow {
+            tail_bytes: Some(0),
+            ..window
+        }
+    } else {
+        window
+    };
+    let response = session.request(request(first))?;
+    let ResponsePayload::Bytes(page) = response else {
+        return Err(unexpected(&response));
+    };
+    for chunk in &page.chunks {
+        printer.print(chunk);
+    }
+    if !follow {
+        return Ok(());
+    }
+
+    let mut after = page.next_after_id;
+    let _lease =
+        crate::ipc::LeaseKeeper::start(session.client.clone(), crate::protocol::LeaseKind::Follow);
+    session.runtime.block_on(async {
+        let stop = tokio::signal::ctrl_c();
+        tokio::pin!(stop);
+        loop {
+            let next = session.client.send(request(crate::protocol::BytesWindow {
+                after_id: Some(after),
+                wait_ms: Some(BYTES_FOLLOW_WAIT_MS),
+                ..crate::protocol::BytesWindow::default()
+            }));
+            tokio::select! {
+                _ = &mut stop => return Ok(()),
+                response = next => {
+                    let response = response?;
+                    let ResponsePayload::Bytes(page) = response else {
+                        return Err(unexpected(&response));
+                    };
+                    for chunk in &page.chunks {
+                        printer.print(chunk);
+                    }
+                    after = page.next_after_id;
+                }
+            }
+        }
+    })
+}
+
 /// Stream new lines until interrupted.
 fn follow_port(
     session: &Session,
@@ -1369,6 +1449,7 @@ fn write(
     port: &str,
     data: Option<String>,
     hex: bool,
+    text: bool,
     newline: bool,
 ) -> Result<(), CliError> {
     let mut payload = match data {
@@ -1397,6 +1478,7 @@ fn write(
         port: port.to_string(),
         data: payload,
         is_hex: hex,
+        literal: text,
     })?;
     let ResponsePayload::WriteSuccess { bytes_written } = response else {
         return Err(unexpected(&response));
@@ -1553,7 +1635,7 @@ mod tests {
             None,
         )
         .unwrap();
-        let err = write(&session, "/dev/x", Some("41".into()), true, true).unwrap_err();
+        let err = write(&session, "/dev/x", Some("41".into()), true, false, true).unwrap_err();
         assert!(err.to_string().contains("cannot be combined"));
     }
 

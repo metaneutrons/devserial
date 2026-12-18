@@ -369,6 +369,106 @@ impl SqliteStorage {
         Ok(chunks)
     }
 
+    /// Chunks of the raw log after `after_id`, oldest first, up to
+    /// `max_bytes` in whole chunks: at least one when there is one, however
+    /// large it is. `since_ns` leaves out what arrived at or before it.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn read_chunks(
+        &self,
+        after_id: i64,
+        since_ns: Option<i64>,
+        max_bytes: u64,
+    ) -> Result<Vec<crate::protocol::RawChunk>, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, timestamp_ns, data FROM raw_chunks
+             WHERE id > ?1 AND timestamp_ns > ?2 ORDER BY id",
+        )?;
+        // Stepped by hand and stopped at the size limit, so that a read from
+        // the start of a full log does not load all of it for one page.
+        let mut rows = stmt.query(params![after_id, since_ns.unwrap_or(i64::MIN)])?;
+        let mut chunks = Vec::new();
+        let mut total: u64 = 0;
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(2)?;
+            total = total.saturating_add(data.len() as u64);
+            if total > max_bytes && !chunks.is_empty() {
+                break;
+            }
+            chunks.push(crate::protocol::RawChunk {
+                id: row.get(0)?,
+                timestamp_ns: row.get(1)?,
+                data,
+            });
+        }
+        drop(rows);
+        drop(stmt);
+        drop(conn);
+        Ok(chunks)
+    }
+
+    /// The id before the newest chunks that together hold at most
+    /// `max_bytes`: what to read after to get that tail. When the newest
+    /// chunk alone is larger, it is the tail.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn chunk_tail_start(&self, max_bytes: u64) -> Result<i64, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newest = || {
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM raw_chunks", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        if max_bytes == 0 {
+            // No tail at all: what comes after the newest chunk.
+            let start = newest()?;
+            drop(conn);
+            return Ok(start);
+        }
+        let limit = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let first: Option<i64> = conn.query_row(
+            "SELECT MIN(id) FROM (
+                 SELECT id, SUM(LENGTH(data)) OVER (ORDER BY id DESC) AS total
+                 FROM raw_chunks)
+             WHERE total <= ?1",
+            params![limit],
+            |row| row.get(0),
+        )?;
+        let start = match first {
+            Some(id) => id - 1,
+            None => newest()? - 1,
+        };
+        drop(conn);
+        Ok(start.max(0))
+    }
+
+    /// The oldest and the newest chunk id held, `(0, 0)` for an empty log.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn chunk_id_range(&self) -> Result<(i64, i64), StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let range = conn.query_row(
+            "SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) FROM raw_chunks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        drop(conn);
+        Ok(range)
+    }
+
     /// Bytes held in the raw log.
     ///
     /// # Errors
@@ -1452,6 +1552,49 @@ mod tests {
             !contains(&on_disk(&path)),
             "the deleted text is still in the file or the log"
         );
+    }
+
+    #[test]
+    fn the_raw_log_is_read_in_whole_chunks_up_to_a_size() {
+        let storage = make_storage();
+        assert_eq!(storage.chunk_id_range().unwrap(), (0, 0));
+        assert_eq!(storage.chunk_tail_start(100).unwrap(), 0);
+        storage
+            .insert_chunks(&[(10, &[0xff, 0x00, b'a'][..]), (20, b"bc"), (30, b"defgh")])
+            .unwrap();
+        assert_eq!(storage.chunk_id_range().unwrap(), (1, 3));
+
+        let data = |chunks: &[crate::protocol::RawChunk]| -> Vec<Vec<u8>> {
+            chunks.iter().map(|chunk| chunk.data.clone()).collect()
+        };
+        // Everything fits.
+        let all = storage.read_chunks(0, None, 1024).unwrap();
+        assert_eq!(
+            data(&all),
+            [vec![0xff, 0x00, b'a'], b"bc".to_vec(), b"defgh".to_vec()]
+        );
+        assert_eq!((all[0].id, all[0].timestamp_ns), (1, 10));
+        // Five bytes hold the first two chunks and not a part of the third.
+        assert_eq!(data(&storage.read_chunks(0, None, 5).unwrap()).len(), 2);
+        // A chunk larger than the limit still comes, alone.
+        assert_eq!(
+            data(&storage.read_chunks(2, None, 1).unwrap()),
+            [b"defgh".to_vec()]
+        );
+        // After the newest there is nothing.
+        assert_eq!(storage.read_chunks(3, None, 1024).unwrap().len(), 0);
+        // Only what arrived after the time given.
+        assert_eq!(
+            data(&storage.read_chunks(0, Some(20), 1024).unwrap()),
+            [b"defgh".to_vec()]
+        );
+
+        // The tail: seven bytes are the last two chunks, four not even the
+        // last one, which is then the tail, and none is the end of the log.
+        assert_eq!(storage.chunk_tail_start(7).unwrap(), 1);
+        assert_eq!(storage.chunk_tail_start(4).unwrap(), 2);
+        assert_eq!(storage.chunk_tail_start(0).unwrap(), 3);
+        assert_eq!(storage.chunk_tail_start(u64::MAX).unwrap(), 0);
     }
 
     #[test]

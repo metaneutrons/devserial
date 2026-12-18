@@ -318,10 +318,13 @@ impl std::io::Write for DaemonWriter {
             |_| (crate::hex::encode(buf), true),
             |text| (text.to_string(), false),
         );
+        // These are the bytes to send, decided by the window. Text that
+        // starts with `0x` is typed text here, not a request to decode it.
         let payload = RequestPayload::WriteData {
             port: self.port.clone(),
             data,
             is_hex,
+            literal: true,
         };
         let client = Arc::clone(&self.client);
         let written = buf.len();
@@ -380,7 +383,7 @@ pub type ToggleConnectFn = Arc<dyn Fn(bool, &PortConfig) -> Result<(), String> +
 /// rather than bytes. The terminal used to read the file, run the protocol on
 /// its own port handle and write the result; with the port on the daemon there
 /// is no handle to run a protocol on, and the daemon already has the code.
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "monitor", feature = "tui"))]
 pub type TransferFn = Arc<
     dyn Fn(bool, &str, crate::modem::FileTransferProtocol) -> Result<String, String> + Send + Sync,
 >;
@@ -975,7 +978,7 @@ fn daemon_rest(client: &Arc<IpcClient>, runtime: &tokio::runtime::Handle) -> Res
 }
 
 /// Send or receive a file through the daemon.
-#[cfg(feature = "tui")]
+#[cfg(any(feature = "monitor", feature = "tui"))]
 fn daemon_transfer(
     port: &str,
     client: &Arc<IpcClient>,
@@ -1322,6 +1325,7 @@ fn session_monitor(
         Some(daemon_toggle(port, client, runtime.clone())),
         Some(Arc::clone(keepalive)),
     );
+    monitor.transfer = Some(daemon_transfer(port, client, runtime.clone()));
     #[cfg(feature = "rest")]
     {
         monitor.rest = Some(daemon_rest(client, runtime));

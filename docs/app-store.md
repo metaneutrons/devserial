@@ -33,8 +33,7 @@ refuses a Sparkle framework for this variant.
 | `com.apple.security.device.usb` | USB devices the ESP tools work with |
 | `com.apple.security.network.client` | SSH to other daemons, mDNS browsing |
 | `com.apple.security.network.server` | HTTP interface, SSH server, mDNS announcement |
-| `com.apple.security.files.user-selected.read-write` | firmware, exports and flash backups the user picks |
-| `com.apple.security.files.bookmarks.app-scope` | keeping access to a picked folder across launches |
+| `com.apple.security.files.user-selected.read-write` | the open, folder and save panels behind the Browse… buttons (firmware images, exports, transfer files) |
 
 `device.usb` alone does not allow opening a serial port: a sandboxed `open` of
 `/dev/cu.*` fails with `EPERM` until `device.serial` is present. I measured this
@@ -42,6 +41,30 @@ with a sandboxed test program on macOS 27.
 
 The entitlements file must not contain XML comments; `codesign` rejects them
 ("AMFIUnserializeXML: syntax error").
+
+I dropped `com.apple.security.files.bookmarks.app-scope`. Nothing stores a
+security-scoped bookmark, so no access survives a launch, and the entitlement
+had no code behind it.
+
+## Picking files
+
+The window has no typed-path fallback that works in the sandbox, so every path
+field has a Browse… button (`platform::choose_path`, `devserial_choose_path` in
+`resources/macos.m`) that shows an `NSOpenPanel` or `NSSavePanel`. The access a
+panel grants belongs to the process that showed it, for the life of that
+process. The flash dialog and the export dialog read and write in the window's
+own process, so they use the picked path as it is. A path that was typed and
+lies outside the container fails with a permission error, and the dialog then
+says to use Browse….
+
+I do not rely on the daemon inheriting that access. It is a child process, and
+a file it has to read or write cannot be reached through a picked path. For
+that case `src/staging.rs` copies an input into `<data dir>/staging/in/<unique>/`
+and hands out an output directory under `staging/out/`, which both processes
+share because it lies in the container. An output is moved to the picked
+destination after the operation succeeded, and a leftover older than a day can
+be swept at start. Nothing calls these helpers yet, because the transfer dialog
+of the window does not reach the daemon.
 
 ## Inside the sandbox
 

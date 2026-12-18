@@ -49,6 +49,32 @@ pub fn decode(input: &str) -> Result<Vec<u8>, HexError> {
         .collect()
 }
 
+pub mod serde_bytes {
+    //! Bytes as a hex string in JSON.
+    //!
+    //! The requests travel as JSON, which has no type for bytes. Hex doubles
+    //! the size but needs nothing to read: every language and every shell can
+    //! turn it back, and it is the form `write` already takes.
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// # Errors
+    /// Never fails by itself; the error is the serializer's.
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::encode(bytes))
+    }
+
+    /// # Errors
+    /// Returns an error when the string is not hex.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        super::decode(&text).map_err(serde::de::Error::custom)
+    }
+}
+
 /// Whether a payload string is meant to be interpreted as hex.
 #[must_use]
 pub fn has_prefix(input: &str) -> bool {
@@ -63,6 +89,43 @@ pub fn encode(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02X}");
         out
     })
+}
+
+/// Rows of sixteen bytes as `hexdump -C` prints them: the offset, the bytes
+/// in hex, and the printable ones as text. `offset` is where `bytes` starts
+/// in whatever they are a part of.
+#[must_use]
+pub fn format_rows(bytes: &[u8], offset: u64) -> Vec<String> {
+    use std::fmt::Write as _;
+
+    bytes
+        .chunks(16)
+        .zip((offset..).step_by(16))
+        .map(|(row, at)| {
+            let mut line = format!("{at:08x} ");
+            for index in 0..16 {
+                if index == 8 {
+                    line.push(' ');
+                }
+                match row.get(index) {
+                    Some(byte) => {
+                        let _ = write!(line, " {byte:02x}");
+                    }
+                    None => line.push_str("   "),
+                }
+            }
+            line.push_str("  |");
+            line.extend(row.iter().map(|byte| {
+                if byte.is_ascii_graphic() || *byte == b' ' {
+                    char::from(*byte)
+                } else {
+                    '.'
+                }
+            }));
+            line.push('|');
+            line
+        })
+        .collect()
 }
 
 /// Encode bytes as a readable dump, grouped in blocks of 16 bytes.

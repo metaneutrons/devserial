@@ -203,11 +203,39 @@ fn platform_socket_path() -> PathBuf {
     }
     #[cfg(windows)]
     {
-        PathBuf::from(r"\\.\pipe\devserial")
+        PathBuf::from(windows_pipe_path(std::env::var("USERNAME").ok().as_deref()))
     }
     #[cfg(not(any(target_os = "macos", target_os = "ios", target_os = "linux", windows)))]
     {
         std::env::temp_dir().join("devserial.sock")
+    }
+}
+
+/// The Windows endpoint of one user.
+///
+/// Pipe names are one namespace for the whole machine. With a single name
+/// the first user to start a daemon held it, and everyone else on the
+/// machine was told a daemon is already running that they could not talk
+/// to. The account name keeps the daemons of two users apart. It is lowered
+/// because Windows compares account names without case, and anything a pipe
+/// name does not take is replaced.
+#[cfg(any(windows, test))]
+fn windows_pipe_path(user: Option<&str>) -> String {
+    let user: String = user
+        .unwrap_or_default()
+        .chars()
+        .map(|c| {
+            if c.is_alphanumeric() || matches!(c, '-' | '_' | '.') {
+                c.to_ascii_lowercase()
+            } else {
+                '_'
+            }
+        })
+        .collect();
+    if user.is_empty() {
+        r"\\.\pipe\devserial".to_string()
+    } else {
+        format!(r"\\.\pipe\devserial-{user}")
     }
 }
 
@@ -405,6 +433,27 @@ mod tests {
     fn gui_socket_sits_next_to_ipc_socket() {
         let p = gui_socket_path(Path::new("/run/devserial/devserial.sock"));
         assert_eq!(p, PathBuf::from("/run/devserial/devserial.gui.sock"));
+    }
+
+    #[test]
+    fn the_windows_pipe_is_named_after_the_user() {
+        assert_eq!(
+            windows_pipe_path(Some("Fabian")),
+            r"\\.\pipe\devserial-fabian"
+        );
+        // Two spellings of one account are one pipe.
+        assert_eq!(
+            windows_pipe_path(Some("FABIAN")),
+            windows_pipe_path(Some("fabian"))
+        );
+        // A name with a space or a separator cannot leave the pipe namespace.
+        assert_eq!(
+            windows_pipe_path(Some(r"Ada Lovelace\x")),
+            r"\\.\pipe\devserial-ada_lovelace_x"
+        );
+        // Without a name the old endpoint stays.
+        assert_eq!(windows_pipe_path(None), r"\\.\pipe\devserial");
+        assert_eq!(windows_pipe_path(Some("")), r"\\.\pipe\devserial");
     }
 
     #[test]

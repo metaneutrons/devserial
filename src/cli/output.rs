@@ -33,6 +33,91 @@ macro_rules! out {
     };
 }
 
+/// How `read --bytes` prints what it reads.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, clap::ValueEnum)]
+pub enum BytesFormat {
+    /// Offset, hex and text, sixteen bytes a row, as `hexdump -C` prints
+    #[default]
+    Dump,
+    /// One line per chunk: its id, then the hex without separators
+    Hex,
+    /// The bytes themselves, for a pipe or a file
+    Binary,
+}
+
+/// Prints the raw log, keeping the offset across chunks.
+#[derive(Debug, Default)]
+pub struct BytesPrinter {
+    format: BytesFormat,
+    json: bool,
+    timestamps: bool,
+    offset: u64,
+}
+
+impl BytesPrinter {
+    #[must_use]
+    pub const fn new(format: BytesFormat, json: bool, timestamps: bool) -> Self {
+        Self {
+            format,
+            json,
+            timestamps,
+            offset: 0,
+        }
+    }
+
+    /// Print one chunk.
+    pub fn print(&mut self, chunk: &crate::protocol::RawChunk) {
+        if self.json {
+            out!("{}", crate::export::chunk_object(chunk));
+            return;
+        }
+        match self.format {
+            BytesFormat::Binary => emit_bytes(&chunk.data),
+            // The id leads, because it is what `--after` takes to go on.
+            BytesFormat::Hex => {
+                if self.timestamps {
+                    out!(
+                        "{} {} {}",
+                        chunk.id,
+                        crate::export::format_timestamp(chunk.timestamp_ns),
+                        crate::hex::encode(&chunk.data)
+                    );
+                } else {
+                    out!("{} {}", chunk.id, crate::hex::encode(&chunk.data));
+                }
+            }
+            BytesFormat::Dump => {
+                if self.timestamps {
+                    out!(
+                        "# chunk {} at {}, {} bytes",
+                        chunk.id,
+                        crate::export::format_timestamp(chunk.timestamp_ns),
+                        chunk.data.len()
+                    );
+                }
+                for row in crate::hex::format_rows(&chunk.data, self.offset) {
+                    out!("{row}");
+                }
+            }
+        }
+        self.offset = self.offset.saturating_add(chunk.data.len() as u64);
+    }
+}
+
+/// Write bytes to stdout as they are, ending quietly on a closed pipe.
+fn emit_bytes(bytes: &[u8]) {
+    use std::io::Write as _;
+
+    let mut stdout = std::io::stdout().lock();
+    if let Err(error) = stdout.write_all(bytes).and_then(|()| stdout.flush()) {
+        if error.kind() == std::io::ErrorKind::BrokenPipe {
+            std::process::exit(0);
+        }
+        eprintln!("error: cannot write to stdout: {error}");
+        std::process::exit(1);
+    }
+}
+
 /// How `read` prints a line.
 ///
 /// Four independent switches from the command line, which is what the bools

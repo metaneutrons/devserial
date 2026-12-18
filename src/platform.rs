@@ -92,6 +92,12 @@ mod macos {
         fn devserial_init_macos_app(version: *const std::ffi::c_char, data: *const u8, len: usize);
         fn devserial_get_clipboard_text() -> *const std::ffi::c_char;
         fn devserial_free_clipboard_text(ptr: *const std::ffi::c_char);
+        fn devserial_choose_path(
+            kind: std::ffi::c_int,
+            title: *const std::ffi::c_char,
+            suggested_name: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_char;
+        fn devserial_free_path(ptr: *mut std::ffi::c_char);
         fn devserial_check_export_requested() -> bool;
         fn devserial_check_open_port_requested() -> bool;
         fn devserial_check_port_settings_requested() -> bool;
@@ -140,6 +146,32 @@ mod macos {
             let text = std::ffi::CStr::from_ptr(ptr).to_string_lossy().into_owned();
             devserial_free_clipboard_text(ptr);
             Some(text)
+        }
+    }
+
+    /// Show a native panel. `kind` is 0 for an open panel, 1 for a directory
+    /// panel and 2 for a save panel, as `devserial_choose_path` reads it.
+    pub fn choose_path(kind: i32, title: &str, suggested_name: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        // A string with an interior NUL cannot cross as a C string. Neither
+        // is ever one that matters, so that is a refusal, not a truncation.
+        let title = std::ffi::CString::new(title).ok()?;
+        let suggested = std::ffi::CString::new(suggested_name).ok()?;
+        // SAFETY: see the block contract. Both strings outlive the call. The
+        // helper returns NULL off the main thread and on cancel; otherwise it
+        // hands out a NUL-terminated allocation that is copied and freed here
+        // and never escapes as a pointer.
+        #[allow(unsafe_code)]
+        unsafe {
+            let ptr = devserial_choose_path(kind, title.as_ptr(), suggested.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                std::ffi::CStr::from_ptr(ptr).to_bytes(),
+            ));
+            devserial_free_path(ptr);
+            Some(path)
         }
     }
 
@@ -217,6 +249,14 @@ mod ios {
         None
     }
 
+    pub const fn choose_path(
+        _kind: i32,
+        _title: &str,
+        _suggested_name: &str,
+    ) -> Option<std::path::PathBuf> {
+        None
+    }
+
     /// The key commands iPadOS lists while Cmd is held. They take their keys
     /// before the window sees them, so they arrive here as requests.
     pub fn take_menu_request(request: MenuRequest) -> bool {
@@ -254,6 +294,14 @@ mod fallback {
     pub const fn init_app(_icon_png: &'static [u8], _version: &str) {}
 
     pub const fn clipboard_text() -> Option<String> {
+        None
+    }
+
+    pub const fn choose_path(
+        _kind: i32,
+        _title: &str,
+        _suggested_name: &str,
+    ) -> Option<std::path::PathBuf> {
         None
     }
 
@@ -303,6 +351,51 @@ pub fn init_app() {
 #[allow(clippy::missing_const_for_fn)]
 pub fn clipboard_text() -> Option<String> {
     imp::clipboard_text()
+}
+
+/// What a native path panel asks the user for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathChoice {
+    /// One existing file to read.
+    OpenFile,
+    /// One existing folder, which the panel can also create.
+    Directory,
+    /// One file to write, named by the user, with a suggested name.
+    Save,
+}
+
+impl PathChoice {
+    /// The number the native helper takes for this kind of panel.
+    const fn code(self) -> i32 {
+        match self {
+            Self::OpenFile => 0,
+            Self::Directory => 1,
+            Self::Save => 2,
+        }
+    }
+}
+
+/// Show the system's open, folder or save panel and wait for the answer.
+///
+/// Returns `None` when the user cancels, when the platform has no such panel
+/// (see [`has_path_dialog`]) and when the call does not come from the main
+/// thread, which `AppKit` requires. `suggested_name` only matters for
+/// [`PathChoice::Save`]. In the App Sandbox the chosen item is the only thing
+/// outside the container this process may then read or write.
+#[must_use]
+#[allow(clippy::missing_const_for_fn)]
+pub fn choose_path(
+    kind: PathChoice,
+    title: &str,
+    suggested_name: &str,
+) -> Option<std::path::PathBuf> {
+    imp::choose_path(kind.code(), title, suggested_name)
+}
+
+/// Whether [`choose_path`] can show a panel on this build.
+#[must_use]
+pub const fn has_path_dialog() -> bool {
+    cfg!(target_os = "macos")
 }
 
 /// Consume a pending native menu request.

@@ -222,6 +222,18 @@ pub enum Command {
         /// Show terminal control codes as received instead of interpreting them
         #[arg(long)]
         raw: bool,
+        /// Read the bytes as they arrived instead of lines, as a dump, as hex
+        /// or as the bytes themselves. --tail and --limit then count bytes,
+        /// and --after takes the id of a chunk (shown by --json)
+        #[arg(
+            long,
+            value_enum,
+            value_name = "FORMAT",
+            num_args = 0..=1,
+            default_missing_value = "dump",
+            conflicts_with_all = ["from", "raw"]
+        )]
+        bytes: Option<output::BytesFormat>,
     },
 
     /// Write data to a serial port (reads from stdin if data is omitted or '-')
@@ -233,6 +245,10 @@ pub enum Command {
         /// Treat data as hex-encoded bytes (e.g. "0x0D0A" or "414243")
         #[arg(long)]
         hex: bool,
+        /// Send data as the text it is, even when it starts with "0x"
+        /// (without this, such data is decoded as hex)
+        #[arg(long, conflicts_with = "hex")]
+        text: bool,
         /// Append a newline (\r\n) to the data
         #[arg(short, long)]
         newline: bool,

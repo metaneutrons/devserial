@@ -50,6 +50,8 @@ pub const ROUTES: &[&str] = &[
     "GET /v1/ports/{port}/lines",
     "GET /v1/ports/{port}/lines/stream",
     "DELETE /v1/ports/{port}/lines",
+    "GET /v1/ports/{port}/bytes",
+    "GET /v1/ports/{port}/bytes/stream",
     "GET /v1/ports/{port}/search",
     "POST /v1/ports/{port}/export",
     "POST /v1/ports/{port}/write",
@@ -113,6 +115,10 @@ pub fn bind_failure(addr: std::net::SocketAddr, error: &std::io::Error) -> Strin
 /// A listener that is accepting connections, and the way to end it.
 struct Running {
     shutdown: tokio::sync::oneshot::Sender<()>,
+    /// Tells the streams to end. The listener ending does not reach them:
+    /// a stream is a response already under way, and a plain-HTTP connection
+    /// carrying one went on for as long as its client stayed.
+    closing: tokio::sync::watch::Sender<bool>,
     task: tokio::task::JoinHandle<()>,
 }
 
@@ -314,6 +320,7 @@ impl RestServer {
             .map_err(|e| format!("could not hand the listener to the runtime: {e}"))?;
 
         let (shutdown, shutdown_rx) = tokio::sync::oneshot::channel();
+        let (closing, closing_rx) = tokio::sync::watch::channel(false);
         let token = config.token.clone();
         // The router holds a clone of the engine, and the engine holds this
         // server, so a listening daemon carries a reference cycle. It is
@@ -327,6 +334,7 @@ impl RestServer {
             engine: engine.clone(),
             bound_addr: bound,
             tls_leaf: tls.as_ref().map(|tls| Arc::clone(&tls.leaf)),
+            closing: closing_rx,
         });
         let serves_tls = tls.is_some();
         let shutdown_signal = async move {
@@ -348,7 +356,11 @@ impl RestServer {
 
         self.token = token;
         self.tls_files = tls_files;
-        self.running = Some(Running { shutdown, task });
+        self.running = Some(Running {
+            shutdown,
+            closing,
+            task,
+        });
         self.state = RestState {
             listening: true,
             bind: config.bind.clone(),
@@ -374,6 +386,7 @@ impl RestServer {
             // dropping the sender is enough; the send is the polite form and
             // its result says only whether anyone was still listening.
             let _ = running.shutdown.send(());
+            let _ = running.closing.send(true);
             running.task.abort();
         }
     }
@@ -395,6 +408,8 @@ struct Guards {
     bound_addr: std::net::SocketAddr,
     /// The certificate served, when the listener speaks TLS.
     tls_leaf: Option<Arc<rustls::pki_types::CertificateDer<'static>>>,
+    /// Turns true when the interface is stopped.
+    closing: tokio::sync::watch::Receiver<bool>,
 }
 
 /// What a handler reaches: the engine, and the jobs running on it.
@@ -409,8 +424,60 @@ struct Api {
     bind_ip: std::net::IpAddr,
     token_configured: bool,
     tls_leaf: Option<Arc<rustls::pki_types::CertificateDer<'static>>>,
+    closing: Closing,
+    files: FileScope,
     #[cfg(feature = "esp")]
     jobs: Jobs,
+}
+
+/// Resolves when the interface is stopped, for a stream to end on.
+#[derive(Clone)]
+struct Closing(tokio::sync::watch::Receiver<bool>);
+
+impl Closing {
+    async fn closed(&mut self) {
+        // A sender that is gone means the same as one that said so.
+        let _ = self.0.wait_for(|closing| *closing).await;
+    }
+}
+
+/// Where a request may name a file.
+///
+/// On loopback the caller is on the daemon's machine and a path means what
+/// it says. On any other address the token is all a caller needs, so files
+/// are held to one directory, as for a key on the SSH server.
+#[derive(Clone)]
+struct FileScope(Option<std::path::PathBuf>);
+
+impl FileScope {
+    fn of(bind_ip: std::net::IpAddr, data_dir: &std::path::Path) -> Self {
+        Self((!bind_ip.is_loopback()).then(|| data_dir.join(crate::confine::FILES_DIR)))
+    }
+
+    /// Hold `payload` to the directory, when there is one.
+    fn hold(
+        &self,
+        payload: &mut crate::protocol::RequestPayload,
+    ) -> Result<(), axum::response::Response> {
+        let Some(files) = &self.0 else {
+            return Ok(());
+        };
+        let refuse = |detail: &str| {
+            problem(
+                axum::http::StatusCode::FORBIDDEN,
+                "path-not-allowed",
+                detail,
+            )
+        };
+        crate::confine::files(
+            payload,
+            files,
+            "an HTTP interface that listens beyond this machine",
+        )
+        .map_err(|reason| refuse(&reason))?;
+        crate::paths::create_private_dir(files)
+            .map_err(|e| refuse(&format!("could not create {}: {e}", files.display())))
+    }
 }
 
 impl Api {
@@ -421,9 +488,23 @@ impl Api {
             bind_ip: guards.bind_ip,
             token_configured: guards.token.is_some(),
             tls_leaf: guards.tls_leaf.clone(),
+            closing: Closing(guards.closing.clone()),
+            files: FileScope::of(guards.bind_ip, guards.engine.data_dir()),
             #[cfg(feature = "esp")]
             jobs: Jobs::default(),
         }
+    }
+}
+
+impl axum::extract::FromRef<Api> for Closing {
+    fn from_ref(api: &Api) -> Self {
+        api.closing.clone()
+    }
+}
+
+impl axum::extract::FromRef<Api> for FileScope {
+    fn from_ref(api: &Api) -> Self {
+        api.files.clone()
     }
 }
 
@@ -464,6 +545,8 @@ fn router(guards: &Guards) -> axum::Router {
             get(read_lines).delete(clear_lines),
         )
         .route("/v1/ports/{port}/lines/stream", get(stream_lines))
+        .route("/v1/ports/{port}/bytes", get(read_bytes))
+        .route("/v1/ports/{port}/bytes/stream", get(stream_bytes))
         .route("/v1/ports/{port}/search", get(search))
         .route("/v1/ports/{port}/export", post(export))
         .route("/v1/ports/{port}/write", post(write_data))
@@ -576,11 +659,13 @@ async fn run(
     outcome.map_err(|e| {
         // The engine's own error text is what the CLI prints, so a caller here
         // reads the same sentence rather than a second wording of it.
-        problem(
-            axum::http::StatusCode::BAD_REQUEST,
-            "operation-failed",
-            &e.to_string(),
-        )
+        let (status, kind) = if matches!(e, crate::engine::EngineError::Busy { .. }) {
+            // Nothing is wrong with the request; the same one works later.
+            (axum::http::StatusCode::CONFLICT, "port-busy")
+        } else {
+            (axum::http::StatusCode::BAD_REQUEST, "operation-failed")
+        };
+        problem(status, kind, &e.to_string())
     })
 }
 
@@ -791,26 +876,25 @@ async fn search(
 /// Write the capture to a file the daemon can reach.
 async fn export(
     axum::extract::State(engine): Engine,
+    axum::extract::State(files): axum::extract::State<FileScope>,
     axum::extract::Path(port): axum::extract::Path<String>,
     axum::Json(body): axum::Json<ExportBody>,
 ) -> Reply {
     use crate::protocol::{RequestPayload, ResponsePayload};
 
+    let mut payload = RequestPayload::Export {
+        port,
+        output_path: body.path,
+        file_format: body.format,
+        start_line: body.start_line,
+        end_line: body.end_line,
+    };
+    files.hold(&mut payload)?;
     let ResponsePayload::ExportSuccess {
         lines_exported,
         path,
         file_format,
-    } = run(
-        &engine,
-        RequestPayload::Export {
-            port,
-            output_path: body.path,
-            file_format: body.format,
-            start_line: body.start_line,
-            end_line: body.end_line,
-        },
-    )
-    .await?
+    } = run(&engine, payload).await?
     else {
         return Err(unexpected());
     };
@@ -833,6 +917,7 @@ async fn export(
 /// dropped, the loop ends with it, and the engine is left holding nothing.
 async fn stream_lines(
     axum::extract::State(engine): Engine,
+    axum::extract::State(mut closing): axum::extract::State<Closing>,
     axum::extract::Path(port): axum::extract::Path<String>,
     axum::extract::Query(query): axum::extract::Query<StreamQuery>,
     headers: axum::http::HeaderMap,
@@ -871,7 +956,11 @@ async fn stream_lines(
                     ..crate::protocol::ReadWindow::default()
                 },
             };
-            match engine.execute(payload).await {
+            let answer = tokio::select! {
+                () = closing.closed() => break,
+                answer = engine.execute(payload) => answer,
+            };
+            match answer {
                 Ok(crate::protocol::ResponsePayload::Lines(page)) => {
                     for line in &page.lines {
                         after = line.id;
@@ -901,6 +990,98 @@ async fn stream_lines(
     Ok(axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
 }
 
+/// A page of the raw log: the bytes as they arrived.
+async fn read_bytes(
+    axum::extract::State(engine): Engine,
+    axum::extract::Path(port): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<BytesQuery>,
+) -> Reply {
+    use crate::protocol::{RequestPayload, ResponsePayload};
+
+    let window = query
+        .window()
+        .map_err(|e| problem(axum::http::StatusCode::BAD_REQUEST, "invalid-parameter", &e))?;
+
+    let ResponsePayload::Bytes(page) =
+        run(&engine, RequestPayload::ReadBytes { port, window }).await?
+    else {
+        return Err(unexpected());
+    };
+
+    Ok(axum::Json(serde_json::json!({
+        "next_after_id": page.next_after_id,
+        "first_id": page.first_id,
+        "last_id": page.last_id,
+        "chunks": page
+            .chunks
+            .iter()
+            .map(crate::export::chunk_object)
+            .collect::<Vec<_>>(),
+    })))
+}
+
+/// The raw log as it grows, one event per chunk.
+///
+/// The same shape as the line stream: `Last-Event-ID` or `after` says where
+/// to continue, and without either the stream starts at what arrives next,
+/// because the log behind it can be megabytes.
+async fn stream_bytes(
+    axum::extract::State(engine): Engine,
+    axum::extract::State(mut closing): axum::extract::State<Closing>,
+    axum::extract::Path(port): axum::extract::Path<String>,
+    axum::extract::Query(query): axum::extract::Query<StreamQuery>,
+    headers: axum::http::HeaderMap,
+) -> Result<
+    axum::response::Sse<
+        impl futures_core::Stream<Item = Result<axum::response::sse::Event, std::convert::Infallible>>,
+    >,
+    axum::response::Response,
+> {
+    let resume = headers
+        .get("last-event-id")
+        .and_then(|value| value.to_str().ok())
+        .and_then(|value| value.parse::<i64>().ok());
+    let mut after = query.after.or(resume);
+    let wait_ms = Some(
+        query
+            .wait_ms
+            .map_or(STREAM_WAIT_MS, |ms| ms.max(MIN_STREAM_WAIT_MS)),
+    );
+
+    let stream = async_stream::stream! {
+        loop {
+            let payload = crate::protocol::RequestPayload::ReadBytes {
+                port: port.clone(),
+                window: crate::protocol::BytesWindow {
+                    after_id: after,
+                    // Only until the first answer says where the log ends.
+                    tail_bytes: after.is_none().then_some(0),
+                    wait_ms,
+                    ..crate::protocol::BytesWindow::default()
+                },
+            };
+            let answer = tokio::select! {
+                () = closing.closed() => break,
+                answer = engine.execute(payload) => answer,
+            };
+            match answer {
+                Ok(crate::protocol::ResponsePayload::Bytes(page)) => {
+                    after = Some(page.next_after_id);
+                    for chunk in &page.chunks {
+                        yield Ok(axum::response::sse::Event::default()
+                            .id(chunk.id.to_string())
+                            .event("chunk")
+                            .data(crate::export::chunk_object(chunk).to_string()));
+                    }
+                }
+                Ok(_) | Err(_) => break,
+            }
+        }
+    };
+
+    Ok(axum::response::Sse::new(stream).keep_alive(axum::response::sse::KeepAlive::default()))
+}
+
 // -------------------------------------------------------- driving the device
 //
 // The five routes that change what the device sees. Each is the operation the
@@ -921,6 +1102,7 @@ async fn write_data(
             port,
             data: body.data,
             is_hex: body.hex,
+            literal: body.text,
         },
     )
     .await?
@@ -1160,12 +1342,13 @@ async fn run_macro(
 /// is better served by one name than by two.
 async fn transfer(
     axum::extract::State(engine): Engine,
+    axum::extract::State(files): axum::extract::State<FileScope>,
     axum::extract::Path(port): axum::extract::Path<String>,
     axum::Json(body): axum::Json<TransferBody>,
 ) -> Reply {
     use crate::protocol::{RequestPayload, ResponsePayload};
 
-    let payload = match body {
+    let mut payload = match body {
         TransferBody::Send { path, protocol } => RequestPayload::SendFile {
             port,
             file_path: path,
@@ -1180,6 +1363,7 @@ async fn transfer(
             protocol,
         },
     };
+    files.hold(&mut payload)?;
 
     let ResponsePayload::TransferSuccess {
         bytes_transferred,
@@ -1244,44 +1428,38 @@ async fn esp_erase(
 #[cfg(feature = "esp")]
 async fn esp_write_bin(
     axum::extract::State(engine): Engine,
+    axum::extract::State(files): axum::extract::State<FileScope>,
     axum::extract::Path(port): axum::extract::Path<String>,
     axum::Json(body): axum::Json<EspWriteBinBody>,
 ) -> Reply {
-    esp_answer(
-        run(
-            &engine,
-            crate::protocol::RequestPayload::EspWriteBin {
-                port,
-                file_path: body.path,
-                address: body.address,
-                reset: body.reset,
-            },
-        )
-        .await?,
-    )
+    let mut payload = crate::protocol::RequestPayload::EspWriteBin {
+        port,
+        file_path: body.path,
+        address: body.address,
+        reset: body.reset,
+    };
+    files.hold(&mut payload)?;
+    esp_answer(run(&engine, payload).await?)
 }
 
 /// Read the flash into a new file.
 #[cfg(feature = "esp")]
 async fn esp_read_flash(
     axum::extract::State(engine): Engine,
+    axum::extract::State(files): axum::extract::State<FileScope>,
     axum::extract::Path(port): axum::extract::Path<String>,
     axum::Json(body): axum::Json<EspReadFlashBody>,
 ) -> Reply {
-    esp_answer(
-        run(
-            &engine,
-            crate::protocol::RequestPayload::EspReadFlash {
-                port,
-                file_path: body.path,
-                address: body.address,
-                length: body.length,
-                baud: body.baud,
-                reset: body.reset,
-            },
-        )
-        .await?,
-    )
+    let mut payload = crate::protocol::RequestPayload::EspReadFlash {
+        port,
+        file_path: body.path,
+        address: body.address,
+        length: body.length,
+        baud: body.baud,
+        reset: body.reset,
+    };
+    files.hold(&mut payload)?;
+    esp_answer(run(&engine, payload).await?)
 }
 
 /// The tool's output, which is the same answer for all four of these.
@@ -1303,10 +1481,34 @@ fn esp_answer(answer: crate::protocol::ResponsePayload) -> Reply {
 async fn esp_flash(
     axum::extract::State(engine): Engine,
     axum::extract::State(jobs): axum::extract::State<Jobs>,
+    axum::extract::State(files): axum::extract::State<FileScope>,
     axum::extract::Path(port): axum::extract::Path<String>,
     axum::Json(body): axum::Json<EspFlashBody>,
 ) -> axum::response::Response {
     use axum::response::IntoResponse as _;
+
+    // As the request the other transports send, so that the one rule about
+    // files covers this route too.
+    let mut payload = crate::protocol::RequestPayload::EspFlash {
+        port,
+        firmware_path: body.firmware,
+        baud: body.baud,
+        reset: body.reset,
+        layout: body.layout,
+    };
+    if let Err(refusal) = files.hold(&mut payload) {
+        return refusal;
+    }
+    let crate::protocol::RequestPayload::EspFlash {
+        port,
+        firmware_path,
+        baud,
+        reset,
+        layout,
+    } = payload
+    else {
+        return unexpected();
+    };
 
     let id = job_id();
     let job = Arc::new(Job::new());
@@ -1323,14 +1525,7 @@ async fn esp_flash(
         });
 
         let outcome = engine
-            .esp_flash_reporting(
-                port,
-                body.firmware,
-                body.baud,
-                body.reset,
-                body.layout,
-                progress,
-            )
+            .esp_flash_reporting(port, firmware_path, baud, reset, layout, progress)
             .await;
 
         // The pump ends when the call above drops its sender, so waiting for
@@ -1648,6 +1843,10 @@ fn describe(route: &str) -> &'static str {
         "GET /v1/ports/{port}/lines" => "A page of captured lines.",
         "GET /v1/ports/{port}/lines/stream" => "The capture as it grows, one event per line.",
         "DELETE /v1/ports/{port}/lines" => "Discard the buffer, optionally archiving it first.",
+        "GET /v1/ports/{port}/bytes" => {
+            "A page of the raw log: the bytes as they arrived, in hex, before they became lines."
+        }
+        "GET /v1/ports/{port}/bytes/stream" => "The raw log as it grows, one event per chunk.",
         "GET /v1/ports/{port}/search" => "Search the capture.",
         "POST /v1/ports/{port}/export" => "Write the capture to a file the daemon can reach.",
         "POST /v1/ports/{port}/write" => "Write bytes to the port, as text or as hex.",
@@ -1697,6 +1896,8 @@ fn shapes(route: &str) -> (Option<serde_json::Value>, Option<serde_json::Value>)
         "GET /v1/ports/{port}/lines" => query(schema_of::<LinesQuery>()),
         "GET /v1/ports/{port}/lines/stream" => query(schema_of::<StreamQuery>()),
         "DELETE /v1/ports/{port}/lines" => query(schema_of::<ClearQuery>()),
+        "GET /v1/ports/{port}/bytes" => query(schema_of::<BytesQuery>()),
+        "GET /v1/ports/{port}/bytes/stream" => query(schema_of::<StreamQuery>()),
         "GET /v1/ports/{port}/search" => query(schema_of::<SearchQuery>()),
         "PUT /v1/ports/{port}" => body(schema_of::<crate::protocol::PortSettings>()),
         "POST /v1/ports/{port}/export" => body(schema_of::<ExportBody>()),
@@ -1848,6 +2049,15 @@ fn success_schema(route: &str) -> serde_json::Value {
                 "lines": { "type": "array", "items": stored_line_schema() },
             }),
             &["total_lines", "next_after_id", "lines"],
+        ),
+        "GET /v1/ports/{port}/bytes" => object_schema(
+            json!({
+                "next_after_id": integer(),
+                "first_id": integer(),
+                "last_id": integer(),
+                "chunks": { "type": "array", "items": raw_chunk_schema() },
+            }),
+            &["next_after_id", "first_id", "last_id", "chunks"],
         ),
         "DELETE /v1/ports/{port}/lines" => object_schema(
             json!({
@@ -2017,6 +2227,22 @@ fn stored_line_schema() -> serde_json::Value {
     )
 }
 
+fn raw_chunk_schema() -> serde_json::Value {
+    object_schema(
+        serde_json::json!({
+            "id": { "type": "integer" },
+            "timestamp": { "type": "string" },
+            "timestamp_ns": { "type": "string" },
+            "bytes": { "type": "integer", "minimum": 0 },
+            "data": {
+                "type": "string",
+                "description": "The bytes of the chunk as hex, two digits a byte.",
+            },
+        }),
+        &["id", "timestamp", "timestamp_ns", "bytes", "data"],
+    )
+}
+
 fn problem_schema() -> serde_json::Value {
     object_schema(
         serde_json::json!({
@@ -2079,11 +2305,15 @@ struct ExportBody {
 /// `POST /v1/ports/{port}/write`
 #[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
 struct WriteBody {
-    /// What to write. A `0x` prefix is read as hex without `hex` being set.
+    /// What to write. A `0x` prefix is read as hex without `hex` being set,
+    /// unless `text` is.
     data: String,
     /// Read `data` as hex even when it carries no prefix.
     #[serde(default)]
     hex: bool,
+    /// Write `data` as the text it is, even when it starts with `0x`.
+    #[serde(default)]
+    text: bool,
 }
 
 /// `POST /v1/ports/{port}/terminal/keys`
@@ -2249,6 +2479,35 @@ struct LinesQuery {
 struct StreamQuery {
     after: Option<i64>,
     wait_ms: Option<u64>,
+}
+
+/// `GET /v1/ports/{port}/bytes`
+#[derive(Debug, serde::Deserialize, schemars::JsonSchema)]
+#[serde(deny_unknown_fields)]
+struct BytesQuery {
+    /// Chunks after this id. Take it from `next_after_id` of the last page.
+    after: Option<i64>,
+    /// Start at the newest chunks that together hold at most this many bytes.
+    tail: Option<u64>,
+    /// Only chunks that arrived after this RFC 3339 time.
+    since: Option<String>,
+    /// The most bytes to return, in whole chunks (default 65536, at most
+    /// 1048576).
+    limit: Option<u64>,
+    /// Wait up to this many milliseconds for bytes when there are none.
+    wait_ms: Option<u64>,
+}
+
+impl BytesQuery {
+    fn window(self) -> Result<crate::protocol::BytesWindow, String> {
+        Ok(crate::protocol::BytesWindow {
+            after_id: self.after,
+            tail_bytes: self.tail,
+            since_ns: parse_time(self.since.as_deref())?,
+            limit_bytes: self.limit,
+            wait_ms: self.wait_ms,
+        })
+    }
 }
 
 impl LinesQuery {
@@ -3005,6 +3264,10 @@ mod tests {
                 "GET /v1/ports/{port}/lines",
                 "GET /v1/ports/{port}/lines/stream",
             ]),
+            R::ReadBytes { .. } => Ok(&[
+                "GET /v1/ports/{port}/bytes",
+                "GET /v1/ports/{port}/bytes/stream",
+            ]),
             // The open line comes with every page that reaches the end.
             R::GetOpenLine { .. } => Err(
                 "the open line is part of the page that GET /v1/ports/{port}/lines returns at the end of the capture",
@@ -3094,11 +3357,16 @@ mod tests {
                 port: port(),
                 window: ReadWindow::default(),
             },
+            R::ReadBytes {
+                port: port(),
+                window: crate::protocol::BytesWindow::default(),
+            },
             R::GetStatus { port: port() },
             R::WriteData {
                 port: port(),
                 data: "x".into(),
                 is_hex: false,
+                literal: false,
             },
             R::SendBreak {
                 port: port(),
@@ -4546,5 +4814,110 @@ mod tests {
             "two seconds after the client hung up the daemon still holds {} engines, was {before}",
             engine.shared_handles()
         );
+    }
+
+    /// The raw log comes as hex, with what a caller needs to go on.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn the_raw_log_is_served_in_hex() {
+        let (_server, addr, _engine, _dir, storage) = listening_with_lines().await;
+        storage
+            .lock()
+            .expect("storage")
+            .insert_chunks(&[
+                (1_767_225_600_000_000_000, &[0xff, 0x00, b'\r', b'\n'][..]),
+                (1_767_225_601_000_000_000, b"OK"),
+            ])
+            .expect("insert");
+        let path = "/v1/ports/mock_rest_port/bytes";
+
+        let all = get(addr, path, None);
+        assert!(all.starts_with("HTTP/1.1 200"), "{all}");
+        assert!(all.contains(r#""data":"FF000D0A""#), "{all}");
+        assert!(all.contains(r#""data":"4F4B""#), "{all}");
+        assert!(all.contains(r#""next_after_id":2"#), "{all}");
+        assert!(all.contains(r#""first_id":1"#), "{all}");
+
+        let rest = get(addr, &format!("{path}?after=1"), None);
+        assert!(!rest.contains("FF000D0A"), "{rest}");
+        assert!(rest.contains("4F4B"), "{rest}");
+
+        let unknown = get(addr, &format!("{path}?start=1"), None);
+        assert!(unknown.starts_with("HTTP/1.1 400"), "{unknown}");
+
+        // The stream starts at what arrives next, unless told where to go on.
+        let resumed = stream_until(addr, &format!("{path}/stream"), Some(1), "event: chunk", 1);
+        assert!(resumed.contains("text/event-stream"), "{resumed}");
+        assert!(resumed.contains("id: 2"), "{resumed}");
+        assert!(!resumed.contains("FF000D0A"), "{resumed}");
+    }
+
+    /// Stopping the interface ends the streams it was serving.
+    #[tokio::test(flavor = "multi_thread")]
+    async fn a_stream_ends_when_the_interface_is_stopped() {
+        use std::io::{Read as _, Write as _};
+
+        let (mut server, addr, _engine, _dir, _storage) = listening_with_lines().await;
+        let mut stream = std::net::TcpStream::connect(addr).expect("connect");
+        write!(
+            stream,
+            "GET /v1/ports/mock_rest_port/lines/stream?after=3 HTTP/1.1\r\nHost: {addr}\r\n\r\n"
+        )
+        .expect("request");
+        stream
+            .set_read_timeout(Some(std::time::Duration::from_secs(5)))
+            .expect("timeout");
+        let mut head = [0_u8; 12];
+        stream.read_exact(&mut head).expect("the answer begins");
+        assert_eq!(&head, b"HTTP/1.1 200");
+
+        server.disable();
+
+        // The stream has no line left to send and would wait for the next
+        // one. What ends the connection is the interface having been stopped.
+        let closed = tokio::task::spawn_blocking(move || {
+            let mut rest = Vec::new();
+            stream.read_to_end(&mut rest).is_ok()
+        })
+        .await
+        .expect("join");
+        assert!(
+            closed,
+            "five seconds after the stop the stream was still open"
+        );
+    }
+
+    /// On loopback a path means what it says; beyond it a file is a name.
+    #[test]
+    fn a_network_listener_holds_files_to_one_directory() {
+        use crate::protocol::RequestPayload;
+        let data = tempfile::tempdir().expect("temp dir");
+        let export = |path: &str| RequestPayload::Export {
+            port: "p".into(),
+            output_path: path.into(),
+            file_format: None,
+            start_line: None,
+            end_line: None,
+        };
+
+        let local = FileScope::of("127.0.0.1".parse().expect("ip"), data.path());
+        let mut payload = export("/tmp/anywhere.txt");
+        local.hold(&mut payload).expect("loopback is not held");
+        assert_eq!(payload, export("/tmp/anywhere.txt"));
+
+        let network = FileScope::of("0.0.0.0".parse().expect("ip"), data.path());
+        let refusal = network
+            .hold(&mut export("/etc/cron.d/x"))
+            .expect_err("an absolute path is refused");
+        assert_eq!(refusal.status(), axum::http::StatusCode::FORBIDDEN);
+        assert!(network.hold(&mut export("../x")).is_err());
+
+        let mut named = export("capture.txt");
+        network.hold(&mut named).expect("a plain name is taken");
+        let files = data.path().join(crate::confine::FILES_DIR);
+        assert_eq!(
+            named,
+            export(&files.join("capture.txt").display().to_string())
+        );
+        assert!(files.is_dir(), "the directory is there to be written to");
     }
 }

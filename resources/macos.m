@@ -533,6 +533,64 @@ void devserial_free_clipboard_text(const char *ptr) {
     }
 }
 
+// Frees what `devserial_choose_path` returned. NULL is fine.
+void devserial_free_path(char *ptr) {
+    if (ptr) {
+        free(ptr);
+    }
+}
+
+// Shows a modal open, directory or save panel and returns the chosen path as
+// a malloc'd UTF-8 string, or NULL when the user cancelled or the call cannot
+// be served. The caller releases the string with `devserial_free_path`.
+//
+// kind: 0 = open one file, 1 = choose one directory, 2 = save.
+//
+// In the App Sandbox the panel runs out of process, and the access it grants
+// to the chosen item belongs to this process. AppKit panels belong on the main
+// thread, so any other thread gets NULL instead of a crash.
+char *devserial_choose_path(int kind, const char *title, const char *suggested_name) {
+    if (![NSThread isMainThread] || kind < 0 || kind > 2) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSSavePanel *panel = nil;
+        if (kind == 2) {
+            panel = [NSSavePanel savePanel];
+        } else {
+            NSOpenPanel *open = [NSOpenPanel openPanel];
+            [open setAllowsMultipleSelection:NO];
+            if (kind == 1) {
+                [open setCanChooseFiles:NO];
+                [open setCanChooseDirectories:YES];
+                [open setCanCreateDirectories:YES];
+            } else {
+                [open setCanChooseFiles:YES];
+                [open setCanChooseDirectories:NO];
+            }
+            panel = open;
+        }
+        if (title && title[0] != '\0') {
+            NSString *message = [NSString stringWithUTF8String:title];
+            if (message) {
+                [panel setMessage:message];
+            }
+        }
+        if (kind == 2 && suggested_name && suggested_name[0] != '\0') {
+            NSString *name = [NSString stringWithUTF8String:suggested_name];
+            if (name) {
+                [panel setNameFieldStringValue:name];
+            }
+        }
+        if ([panel runModal] != NSModalResponseOK) {
+            return NULL;
+        }
+        // fileSystemRepresentation is NULL for a URL that is not a file URL.
+        const char *path = [[panel URL] fileSystemRepresentation];
+        return path ? strdup(path) : NULL;
+    }
+}
+
 void devserial_init_macos_app(const char *version_cstr, const uint8_t *icon_png_data, size_t icon_png_len) {
     @autoreleasepool {
         if (version_cstr && strlen(version_cstr) > 0) {

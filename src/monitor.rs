@@ -617,6 +617,55 @@ fn port_action_of(event: &MonitorEvent) -> Option<crate::standalone::PortAction>
     }
 }
 
+/// Carry out one transfer, through the container when there is a sandbox.
+///
+/// The daemon reads and writes the file, and in the App Sandbox it is a
+/// child of the app with no part in what a panel granted this process. So
+/// there a file to send is copied into the container first, and received
+/// files land in the container and are moved to the folder that was picked.
+/// `staging` is the place for that, and `None` outside the sandbox, where
+/// the path goes to the daemon as it is.
+fn run_transfer(
+    transfer: &crate::standalone::TransferFn,
+    send: bool,
+    path: &str,
+    protocol: crate::modem::FileTransferProtocol,
+    staging: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let Some(root) = staging else {
+        return transfer(send, path, protocol);
+    };
+    // What a crash left behind, if anything.
+    crate::staging::sweep_stale(root, crate::staging::STALE_AFTER);
+    let denied = |error: std::io::Error, what: &str| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            format!("Choose the {what} with Browse… so that devserial may use it.")
+        } else {
+            error.to_string()
+        }
+    };
+    if send {
+        let staged = crate::staging::stage_input(root, std::path::Path::new(path))
+            .map_err(|e| denied(e, "file"))?;
+        transfer(true, &staged.path().display().to_string(), protocol)
+    } else {
+        if matches!(path, "" | ".") {
+            return Err("Choose the folder to receive into with Browse….".to_string());
+        }
+        let staged = crate::staging::stage_output_dir(root).map_err(|e| e.to_string())?;
+        transfer(false, &staged.path().display().to_string(), protocol)?;
+        let delivered = staged
+            .deliver_all(std::path::Path::new(path))
+            .map_err(|e| denied(e, "folder"))?;
+        let names: Vec<String> = delivered
+            .iter()
+            .filter_map(|file| file.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        Ok(format!("{} in {path}", names.join(", ")))
+    }
+}
+
 /// Reduce a tool's output to the one line that says what went wrong.
 ///
 /// The **last** line, not the first. espflash opens with timestamped notes and
@@ -805,6 +854,56 @@ pub fn update_macos_edit_state(state: EditState) {
 /// Clipboard text from the platform, if it offers native access.
 fn get_clipboard_text() -> Option<String> {
     platform::clipboard_text()
+}
+
+/// Shown where a typed path cannot be read in the App Sandbox.
+///
+/// Only the item the user picked in a panel is open to the sandboxed app, so
+/// a path that was typed fails with a permission error and the way out is the
+/// panel.
+#[cfg(feature = "esp")]
+const SANDBOX_READ_HINT: &str = "Choose the file with Browse… so that devserial may read it.";
+
+/// Shown where a typed destination cannot be written in the App Sandbox.
+const SANDBOX_WRITE_HINT: &str =
+    "Choose the destination with Browse… so that devserial may write it.";
+
+/// Whether the App Sandbox keeps this process from reading `path`.
+///
+/// Opening is the test, not a `stat`: the sandbox lets a process look at the
+/// metadata of many paths it may not read. Outside the sandbox a permission
+/// error is an ordinary one, so the answer is always no there.
+#[cfg(feature = "esp")]
+fn sandbox_denies_read(path: &str) -> bool {
+    crate::paths::in_app_sandbox()
+        && !path.trim().is_empty()
+        && matches!(
+            std::fs::File::open(path.trim()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        )
+}
+
+/// A "Browse…" button for a path field, where the platform has a panel.
+///
+/// Returns the path the user chose. The panel is modal and blocks the frame
+/// until it closes, which is what a native panel does; egui is told to draw
+/// again afterwards because the pointer state it holds is from before.
+fn browse_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    kind: platform::PathChoice,
+    title: &str,
+    suggested_name: &str,
+) -> Option<String> {
+    if !platform::has_path_dialog() {
+        return None;
+    }
+    if !ui.button(label).on_hover_text(title).clicked() {
+        return None;
+    }
+    let chosen = platform::choose_path(kind, title, suggested_name)?;
+    ui.ctx().request_repaint();
+    Some(chosen.to_string_lossy().into_owned())
 }
 
 /// Context menu shared by every text field in the GUI.
@@ -1445,6 +1544,10 @@ fn is_active(active_ports: &[String], port: &str) -> bool {
 /// previously carried two copies of this list.
 /// Content width of the connection form, shared by both places that draw it.
 const FORM_WIDTH: f32 = 344.0;
+
+/// Room a "Browse…" button takes beside a path field, spacing included, which
+/// the field gives up so the dialog keeps its width.
+const BROWSE_WIDTH: f32 = 80.0;
 
 /// How much larger the connection form is drawn on a touch screen.
 ///
@@ -2618,6 +2721,14 @@ pub struct PortMonitorState {
     /// as the window holds the port itself. Every one of them therefore did
     /// nothing at all in `devserial gui`.
     pub action: Option<crate::standalone::DirectActionFn>,
+    /// Sends or receives a file through the session.
+    ///
+    /// The dialog had no way to the daemon at all: its two buttons went
+    /// through `send_event`, which refuses in a window that holds a session,
+    /// so in `devserial gui` they only ever showed "no action path".
+    pub transfer: Option<crate::standalone::TransferFn>,
+    /// The answer of a transfer that is under way.
+    transfer_running: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     show_transfer_dialog: bool,
     transfer_path: String,
     transfer_proto: crate::modem::FileTransferProtocol,
@@ -2815,6 +2926,8 @@ impl PortMonitorState {
             writer,
             reconfigure,
             action,
+            transfer: None,
+            transfer_running: None,
             show_transfer_dialog: false,
             transfer_path: String::new(),
             transfer_proto: crate::modem::FileTransferProtocol::Zmodem,
@@ -2917,6 +3030,17 @@ impl PortMonitorState {
         };
         if let Some(remote) = &self.remote {
             self.flash.outcome = Some((crate::standalone::remote_flash_refusal(remote), true));
+            return;
+        }
+
+        // A typed path outside the container cannot be read in the sandbox.
+        // Say so before espflash does with an error that names nothing.
+        if !erase
+            && std::iter::once(self.flash.path.as_str())
+                .chain([0, 1].map(|i| self.flash.layout[i].as_str()))
+                .any(sandbox_denies_read)
+        {
+            self.flash.outcome = Some((SANDBOX_READ_HINT.to_string(), true));
             return;
         }
 
@@ -3061,13 +3185,29 @@ impl PortMonitorState {
 
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.label(egui::RichText::new("Firmware image:").strong());
-                    let path_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.flash.path)
-                            .desired_width(FORM_WIDTH + 100.0)
-                            .hint_text("/path/to/firmware.elf"),
-                    );
-                    path_resp.context_menu(|ui| {
-                        text_edit_context_menu(ui, &mut self.flash.path);
+                    ui.horizontal(|ui| {
+                        let browse = if platform::has_path_dialog() {
+                            BROWSE_WIDTH
+                        } else {
+                            0.0
+                        };
+                        let path_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.flash.path)
+                                .desired_width(FORM_WIDTH + 100.0 - browse)
+                                .hint_text("/path/to/firmware.elf"),
+                        );
+                        path_resp.context_menu(|ui| {
+                            text_edit_context_menu(ui, &mut self.flash.path);
+                        });
+                        if let Some(chosen) = browse_button(
+                            ui,
+                            "Browse…",
+                            platform::PathChoice::OpenFile,
+                            "Choose the firmware image",
+                            "",
+                        ) {
+                            self.flash.path = chosen;
+                        }
                     });
 
                     ui.add_space(10.0);
@@ -3089,19 +3229,39 @@ impl PortMonitorState {
                     ui.label(
                         egui::RichText::new("Layout (empty keeps espflash's choice):").strong(),
                     );
-                    for ((label, hint), value) in crate::protocol::EspFlashLayout::FORM
+                    for (index, ((label, hint), value)) in crate::protocol::EspFlashLayout::FORM
                         .iter()
                         .zip(self.flash.layout.iter_mut())
+                        .enumerate()
                     {
+                        // The first two lines are paths to files, the rest
+                        // are values.
+                        let is_file = index < 2;
                         ui.horizontal(|ui| {
                             ui.label(format!("{label}:"));
+                            let browse = if is_file && platform::has_path_dialog() {
+                                BROWSE_WIDTH
+                            } else {
+                                0.0
+                            };
                             let response = ui.add(
                                 egui::TextEdit::singleline(&mut *value)
-                                    .desired_width(FORM_WIDTH)
+                                    .desired_width(FORM_WIDTH - browse)
                                     .font(egui::TextStyle::Monospace)
                                     .hint_text(*hint),
                             );
                             response.context_menu(|ui| text_edit_context_menu(ui, value));
+                            if is_file
+                                && let Some(chosen) = browse_button(
+                                    ui,
+                                    "Browse…",
+                                    platform::PathChoice::OpenFile,
+                                    &format!("Choose the {}", label.to_lowercase()),
+                                    "",
+                                )
+                            {
+                                *value = chosen;
+                            }
                         });
                     }
 
@@ -3428,6 +3588,10 @@ impl PortMonitorState {
             self.render_settings_dialog(ui.ctx());
         }
 
+        // Every frame, not only while the dialog is open: a transfer goes on
+        // when the dialog is closed, and its answer belongs to the next time
+        // it is opened.
+        self.poll_transfer(&ctx);
         if self.show_transfer_dialog {
             self.render_transfer_dialog(ui.ctx());
         }
@@ -4755,6 +4919,31 @@ impl PortMonitorState {
                     });
                 });
 
+                // Send reads a file and receive writes into a folder, so each
+                // has its own panel and both fill the one field.
+                if platform::has_path_dialog() {
+                    ui.horizontal(|ui| {
+                        if let Some(chosen) = browse_button(
+                            ui,
+                            "Browse file…",
+                            platform::PathChoice::OpenFile,
+                            "Choose the file to send",
+                            "",
+                        ) {
+                            self.transfer_path = chosen;
+                        }
+                        if let Some(chosen) = browse_button(
+                            ui,
+                            "Browse folder…",
+                            platform::PathChoice::Directory,
+                            "Choose the folder to receive into",
+                            "",
+                        ) {
+                            self.transfer_path = chosen;
+                        }
+                    });
+                }
+
                 if let Some(status) = &self.transfer_status {
                     ui.add_space(4.0);
                     ui.colored_label(egui::Color32::from_rgb(100, 200, 255), status);
@@ -4764,9 +4953,11 @@ impl PortMonitorState {
                 ui.separator();
                 ui.add_space(8.0);
 
+                // One transfer at a time: the port is taken while it runs.
+                let idle = self.transfer_running.is_none();
                 ui.horizontal(|ui| {
                     if ui
-                        .button("Receive File")
+                        .add_enabled(idle, egui::Button::new("Receive File"))
                         .on_hover_text("Receive file into directory")
                         .clicked()
                     {
@@ -4779,12 +4970,7 @@ impl PortMonitorState {
                             "Waiting to receive via {:?} into '{dir}'...",
                             self.transfer_proto
                         ));
-                        if let Err(e) = self.send_event(&MonitorEvent::ReceiveFile {
-                            dir,
-                            protocol: self.transfer_proto,
-                        }) {
-                            self.transfer_status = Some(format!("Transfer failed: {e}"));
-                        }
+                        self.start_transfer(false, dir);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4797,7 +4983,7 @@ impl PortMonitorState {
                         .fill(egui::Color32::from_rgb(0, 122, 255));
 
                         if ui
-                            .add(send_btn)
+                            .add_enabled(idle, send_btn)
                             .on_hover_text("Transmit file via selected protocol")
                             .clicked()
                         {
@@ -4810,12 +4996,7 @@ impl PortMonitorState {
                                     "Initiating {:?} send for '{}'...",
                                     self.transfer_proto, path
                                 ));
-                                if let Err(e) = self.send_event(&MonitorEvent::SendFile {
-                                    path,
-                                    protocol: self.transfer_proto,
-                                }) {
-                                    self.transfer_status = Some(format!("Transfer failed: {e}"));
-                                }
+                                self.start_transfer(true, path);
                             }
                         }
 
@@ -5467,15 +5648,38 @@ impl PortMonitorState {
                 // Destination path
                 ui.label(egui::RichText::new("Destination File Path:").strong());
                 ui.horizontal(|ui| {
+                    let browse = if platform::has_path_dialog() {
+                        BROWSE_WIDTH
+                    } else {
+                        0.0
+                    };
                     let ep_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.export_path)
-                            .desired_width(300.0)
+                            .desired_width(300.0 - browse)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("devserial_export.txt"),
                     );
                     ep_resp.context_menu(|ui| {
                         text_edit_context_menu(ui, &mut self.export_path);
                     });
+                    // The panel proposes the current name with the extension
+                    // of the chosen format. What the user then types in the
+                    // panel is kept as it is.
+                    let suggested = std::path::Path::new(&self.export_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map_or_else(String::new, |n| {
+                            export::with_format_extension(n, self.export_format)
+                        });
+                    if let Some(chosen) = browse_button(
+                        ui,
+                        "Browse…",
+                        platform::PathChoice::Save,
+                        "Choose where to save the export",
+                        &suggested,
+                    ) {
+                        self.export_path = chosen;
+                    }
                     if ui.button("Default").clicked() {
                         let sanitized_port = crate::paths::sanitize_port_name(&self.port_name);
                         let ext = match self.export_format {
@@ -5629,7 +5833,14 @@ impl PortMonitorState {
                         ));
                     }
                     Err(e) => {
-                        self.export_status = Some((format!("Export failed: {e}"), true));
+                        let hint = if crate::paths::in_app_sandbox()
+                            && e.kind() == std::io::ErrorKind::PermissionDenied
+                        {
+                            SANDBOX_WRITE_HINT.to_string()
+                        } else {
+                            format!("Export failed: {e}")
+                        };
+                        self.export_status = Some((hint, true));
                     }
                 }
             }
@@ -7295,6 +7506,63 @@ impl PortMonitorState {
         }
     }
 
+    /// Start a transfer without holding up the window for it.
+    fn start_transfer(&mut self, send: bool, path: String) {
+        let protocol = self.transfer_proto;
+        let Some(transfer) = self.transfer.clone() else {
+            // A window another program opened reports the wish to it.
+            let event = if send {
+                MonitorEvent::SendFile { path, protocol }
+            } else {
+                MonitorEvent::ReceiveFile {
+                    dir: path,
+                    protocol,
+                }
+            };
+            if let Err(e) = self.send_event(&event) {
+                self.transfer_status = Some(format!("Transfer failed: {e}"));
+            }
+            return;
+        };
+        // A daemon on another machine reads the path there, where neither
+        // the sandbox nor the container of this one means anything.
+        let staging = (crate::paths::in_app_sandbox() && self.remote.is_none())
+            .then(crate::staging::staging_root);
+        let (answer, running) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = answer.send(run_transfer(
+                &transfer,
+                send,
+                &path,
+                protocol,
+                staging.as_deref(),
+            ));
+        });
+        self.transfer_running = Some(running);
+    }
+
+    /// Take the answer of a running transfer once it is there.
+    fn poll_transfer(&mut self, ctx: &egui::Context) {
+        let Some(running) = &self.transfer_running else {
+            return;
+        };
+        let outcome = match running.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the transfer ended without an answer".to_string())
+            }
+        };
+        self.transfer_running = None;
+        self.transfer_status = Some(match outcome {
+            Ok(summary) => format!("Transfer finished: {summary}"),
+            Err(e) => format!("Transfer failed: {e}"),
+        });
+    }
+
     /// The lines are no longer known to be what this window set: a macro ran,
     /// or the port was opened again, which sets them as the system does.
     const fn forget_signal_lines(&mut self) {
@@ -7756,6 +8024,15 @@ mod flash_tests {
         let (path, baud) = check_flash_request("", "", true).expect("erase needs no image");
         assert!(path.is_empty(), "{path:?}");
         assert_eq!(baud, None);
+    }
+
+    #[test]
+    fn outside_the_sandbox_a_denied_read_is_not_blamed_on_the_sandbox() {
+        // The tests do not run in the App Sandbox, so even a path that cannot
+        // be opened must not get the hint to use Browse….
+        assert!(!crate::paths::in_app_sandbox());
+        assert!(!sandbox_denies_read("/nonexistent/firmware.bin"));
+        assert!(!sandbox_denies_read("  "));
     }
 
     #[test]
