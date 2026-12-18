@@ -112,6 +112,26 @@ chmod 0755 "$app/Contents/MacOS/devserial"
 cp "$icon" "$app/Contents/Resources/icon.icns"
 chmod 0644 "$app/Contents/Resources/icon.icns"
 
+# The licence, the notices of the bundled third-party software and the full
+# licence texts they refer to travel with the app, as in the archives.
+for notice in LICENSE THIRD-PARTY-NOTICES.md; do
+  [[ -f "$repo_root/$notice" ]] || die "$notice is missing"
+  cp "$repo_root/$notice" "$app/Contents/Resources/$notice"
+  chmod 0644 "$app/Contents/Resources/$notice"
+done
+[[ -d "$repo_root/licenses" ]] || die 'the licenses directory is missing'
+# The licence texts of the Rust crates are generated, not committed (see
+# about.toml). Without them the bundle would ship binaries that need them and
+# carry none.
+[[ -f "$repo_root/licenses/THIRD-PARTY-LICENSES.txt" ]] \
+  || die 'licenses/THIRD-PARTY-LICENSES.txt is missing, generate it with: cargo about generate --locked --fail --no-default-features --features full --output-file licenses/THIRD-PARTY-LICENSES.txt about.hbs'
+mkdir -p "$app/Contents/Resources/licenses"
+for text in "$repo_root"/licenses/*.txt; do
+  [[ -f "$text" ]] || die 'the licenses directory holds no texts'
+  cp "$text" "$app/Contents/Resources/licenses/"
+  chmod 0644 "$app/Contents/Resources/licenses/$(basename -- "$text")"
+done
+
 # The only keys in which the variants differ.
 if [[ "$variant" == direct ]]; then
   variant_keys='	<key>SUFeedURL</key>

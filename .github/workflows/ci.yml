@@ -24,6 +24,8 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # No dtolnay/rust-toolchain: the version lives in rust-toolchain.toml and
       # rustup installs it from there. Two sources would be one too many.
       - run: rustup show
@@ -52,10 +54,26 @@ jobs:
 
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
-          tool: cargo-deny
+          # cargo-about is pinned to the version about.toml was written and
+          # tested with, as in release.yml.
+          tool: cargo-deny,cargo-about@0.9.3
       # Advisories, licences, duplicate versions and unknown registries.
       # Replaces a plain cargo-audit run, which checked none of the last three.
       - run: cargo deny check
+      # The iOS library has a lock file of its own, which the check above
+      # does not read.
+      - run: cargo deny --manifest-path ios/rust/Cargo.toml check
+      # The licence texts that every release ships. --fail turns a dependency
+      # with a licence that about.toml does not accept, or whose text cannot be
+      # found, into a failure of the pull request that adds it, not of the
+      # release. Both runs mirror release.yml; the output is thrown away.
+      - name: Licence texts can be generated
+        run: |
+          set -euo pipefail
+          cargo about generate --locked --fail --no-default-features --features full \
+            --output-file "$RUNNER_TEMP/licenses-desktop.txt" about.hbs
+          cargo about generate --locked --fail --manifest-path ios/rust/Cargo.toml \
+            --output-file "$RUNNER_TEMP/licenses-ios.txt" about.hbs
 
   # Every published binary is built from one of these feature sets, on one of
   # these platforms. Linting and testing only the default set on Linux left the
@@ -74,12 +92,16 @@ jobs:
           - { os: ubuntu-latest, name: default, features: "" }
           - { os: ubuntu-latest, name: no-default-features, features: "--no-default-features" }
           - { os: ubuntu-latest, name: esp-tui, features: "--no-default-features --features esp,tui" }
+          - { os: ubuntu-latest, name: full, features: "--no-default-features --features full" }
+          - { os: ubuntu-latest, name: tui, features: "--no-default-features --features tui" }
           - { os: macos-latest, name: all-features, features: "--all-features" }
           - { os: macos-latest, name: default, features: "" }
           - { os: windows-latest, name: all-features, features: "--all-features" }
           - { os: windows-latest, name: default, features: "" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
@@ -91,8 +113,8 @@ jobs:
           sudo apt-get update
           sudo apt-get install -y libxcb-render0-dev libxcb-shape0-dev libxcb-xfixes0-dev libxkbcommon-dev
 
-      # cargo-llvm-cov only on the cell that measures coverage, so the other
-      # seven do not pay for a tool they never call.
+      # cargo-llvm-cov only on the cell that measures coverage, so the others
+      # do not pay for a tool they never call.
       - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
         with:
           tool: cargo-nextest${{ matrix.coverage && ',cargo-llvm-cov' || '' }}
@@ -132,6 +154,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: Check the title, the body and every commit
         # The title and body reach the script only through env, never by
         # interpolation into the script text: otherwise the pull request title
@@ -190,6 +213,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       # The pre-push hook only scans the commits being pushed. The full history
       # scan belongs here, otherwise that reasoning is hollow.
       - uses: gitleaks/gitleaks-action@e0c47f4f8be36e29cdc102c57e68cb5cbf0e8d1e # v3.0.0

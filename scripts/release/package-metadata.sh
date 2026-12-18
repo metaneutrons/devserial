@@ -261,7 +261,8 @@ url='${HOMEPAGE}'
 license=('${LICENSE_ID}')
 # Loaded at run time by the GUI. Confirm with namcap after a real build.
 depends=('gcc-libs' 'glibc' 'libxkbcommon' 'libx11' 'wayland' 'libgl')
-makedepends=('cargo' 'git' 'libxcb')
+# cargo-about writes THIRD-PARTY-LICENSES.txt, which the git tag does not carry.
+makedepends=('cargo' 'cargo-about' 'git' 'libxcb')
 conflicts=('${PACKAGE}-bin')
 # makepkg.conf ships OPTIONS=(... lto) and LTOFLAGS="-flto=auto", and cc-rs
 # picks CFLAGS up from the environment. The bundled sqlite3 then compiles to
@@ -285,14 +286,21 @@ sha256sums=('SKIP')
 prepare() {
   cd "\$pkgname"
   export RUSTUP_TOOLCHAIN=stable
-  cargo fetch --locked --target "\$(rustc -vV | sed -n 's/host: //p')"
+  # Every platform, not only this host: cargo-about reads the licence files of
+  # the crates of all released platforms, and --frozen below cannot fetch them.
+  cargo fetch --locked
 }
 
 build() {
   cd "\$pkgname"
   export RUSTUP_TOOLCHAIN=stable
   export CARGO_TARGET_DIR=target
-  cargo build --frozen --release --all-features
+  # The feature set of the release builds, without the testutil feature.
+  cargo build --frozen --release --no-default-features --features full
+  # The licence texts of the linked crates. The file is generated, not
+  # committed, and --frozen reads the sources that prepare() fetched.
+  cargo about generate --frozen --fail --no-default-features --features full \\
+    --output-file licenses/THIRD-PARTY-LICENSES.txt about.hbs
 }
 
 check() {

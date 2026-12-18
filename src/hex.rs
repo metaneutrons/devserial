@@ -35,12 +35,44 @@ pub fn decode(input: &str) -> Result<Vec<u8>, HexError> {
         .enumerate()
         .map(|(index, pair)| {
             let text: String = pair.iter().collect();
-            u8::from_str_radix(&text, 16).map_err(|_| HexError::InvalidDigit {
-                digit: text,
+            // `from_str_radix` accepts a leading `+`, so "+1" would decode as
+            // 0x01. Both characters have to be hex digits themselves.
+            let invalid = || HexError::InvalidDigit {
+                digit: text.clone(),
                 position: index * 2,
-            })
+            };
+            if !pair.iter().all(char::is_ascii_hexdigit) {
+                return Err(invalid());
+            }
+            u8::from_str_radix(&text, 16).map_err(|_| invalid())
         })
         .collect()
+}
+
+pub mod serde_bytes {
+    //! Bytes as a hex string in JSON.
+    //!
+    //! The requests travel as JSON, which has no type for bytes. Hex doubles
+    //! the size but needs nothing to read: every language and every shell can
+    //! turn it back, and it is the form `write` already takes.
+
+    use serde::{Deserialize, Deserializer, Serializer};
+
+    /// # Errors
+    /// Never fails by itself; the error is the serializer's.
+    pub fn serialize<S: Serializer>(bytes: &[u8], serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.serialize_str(&super::encode(bytes))
+    }
+
+    /// # Errors
+    /// Returns an error when the string is not hex.
+    pub fn deserialize<'de, D: Deserializer<'de>>(deserializer: D) -> Result<Vec<u8>, D::Error> {
+        let text = String::deserialize(deserializer)?;
+        if text.is_empty() {
+            return Ok(Vec::new());
+        }
+        super::decode(&text).map_err(serde::de::Error::custom)
+    }
 }
 
 /// Whether a payload string is meant to be interpreted as hex.
@@ -57,6 +89,43 @@ pub fn encode(bytes: &[u8]) -> String {
         let _ = write!(out, "{b:02X}");
         out
     })
+}
+
+/// Rows of sixteen bytes as `hexdump -C` prints them: the offset, the bytes
+/// in hex, and the printable ones as text. `offset` is where `bytes` starts
+/// in whatever they are a part of.
+#[must_use]
+pub fn format_rows(bytes: &[u8], offset: u64) -> Vec<String> {
+    use std::fmt::Write as _;
+
+    bytes
+        .chunks(16)
+        .zip((offset..).step_by(16))
+        .map(|(row, at)| {
+            let mut line = format!("{at:08x} ");
+            for index in 0..16 {
+                if index == 8 {
+                    line.push(' ');
+                }
+                match row.get(index) {
+                    Some(byte) => {
+                        let _ = write!(line, " {byte:02x}");
+                    }
+                    None => line.push_str("   "),
+                }
+            }
+            line.push_str("  |");
+            line.extend(row.iter().map(|byte| {
+                if byte.is_ascii_graphic() || *byte == b' ' {
+                    char::from(*byte)
+                } else {
+                    '.'
+                }
+            }));
+            line.push('|');
+            line
+        })
+        .collect()
 }
 
 /// Encode bytes as a readable dump, grouped in blocks of 16 bytes.
@@ -84,6 +153,14 @@ mod tests {
         assert_eq!(decode("414243").unwrap(), b"ABC");
         assert_eq!(decode("0x0D0A").unwrap(), vec![0x0D, 0x0A]);
         assert_eq!(decode("0X0d0a").unwrap(), vec![0x0D, 0x0A]);
+    }
+
+    #[test]
+    fn rejects_a_sign_in_place_of_a_hex_digit() {
+        assert!(decode("+1").is_err());
+        assert!(decode("0x+1").is_err());
+        assert!(decode("4+").is_err());
+        assert!(decode("-1").is_err());
     }
 
     #[test]

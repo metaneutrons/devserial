@@ -54,6 +54,22 @@ struct MonitorState {
 }
 
 impl DevSerialServer {
+    /// A path as the daemon has to receive it.
+    ///
+    /// The client gives a path relative to where it started this server, and
+    /// the daemon resolved it against its own directory, which is wherever
+    /// it happened to be started: an export landed somewhere else and a file
+    /// to flash was not found, or a stale one of the same name was. So it
+    /// goes over absolute, as from the CLI. A daemon on another machine gets
+    /// the path as given, because there it names a file of that machine.
+    fn local_path(&self, path: String) -> String {
+        if self.engine.on_another_machine() {
+            return path;
+        }
+        crate::paths::absolute_keeping_parents(&path)
+            .map_or(path, |p| p.to_string_lossy().into_owned())
+    }
+
     /// Create a server over an existing engine.
     #[must_use]
     pub fn new(engine: CommandEngine) -> Self {
@@ -278,6 +294,58 @@ pub struct ReadBufferParams {
     pub since_time: Option<String>,
 }
 
+/// How `serial_read_bytes` writes the bytes.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, JsonSchema)]
+#[serde(rename_all = "lowercase")]
+pub enum BytesFormat {
+    /// Offset, hex and text, sixteen bytes a row.
+    #[default]
+    Dump,
+    /// Hex without separators, one line per chunk.
+    Hex,
+}
+
+/// Parameters for `serial_read_bytes`.
+#[derive(Debug, Deserialize, JsonSchema)]
+#[schemars(
+    description = "Read the bytes a port received, exactly as they arrived. Use it for binary protocols and for anything a line cannot show: a line has lost its line ending and every byte that was not UTF-8."
+)]
+pub struct ReadBytesParams {
+    /// Serial port name.
+    #[schemars(description = "Serial port name (e.g. /dev/ttyUSB0)")]
+    pub port_name: String,
+    /// Read chunks after this id (exclusive).
+    #[schemars(
+        description = "Read chunks after this chunk id (exclusive). Pass the `next after_chunk` value from the previous response to get only new bytes."
+    )]
+    pub after_chunk: Option<i64>,
+    /// Start at the newest chunks holding at most this many bytes.
+    #[schemars(
+        description = "Start at the newest chunks that together hold at most this many bytes. Ignored when after_chunk is given. Without either, the read starts at the oldest bytes held."
+    )]
+    pub tail_bytes: Option<u64>,
+    /// The most bytes to return.
+    #[schemars(
+        description = "Max bytes to return, in whole chunks (default: 65536, max: 1048576)"
+    )]
+    pub max_bytes: Option<u64>,
+    /// Wait up to this many milliseconds for bytes.
+    #[schemars(
+        description = "Wait up to N ms for bytes when there are none at the requested position (0 = return immediately, default)."
+    )]
+    pub wait_ms: Option<u64>,
+    /// Only return chunks newer than this RFC 3339 timestamp.
+    #[schemars(
+        description = "Only return bytes that arrived after this timestamp (RFC 3339, e.g. 2026-05-10T23:00:00Z)."
+    )]
+    pub since_time: Option<String>,
+    /// How the bytes are written.
+    #[schemars(
+        description = "dump (default): offset, hex and printable text, 16 bytes a row. hex: plain hex, one line per chunk, each line starting with the chunk id and its time."
+    )]
+    pub format: Option<BytesFormat>,
+}
+
 /// Parameters for a tool that only needs a port name.
 #[derive(Debug, Deserialize, JsonSchema)]
 #[schemars(description = "Operate on a single serial port")]
@@ -376,10 +444,14 @@ pub struct SetControlLinesParams {
     #[schemars(description = "Serial port name")]
     pub port_name: String,
     /// DTR line state.
-    #[schemars(description = "Set DTR line (true=high, false=low)")]
+    #[schemars(
+        description = "Set DTR state (true = asserted, false = released; modem lines are active-low)"
+    )]
     pub dtr: Option<bool>,
     /// RTS line state.
-    #[schemars(description = "Set RTS line (true=high, false=low)")]
+    #[schemars(
+        description = "Set RTS state (true = asserted, false = released; modem lines are active-low)"
+    )]
     pub rts: Option<bool>,
 }
 
@@ -451,6 +523,11 @@ pub struct WritePortParams {
         description = "Data to write. UTF-8 text, or hex bytes prefixed with '0x' (e.g. '0x0D0A')"
     )]
     pub data: String,
+    /// Send the data as text even when it starts with `0x`.
+    #[schemars(
+        description = "Send data as the text it is, even when it starts with '0x' (default false: such data is decoded as hex)."
+    )]
+    pub text: Option<bool>,
 }
 
 /// Parameters for `serial_term_screen`.
@@ -663,6 +740,38 @@ impl DevSerialServer {
         ))
     }
 
+    /// Read the bytes a port received.
+    #[tool(
+        description = "Read the bytes a port received, exactly as they arrived, as a hex dump or plain hex. For binary protocols, and to see line endings, control bytes and bytes that are not UTF-8, which serial_read cannot show. Returns a header with the id to pass as after_chunk next time. The daemon keeps a limited amount of raw bytes per port (16 MiB by default, the newest); the header says which chunks are still held.",
+        annotations(read_only_hint = true)
+    )]
+    async fn serial_read_bytes(
+        &self,
+        Parameters(params): Parameters<ReadBytesParams>,
+    ) -> Result<String, ToolExecutionError> {
+        let window = crate::protocol::BytesWindow {
+            after_id: params.after_chunk,
+            tail_bytes: params.tail_bytes,
+            since_ns: parse_time(params.since_time.as_deref())?,
+            limit_bytes: params.max_bytes,
+            wait_ms: params.wait_ms,
+        };
+        let response = self
+            .run(RequestPayload::ReadBytes {
+                port: params.port_name,
+                window,
+            })
+            .await?;
+        let ResponsePayload::Bytes(page) = response else {
+            return Err(unexpected().into());
+        };
+        Ok(render_bytes(
+            &page,
+            params.after_chunk,
+            params.format.unwrap_or_default(),
+        ))
+    }
+
     /// Port status: connection state and buffer statistics.
     #[tool(
         description = "Get serial port status: connection state, total lines, bytes, last activity and database size.",
@@ -755,7 +864,7 @@ impl DevSerialServer {
         let response = self
             .run(RequestPayload::Export {
                 port: params.port_name,
-                output_path: params.output_path,
+                output_path: self.local_path(params.output_path),
                 file_format: params.file_format,
                 start_line: params.start_line,
                 end_line: params.end_line,
@@ -910,7 +1019,7 @@ impl DevSerialServer {
 
     /// Write data to a serial port.
     #[tool(
-        description = "Write data to a serial port. Accepts UTF-8 text or hex-encoded bytes prefixed with 0x.",
+        description = "Write data to a serial port. Accepts UTF-8 text or hex-encoded bytes prefixed with 0x. Set text=true to send text that itself starts with 0x.",
         annotations(
             read_only_hint = false,
             destructive_hint = true,
@@ -927,6 +1036,7 @@ impl DevSerialServer {
                 port: params.port_name,
                 data: params.data,
                 is_hex: false,
+                literal: params.text.unwrap_or(false),
             })
             .await?;
         let ResponsePayload::WriteSuccess { bytes_written } = response else {
@@ -1169,7 +1279,7 @@ impl DevSerialServer {
         let response = self
             .run(RequestPayload::SendFile {
                 port: params.port_name,
-                file_path: params.file_path,
+                file_path: self.local_path(params.file_path),
                 protocol: params.protocol.unwrap_or(FileTransferProtocol::Zmodem),
             })
             .await?;
@@ -1204,7 +1314,7 @@ impl DevSerialServer {
         let response = self
             .run(RequestPayload::ReceiveFile {
                 port: params.port_name,
-                output_dir: params.output_dir.unwrap_or_else(|| ".".to_string()),
+                output_dir: self.local_path(params.output_dir.unwrap_or_else(|| ".".to_string())),
                 protocol: params.protocol.unwrap_or(FileTransferProtocol::Zmodem),
             })
             .await?;
@@ -1309,10 +1419,14 @@ impl DevSerialServer {
     ) -> Result<String, ToolExecutionError> {
         self.esp_output(RequestPayload::EspFlash {
             port: params.port_name,
-            firmware_path: params.firmware_path,
+            firmware_path: self.local_path(params.firmware_path),
             baud: params.baud,
             reset: params.reset,
-            layout: params.layout,
+            layout: crate::protocol::EspFlashLayout {
+                partition_table: params.layout.partition_table.map(|p| self.local_path(p)),
+                bootloader: params.layout.bootloader.map(|p| self.local_path(p)),
+                ..params.layout
+            },
         })
         .await
     }
@@ -1368,7 +1482,7 @@ impl DevSerialServer {
     ) -> Result<String, ToolExecutionError> {
         self.esp_output(RequestPayload::EspWriteBin {
             port: params.port_name,
-            file_path: params.file_path,
+            file_path: self.local_path(params.file_path),
             address: params.address,
             reset: params.reset,
         })
@@ -1390,7 +1504,7 @@ impl DevSerialServer {
     ) -> Result<String, ToolExecutionError> {
         self.esp_output(RequestPayload::EspReadFlash {
             port: params.port_name,
-            file_path: params.file_path,
+            file_path: self.local_path(params.file_path),
             address: params.address,
             length: params.length,
             baud: params.baud,
@@ -1476,6 +1590,129 @@ fn render_screen(screen: &crate::terminal::TermScreen, styles: bool) -> String {
     out
 }
 
+/// A page of the raw log as text: a header a caller can continue from, then
+/// the bytes.
+fn render_bytes(
+    page: &crate::protocol::BytesPage,
+    asked_after: Option<i64>,
+    format: BytesFormat,
+) -> String {
+    use std::fmt::Write as _;
+
+    let total: usize = page.chunks.iter().map(|chunk| chunk.data.len()).sum();
+    let mut out = if page.chunks.is_empty() {
+        format!(
+            "[no bytes after chunk {}; next after_chunk {}; log holds chunks {}-{}]\n",
+            page.next_after_id, page.next_after_id, page.first_id, page.last_id
+        )
+    } else {
+        format!(
+            "[{total} bytes in chunks {}-{}; next after_chunk {}; log holds chunks {}-{}]\n",
+            page.chunks.first().map_or(0, |chunk| chunk.id),
+            page.chunks.last().map_or(0, |chunk| chunk.id),
+            page.next_after_id,
+            page.first_id,
+            page.last_id
+        )
+    };
+    // The log drops its oldest chunks once it is full. A caller that polls
+    // too slowly would otherwise read on without knowing bytes are missing.
+    if let Some(after) = asked_after
+        && page.first_id > after.saturating_add(1)
+    {
+        let _ = writeln!(
+            out,
+            "[bytes were dropped: chunks {}-{} are no longer held]",
+            after.saturating_add(1),
+            page.first_id - 1
+        );
+    }
+    let mut offset: u64 = 0;
+    for chunk in &page.chunks {
+        match format {
+            BytesFormat::Hex => {
+                let _ = writeln!(
+                    out,
+                    "{} {} {}",
+                    chunk.id,
+                    crate::export::format_time_of_day(chunk.timestamp_ns),
+                    crate::hex::encode(&chunk.data)
+                );
+            }
+            BytesFormat::Dump => {
+                for row in crate::hex::format_rows(&chunk.data, offset) {
+                    out.push_str(&row);
+                    out.push('\n');
+                }
+            }
+        }
+        offset = offset.saturating_add(chunk.data.len() as u64);
+    }
+    out
+}
+
+#[cfg(test)]
+mod bytes_tests {
+    use super::{BytesFormat, render_bytes};
+    use crate::protocol::{BytesPage, RawChunk};
+
+    fn page() -> BytesPage {
+        BytesPage {
+            chunks: vec![
+                RawChunk {
+                    id: 7,
+                    timestamp_ns: 1_767_225_600_000_000_000,
+                    data: b"OK\r\n".to_vec(),
+                },
+                RawChunk {
+                    id: 8,
+                    timestamp_ns: 1_767_225_601_000_000_000,
+                    data: vec![0xff, 0x00],
+                },
+            ],
+            next_after_id: 8,
+            first_id: 5,
+            last_id: 8,
+        }
+    }
+
+    #[test]
+    fn a_dump_shows_offset_hex_and_text_and_where_to_continue() {
+        let text = render_bytes(&page(), None, BytesFormat::Dump);
+        let mut lines = text.lines();
+        assert_eq!(
+            lines.next(),
+            Some("[6 bytes in chunks 7-8; next after_chunk 8; log holds chunks 5-8]")
+        );
+        let first = lines.next().unwrap();
+        assert!(first.starts_with("00000000  4f 4b 0d 0a"), "{first}");
+        assert!(first.ends_with("|OK..|"), "{first}");
+        // The second chunk goes on at the offset the first ended at.
+        assert!(lines.next().unwrap().starts_with("00000004  ff 00"));
+    }
+
+    #[test]
+    fn plain_hex_is_one_line_per_chunk() {
+        let text = render_bytes(&page(), None, BytesFormat::Hex);
+        assert!(
+            text.lines().nth(1).unwrap().ends_with(" 4F4B0D0A"),
+            "{text}"
+        );
+        assert!(text.lines().nth(2).unwrap().starts_with("8 "), "{text}");
+    }
+
+    #[test]
+    fn a_caller_that_fell_behind_is_told_bytes_are_gone() {
+        let text = render_bytes(&page(), Some(2), BytesFormat::Hex);
+        assert!(
+            text.contains("[bytes were dropped: chunks 3-4 are no longer held]"),
+            "{text}"
+        );
+        // One that asked for what directly precedes the oldest missed nothing.
+        assert!(!render_bytes(&page(), Some(4), BytesFormat::Hex).contains("dropped"));
+    }
+}
+
 fn render_lines(page: &LinesPage, timestamps: bool) -> String {
     use std::fmt::Write as _;
 
@@ -1548,7 +1785,7 @@ impl DevSerialServer {
             self.spawn_event_pump(port_name.to_string(), stdout);
         }
         if let Some(stdin) = handle.take_stdin() {
-            self.spawn_change_notifier(port_name.to_string(), stdin);
+            self.spawn_change_notifier(port_name.to_string(), handle.id(), stdin);
         }
 
         self.monitors
@@ -1576,11 +1813,21 @@ impl DevSerialServer {
         }
     }
 
+    /// Whether a window for the port is still running. An entry whose window
+    /// the user has closed is dropped here, so the port can be opened again.
     fn monitor_is_open(&self, port_name: &str) -> bool {
-        self.monitors
+        let mut monitors = self
+            .monitors
             .lock()
-            .unwrap_or_else(std::sync::PoisonError::into_inner)
-            .contains_key(port_name)
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let Some(state) = monitors.get_mut(port_name) else {
+            return false;
+        };
+        if state.handle.is_open() {
+            return true;
+        }
+        monitors.remove(port_name);
+        false
     }
 
     /// Turn user actions reported by a monitor window into engine operations.
@@ -1614,9 +1861,12 @@ impl DevSerialServer {
         });
     }
 
-    /// Notify a monitor window when new lines arrive.
-    fn spawn_change_notifier(&self, port: String, stdin: std::process::ChildStdin) {
+    /// Notify a monitor window when new lines arrive, until that window is
+    /// gone. `window` is the process id of the window, so a newer window for
+    /// the same port does not keep the notifier of the old one alive.
+    fn spawn_change_notifier(&self, port: String, window: u32, stdin: std::process::ChildStdin) {
         let engine = self.engine.clone();
+        let monitors = Arc::clone(&self.monitors);
         tokio::spawn(async move {
             use tokio::io::AsyncWriteExt;
 
@@ -1624,12 +1874,44 @@ impl DevSerialServer {
                 return;
             };
             let mut last_id = 0;
+            let mut polled = false;
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                let window_open = monitors
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .get_mut(&port)
+                    .is_some_and(|state| state.handle.id() == window && state.handle.is_open());
+                if !window_open {
+                    break;
+                }
                 // The MCP engine may be an IPC proxy. Read the latest retained
                 // id through the shared engine instead of the local port manager.
+                //
+                // A long poll after the last id seen: the daemon answers when a
+                // line arrives or after a second. Asking every 50 ms was twenty
+                // requests a second per window for nothing. And never a start:
+                // a daemon that was stopped stays stopped, and the window shows
+                // that it is gone.
+                // First wait for something after the last line seen (or a
+                // second), then read the newest id. The second read keeps the
+                // window right when ids start over, after a clear.
+                // Not keyed on the id: an empty buffer has id 0 throughout, and
+                // reading without waiting there would spin.
+                if polled {
+                    let _ = engine
+                        .execute_if_running(RequestPayload::ReadLines {
+                            port: port.clone(),
+                            window: ReadWindow {
+                                after_id: Some(last_id),
+                                limit: Some(1),
+                                wait_ms: Some(1_000),
+                                ..ReadWindow::default()
+                            },
+                        })
+                        .await;
+                }
                 let Ok(ResponsePayload::Lines(page)) = engine
-                    .execute(RequestPayload::ReadLines {
+                    .execute_if_running(RequestPayload::ReadLines {
                         port: port.clone(),
                         window: ReadWindow {
                             tail: Some(1),
@@ -1639,8 +1921,13 @@ impl DevSerialServer {
                     })
                     .await
                 else {
-                    break;
+                    // A failed read says nothing about the window: the daemon
+                    // may be restarting. Try again shortly instead of leaving
+                    // the window without updates for good.
+                    tokio::time::sleep(std::time::Duration::from_millis(500)).await;
+                    continue;
                 };
+                polled = true;
                 let current = page.next_after_id;
                 if current != last_id {
                     last_id = current;
@@ -1671,6 +1958,7 @@ fn monitor_event_payload(port: &str, event: crate::gui_ipc::MonitorEvent) -> Req
             port: port.to_string(),
             data: hex,
             is_hex: true,
+            literal: false,
         },
         MonitorEvent::Reconfigure { settings } => RequestPayload::ReconfigurePort {
             name: port.to_string(),
@@ -2193,6 +2481,25 @@ mod tests {
 
         let content = std::fs::read_to_string(&out_path).unwrap();
         assert!(content.starts_with("id,timestamp,timestamp_ns,payload\n"));
+    }
+
+    #[tokio::test]
+    async fn a_relative_path_is_made_absolute_where_the_client_started_the_server() {
+        let server = setup().await;
+        let resolved = server.local_path("capture.txt".to_string());
+        assert_eq!(
+            std::path::PathBuf::from(&resolved),
+            std::env::current_dir().unwrap().join("capture.txt")
+        );
+        // An absolute path stays as it is, and so does a parent step, which
+        // the engine refuses on its own.
+        #[cfg(unix)]
+        assert_eq!(server.local_path("/tmp/x.bin".to_string()), "/tmp/x.bin");
+        assert!(
+            server
+                .local_path("../evil.txt".to_string())
+                .ends_with("../evil.txt")
+        );
     }
 
     #[tokio::test]

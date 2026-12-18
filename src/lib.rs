@@ -13,6 +13,7 @@ pub mod assets;
 pub mod cli;
 pub mod color;
 pub mod config;
+pub mod confine;
 pub mod control;
 pub mod demo;
 pub mod discovery;
@@ -42,6 +43,8 @@ pub mod send_history;
 pub mod serial_params;
 pub mod server;
 pub mod ssh;
+#[cfg(feature = "monitor")]
+pub mod staging;
 pub mod standalone;
 pub mod state;
 pub mod storage;

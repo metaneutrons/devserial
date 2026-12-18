@@ -59,8 +59,13 @@ impl StateDb {
     /// # Errors
     /// Returns error if the database cannot be opened.
     pub fn open(data_dir: &Path) -> Result<Self, StateError> {
-        std::fs::create_dir_all(data_dir)?;
-        let conn = Connection::open(paths::state_db_path(data_dir))?;
+        paths::create_data_dir(data_dir)?;
+        let db_path = paths::state_db_path(data_dir);
+        let existed = db_path.exists();
+        let conn = Connection::open(&db_path)?;
+        if !existed {
+            paths::restrict_to_owner(&db_path)?;
+        }
         conn.execute_batch(PRAGMAS)?;
         conn.execute_batch(SCHEMA)?;
         Ok(Self { conn })
@@ -98,6 +103,19 @@ impl StateDb {
         self.conn
             .execute("DELETE FROM ports WHERE name = ?1", params![name])?;
         Ok(())
+    }
+
+    /// Whether `name` is recorded as open.
+    ///
+    /// # Errors
+    /// Returns error on database failure.
+    pub fn has_port(&self, name: &str) -> Result<bool, StateError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM ports WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
     }
 
     /// Get all ports that were active (for restore on startup).

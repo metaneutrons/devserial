@@ -31,8 +31,7 @@ use std::path::Path;
 
 use crate::protocol::RequestPayload;
 
-/// The directory below the data directory that file requests are held to.
-pub const FILES_DIR: &str = "ssh-files";
+pub use crate::confine::FILES_DIR;
 
 /// Hold `payload` to the rules of the module, rewriting the file names it
 /// carries into paths inside `files`.
@@ -40,35 +39,16 @@ pub const FILES_DIR: &str = "ssh-files";
 /// # Errors
 /// Returns the reason a request is refused.
 pub fn confine(payload: &mut RequestPayload, files: &Path) -> Result<(), String> {
+    crate::confine::files(payload, files, "devserial's SSH server")?;
     match payload {
-        RequestPayload::SendFile { file_path, .. } => *file_path = inside(files, file_path)?,
-        RequestPayload::Export { output_path, .. } => *output_path = inside(files, output_path)?,
-        RequestPayload::ReceiveFile { output_dir, .. } => {
-            *output_dir = if matches!(output_dir.as_str(), "" | ".") {
-                files.display().to_string()
-            } else {
-                inside(files, output_dir)?
-            };
-        }
+        // Held to the directory by the call above.
+        RequestPayload::SendFile { .. }
+        | RequestPayload::Export { .. }
+        | RequestPayload::ReceiveFile { .. } => {}
         #[cfg(feature = "esp")]
-        RequestPayload::EspFlash {
-            firmware_path,
-            layout,
-            ..
-        } => {
-            *firmware_path = inside(files, firmware_path)?;
-            for path in [&mut layout.partition_table, &mut layout.bootloader]
-                .into_iter()
-                .flatten()
-            {
-                *path = inside(files, path)?;
-            }
-        }
-        #[cfg(feature = "esp")]
-        RequestPayload::EspWriteBin { file_path, .. }
-        | RequestPayload::EspReadFlash { file_path, .. } => {
-            *file_path = inside(files, file_path)?;
-        }
+        RequestPayload::EspFlash { .. }
+        | RequestPayload::EspWriteBin { .. }
+        | RequestPayload::EspReadFlash { .. } => {}
         #[cfg(feature = "rest")]
         RequestPayload::RestEnable { .. } | RequestPayload::RestDisable => {
             return Err(
@@ -95,6 +75,7 @@ pub fn confine(payload: &mut RequestPayload, files: &Path) -> Result<(), String>
         | RequestPayload::ReconfigurePort { .. }
         | RequestPayload::ClosePort { .. }
         | RequestPayload::ReadLines { .. }
+        | RequestPayload::ReadBytes { .. }
         | RequestPayload::GetStatus { .. }
         | RequestPayload::GetOpenLine { .. }
         | RequestPayload::TermScreen { .. }
@@ -115,50 +96,6 @@ pub fn confine(payload: &mut RequestPayload, files: &Path) -> Result<(), String>
         | RequestPayload::GetLifecycle => {}
     }
     Ok(())
-}
-
-/// `name` as a path inside `files`, if it is a plain file name.
-fn inside(files: &Path, name: &str) -> Result<String, String> {
-    let plain = !name.is_empty()
-        && name != "."
-        && name != ".."
-        && !name.contains(['/', '\\', ':', '\0'])
-        && !windows_device(name);
-    if !plain {
-        return Err(format!(
-            "`{name}`: through devserial's SSH server a file is a plain name in {} on the \
-             daemon's machine",
-            files.display()
-        ));
-    }
-    Ok(files.join(name).display().to_string())
-}
-
-/// Whether Windows would take `name` for a device or change it: `CON`,
-/// `NUL`, `COM3.txt` and the like, or a name that ends in a dot or a space,
-/// which Windows drops. Checked on every system, so that a rule does not
-/// depend on where the daemon runs.
-fn windows_device(name: &str) -> bool {
-    if name.ends_with(['.', ' ']) {
-        return true;
-    }
-    let stem = name
-        .split('.')
-        .next()
-        .unwrap_or(name)
-        .trim_end()
-        .to_ascii_uppercase();
-    matches!(
-        stem.as_str(),
-        "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-    ) || ["COM", "LPT"].iter().any(|prefix| {
-        stem.strip_prefix(prefix).is_some_and(|rest| {
-            matches!(
-                rest,
-                "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-            )
-        })
-    })
 }
 
 #[cfg(test)]

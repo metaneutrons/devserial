@@ -447,11 +447,23 @@ devserial read /dev/ttyUSB0 --tail 10 --json
 
 A read that reaches the end of the capture also prints the open line: text that arrived after the last line ending, such as a prompt. It has no id yet, so the next `--after` read returns it again, as a line, once its line ending has arrived. With `--json` it is an object with `"open": true` and no `id`. `--wait-ms` returns when a line arrives or when the open line changes, so the echo of a prompt counts as an answer. `--follow` on a terminal draws the open line in place and redraws it as it grows.
 
+**The bytes as they arrived.** Lines are text: bytes that are not UTF-8 are replaced, and a frame of a binary protocol is cut wherever it happens to hold a line ending. `--bytes` reads the raw log instead, the same bytes the terminal screen is rebuilt from, in the chunks the port delivered them in.
+
+```bash
+devserial read /dev/ttyUSB0 --bytes --tail 256        # the last 256 bytes, as a hex dump
+devserial read /dev/ttyUSB0 --bytes hex --after 812   # one line per chunk: its id, then the hex
+devserial read /dev/ttyUSB0 --bytes binary --follow > capture.bin
+devserial read /dev/ttyUSB0 --bytes --json            # chunks with id, timestamp and data in hex
+```
+
+`--tail` and `--limit` count bytes here, and a chunk is never split, so a read returns whole chunks up to the limit (64 KiB by default, 1 MiB at most) and at least one. Chunk ids are a sequence of their own, separate from line ids. `hex` and `--json` print the id of every chunk, a dump prints it with `--timestamps`, and `--after` with the last id continues without a gap. The raw log is a ring of `raw_log_bytes` per port (16 MiB by default, see `[terminal]`), `clear` empties it, and with `raw_log_bytes = 0` there is nothing to read. An answer names the oldest chunk still held, so a reader that fell behind can tell that bytes are gone.
+
 ### Writing, signals and transfers
 
 ```bash
 devserial write /dev/ttyUSB0 "help" --newline     # appends CR LF
 devserial write /dev/ttyUSB0 "0xAABB" --hex       # raw bytes
+devserial write /dev/ttyUSB0 "0x41" --text        # the four characters, not the byte
 echo "AT+GMR" | devserial write /dev/ttyUSB0      # from standard input
 
 devserial break /dev/ttyUSB0 --duration-ms 250
@@ -465,7 +477,8 @@ devserial recv /dev/ttyUSB0 --output ./downloads --protocol zmodem
 ```
 
 Received YMODEM and ZMODEM filenames must be single file names. A received
-file never replaces an existing file or symlink, and a transfer is rejected
+file never replaces an existing file or symlink: a name that is taken gets a
+number, `firmware (1).bin`. A transfer is rejected
 once its payload exceeds 256 MiB. These limits also apply through REST and
 MCP.
 
@@ -605,8 +618,10 @@ what it has already received before it ends, and a command that finds it gone
 starts a new one and sends again.
 
 The stop is the same as `devserial daemon --stop`: the ports stay recorded, and
-the next start reopens them and continues the same capture databases. What a
-device sends while no daemon runs is lost. A board that stays silent for longer
+the next start reopens them and continues the same capture databases. A port
+whose device is not attached at that start is tried again every two seconds
+until it appears; `devserial close` on it ends the wait and drops the record.
+What a device sends while no daemon runs is lost. A board that stays silent for longer
 than the idle period and then wakes up therefore talks into a closed port until
 something starts the daemon again. If that matters, raise the period or set it
 to `0`, which means never. The idle stop always concerns the one daemon with
@@ -776,6 +791,8 @@ Client certificates, certificate reloading and ACME are not supported.
 | `GET` | `/v1/ports/{port}/stats` | Buffer statistics |
 | `GET` | `/v1/ports/{port}/lines` | A page of captured lines |
 | `GET` | `/v1/ports/{port}/lines/stream` | The same lines as they arrive, over SSE |
+| `GET` | `/v1/ports/{port}/bytes` | The raw bytes in the chunks they arrived in, as hex: `after`, `tail`, `since`, `limit`, `wait_ms` |
+| `GET` | `/v1/ports/{port}/bytes/stream` | The chunks as they arrive, over SSE, resuming from `Last-Event-ID` |
 | `DELETE` | `/v1/ports/{port}/lines` | Discard the buffer; `?archive=true` snapshots first |
 | `GET` | `/v1/ports/{port}/search` | `q`, `mode`, `from`, `to`, `limit` |
 | `POST` | `/v1/ports/{port}/export` | Write the capture to a file |
@@ -822,6 +839,11 @@ curl -s "http://127.0.0.1:9600/v1/ports/$PORT/search?q=Guru"
 # Follow the capture, resuming after line 4211
 curl -N -H 'Last-Event-ID: 4211' \
   "http://127.0.0.1:9600/v1/ports/$PORT/lines/stream"
+
+# The last 64 raw bytes, then everything after chunk 812 as it arrives
+curl -s "http://127.0.0.1:9600/v1/ports/$PORT/bytes?tail=64"
+curl -N -H 'Last-Event-ID: 812' \
+  "http://127.0.0.1:9600/v1/ports/$PORT/bytes/stream"
 
 # Write, in text or in hex
 curl -s -H 'Content-Type: application/json' \
@@ -879,6 +901,19 @@ grants. The `Host` header must name the listener: a loopback name for a local
 bind, or an IP address for a network bind. This stops DNS rebinding because an
 attacker's hostname remains in that header even when it resolves to the
 listener's address. Errors are `application/problem+json` with a typed `type`.
+
+**Files on a network bind.** A request that names a file (an export, a file to
+send or the folder to receive into, firmware to flash, a flash backup) means
+what it says on loopback, where the caller is someone on this machine. On a
+network bind the caller is someone holding the token, and the token is for
+the devices, not for the machine's files. There such a path is a plain file
+name in `<data_dir>/ssh-files`, the folder the SSH server uses for the same
+reason; an absolute path or one with a separator is answered with `403`
+(`path-not-allowed`).
+
+**One exclusive operation per port.** A file transfer, a macro and an ESP
+operation each need the port alone. While one runs, another on the same port
+is answered with `409` (`port-busy`) instead of taking the port from under it.
 
 The plan for the rest is
 [`docs/plans/rest-interface.md`](docs/plans/rest-interface.md).
@@ -1169,6 +1204,7 @@ The configuration file lives at `~/Library/Application Support/Claude/claude_des
 | `serial_close` | Close a managed port |
 | `serial_status` | Connection state, line and byte counts, last activity |
 | `serial_read` | Read the capture, with `after_line` for incremental polling and `wait_ms` to avoid empty polls |
+| `serial_read_bytes` | Read the bytes as they arrived, as a hex dump or plain hex, with `after_chunk` for incremental polling |
 | `serial_search` | Substring, exact or regular expression query, with optional time bounds |
 | `serial_export` | Write the capture to `txt`, `csv` or `jsonl` |
 | `serial_clear` | Empty the buffer, optionally archiving it first |
@@ -1330,8 +1366,8 @@ Three environment variables override the defaults without a configuration file. 
 | Archives from `clear --archive` | `<archive_dir>/<port>_<timestamp>.db` |
 | IPC endpoint, macOS | `~/Library/Application Support/devserial/devserial.sock` |
 | IPC endpoint, Linux | `$XDG_RUNTIME_DIR/devserial/devserial.sock`, otherwise under `~/.local/state` |
-| IPC endpoint, Windows | `\\.\pipe\devserial` |
-| Window socket, so a second invocation opens a window in the running instance | `gui.sock` beside the IPC endpoint, `\\.\pipe\devserial-gui` on Windows |
+| IPC endpoint, Windows | `\\.\pipe\devserial-<account name>` |
+| Window socket, so a second invocation opens a window in the running instance | `<name of the IPC endpoint>.gui.sock` beside it (`devserial.gui.sock` by default), `\\.\pipe\devserial-<account name>-gui` on Windows |
 | SSH state: host key, allowed keys, pending invitations, `known_hosts`, the client key (except on Windows) | `<data_dir>/ssh/` |
 | Files that requests through the daemon's SSH server may name | `<data_dir>/ssh-files/` |
 
@@ -1408,7 +1444,7 @@ cargo check --no-default-features --features esp,tui
 cargo check --no-default-features --features full
 ```
 
-Continuous integration runs lints, tests and documentation on Linux, macOS and Windows across four feature sets, plus a job that checks the declared minimum supported Rust version.
+Continuous integration runs lints, tests and documentation on Linux, macOS and Windows across four feature sets.
 
 Architecture in one paragraph: `engine.rs` is the only place an operation is carried out. `protocol.rs` holds the vocabulary of requests and responses. The CLI, the IPC daemon, the MCP server and both monitors are transports over that vocabulary and contain no operation logic, which is what keeps their behaviour identical. `port_manager.rs` owns the open ports, `storage.rs` the SQLite layer, `transport.rs` the platform-specific IPC. `standalone.rs` turns an IPC endpoint into the writer and the three closures a surface needs, so neither the window nor the terminal knows it is not holding the port. `surface.rs` keeps the window and the terminal from drifting apart.
 
@@ -1424,8 +1460,13 @@ change retroactively: whoever received one of those versions keeps those terms
 for it. The `or later` option applies from the next release onwards.
 
 The GUI embeds five typefaces under OFL-1.1, UFL-1.0 and MIT. Their notices and
-licence texts travel with every binary, in
-[THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and [licenses/](licenses).
+licence texts, in [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md) and
+[licenses/](licenses), go with the release archives (`LICENSE` as well), the
+macOS and iOS app bundles, the Debian package and both AUR packages. The
+Homebrew formula installs the notices and `licenses/` into the formula's
+documentation directory. The licence texts of the ordinary Rust dependencies
+are in `licenses/THIRD-PARTY-LICENSES.txt`, which the release workflow
+generates with `cargo-about` and adds to every one of those packages.
 
 Contributions are licensed under Apache-2.0 through the
 [Contribution Licence](CONTRIBUTION-LICENSE.md). See the

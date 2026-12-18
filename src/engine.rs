@@ -49,6 +49,9 @@ pub enum EngineError {
     #[cfg(feature = "rest")]
     #[error("{0}")]
     Rest(String),
+    /// The port is in the middle of something that needs it alone.
+    #[error("{port} is busy with {with}; try again when it has finished")]
+    Busy { port: String, with: &'static str },
     /// A request reached a handler that does not serve it.
     ///
     /// Only reachable by grouping arms in the dispatcher, so it describes a
@@ -108,6 +111,10 @@ pub(crate) fn remote_timeout(payload: &RequestPayload) -> std::time::Duration {
             std::time::Duration::from_millis(window.wait_ms.unwrap_or(0).min(60 * 60 * 1000))
                 .saturating_add(crate::ipc::DEFAULT_REQUEST_TIMEOUT)
         }
+        RequestPayload::ReadBytes { window, .. } => {
+            std::time::Duration::from_millis(window.wait_ms.unwrap_or(0).min(60 * 60 * 1000))
+                .saturating_add(crate::ipc::DEFAULT_REQUEST_TIMEOUT)
+        }
         RequestPayload::SendBreak { duration_ms, .. } => std::time::Duration::from_millis(
             duration_ms.unwrap_or(DEFAULT_BREAK_MS).min(60 * 60 * 1000),
         )
@@ -133,6 +140,20 @@ pub(crate) fn remote_timeout(payload: &RequestPayload) -> std::time::Duration {
     }
 }
 
+/// Lines read from storage per step of an export.
+const EXPORT_PAGE_LINES: u32 = 10_000;
+
+/// Longest break the daemon holds. The port is kept from every other writer
+/// for that time, and no device needs a longer one.
+const MAX_BREAK_MS: u64 = 60_000;
+
+/// Longest a read waits for new lines, whatever the request asks for.
+const MAX_READ_WAIT_MS: u64 = 60 * 60 * 1000;
+
+/// Largest file sent to a device. It is read into memory whole, and a path
+/// that never ends, such as a device node, must not take the daemon with it.
+const MAX_SEND_FILE_BYTES: u64 = 256 * 1024 * 1024;
+
 /// Shared storage handle for one port.
 type SharedStorage = Arc<Mutex<SqliteStorage>>;
 
@@ -153,6 +174,24 @@ pub struct CommandEngine {
     rest: Arc<Mutex<crate::rest::RestServer>>,
     /// The idle timer and the leases, shared with every clone (#114).
     lifecycle: Arc<crate::lifecycle::Lifecycle>,
+    /// What each port is busy with, when it is something that needs the
+    /// port alone: a file transfer, a macro, a chip operation.
+    busy: Arc<std::sync::Mutex<std::collections::HashMap<String, &'static str>>>,
+}
+
+/// A port held for one operation. Dropping it gives the port back.
+struct Claim {
+    port: String,
+    busy: Arc<std::sync::Mutex<std::collections::HashMap<String, &'static str>>>,
+}
+
+impl Drop for Claim {
+    fn drop(&mut self) {
+        self.busy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .remove(&self.port);
+    }
 }
 
 impl CommandEngine {
@@ -190,7 +229,34 @@ impl CommandEngine {
             #[cfg(feature = "rest")]
             rest,
             lifecycle,
+            busy: Arc::default(),
         }
+    }
+
+    /// Take `port` for an operation that needs it alone.
+    ///
+    /// A chip operation closes the port and hands it to another tool. One
+    /// that started during a file transfer took the port away under the
+    /// transfer, and a macro toggling the control lines during a flash
+    /// resets the chip in the middle of it. Each of them now waits its
+    /// turn, by being refused while another runs.
+    fn claim(&self, port: &str, with: &'static str) -> Result<Claim, EngineError> {
+        let mut busy = self
+            .busy
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(with) = busy.get(port) {
+            return Err(EngineError::Busy {
+                port: port.to_string(),
+                with,
+            });
+        }
+        busy.insert(port.to_string(), with);
+        drop(busy);
+        Ok(Claim {
+            port: port.to_string(),
+            busy: Arc::clone(&self.busy),
+        })
     }
 
     /// The idle timer and leases of this daemon.
@@ -216,6 +282,17 @@ impl CommandEngine {
         self
     }
 
+    /// Whether requests go to a daemon on another machine.
+    ///
+    /// A path in a request then names a file on that machine, and making it
+    /// absolute here would name one on this machine instead.
+    #[must_use]
+    pub fn on_another_machine(&self) -> bool {
+        self.remote
+            .as_ref()
+            .is_some_and(|client| client.remote().is_some())
+    }
+
     /// Access the underlying port manager handle.
     #[must_use]
     pub const fn port_manager(&self) -> &PortManagerHandle {
@@ -238,6 +315,32 @@ impl CommandEngine {
     #[must_use]
     pub fn archive_dir(&self) -> &Path {
         &self.config.global.archive_dir
+    }
+
+    /// Execute a request, but never start a daemon for it.
+    ///
+    /// For background work that follows a daemon rather than needing one: a
+    /// poll that started the daemon each time it found it gone brought back
+    /// a daemon the user had just stopped, every few milliseconds.
+    ///
+    /// # Errors
+    /// Returns the operation's error, or the IPC error when no daemon runs.
+    pub async fn execute_if_running(
+        &self,
+        payload: RequestPayload,
+    ) -> Result<ResponsePayload, EngineError> {
+        match &self.remote {
+            Some(client) => {
+                let timeout = remote_timeout(&payload);
+                client
+                    .clone()
+                    .with_timeout(timeout)
+                    .send(payload)
+                    .await
+                    .map_err(Into::into)
+            }
+            None => self.execute(payload).await,
+        }
     }
 
     /// Execute a request payload and return a response payload.
@@ -269,13 +372,17 @@ impl CommandEngine {
             }
             RequestPayload::ClosePort { name } => self.close_port(&name).await,
             RequestPayload::ReadLines { port, window } => self.read_lines(&port, window).await,
+            RequestPayload::ReadBytes { port, window } => self.read_bytes(&port, window).await,
             RequestPayload::GetStatus { port } => self.status(&port).await,
             RequestPayload::GetOpenLine { port } => Ok(ResponsePayload::OpenLine(
                 self.port_manager.get_open_line(&port).await?,
             )),
-            RequestPayload::WriteData { port, data, is_hex } => {
-                self.write_data(&port, &data, is_hex).await
-            }
+            RequestPayload::WriteData {
+                port,
+                data,
+                is_hex,
+                literal,
+            } => self.write_data(&port, &data, is_hex, literal).await,
             RequestPayload::SendBreak { port, duration_ms } => {
                 self.send_break(&port, duration_ms).await
             }
@@ -482,7 +589,18 @@ impl CommandEngine {
     }
 
     async fn close_port(&self, name: &str) -> Result<ResponsePayload, EngineError> {
-        self.port_manager.close(name).await?;
+        match self.port_manager.close(name).await {
+            Ok(()) => {}
+            // A port recorded from an earlier run whose device has not come
+            // back is not open, but it is waited for. Closing it removes the
+            // record, which ends the wait.
+            Err(PortManagerError::NotOpen(_))
+                if self
+                    .state_db
+                    .lock()
+                    .is_ok_and(|db| db.has_port(name).unwrap_or(false)) => {}
+            Err(e) => return Err(e.into()),
+        }
         if let Ok(db) = self.state_db.lock()
             && let Err(e) = db.port_closed(name)
         {
@@ -533,10 +651,9 @@ impl CommandEngine {
             .limit
             .unwrap_or(DEFAULT_READ_LIMIT)
             .clamp(1, MAX_READ_LIMIT);
-        let deadline = window
-            .wait_ms
-            .filter(|ms| *ms > 0)
-            .map(|ms| tokio::time::Instant::now() + std::time::Duration::from_millis(ms));
+        let deadline = window.wait_ms.filter(|ms| *ms > 0).map(|ms| {
+            tokio::time::Instant::now() + std::time::Duration::from_millis(ms.min(MAX_READ_WAIT_MS))
+        });
 
         // The open line at the start of the wait: a prompt that was already
         // there is not an answer, a change to it is.
@@ -552,6 +669,56 @@ impl CommandEngine {
                     tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 }
                 _ => return Ok(ResponsePayload::Lines(page)),
+            }
+        }
+    }
+
+    /// A page of the raw log, waiting for bytes when the caller asked to.
+    async fn read_bytes(
+        &self,
+        port: &str,
+        window: crate::protocol::BytesWindow,
+    ) -> Result<ResponsePayload, EngineError> {
+        use crate::protocol::{BytesPage, DEFAULT_READ_BYTES, MAX_READ_BYTES};
+
+        let limit = window
+            .limit_bytes
+            .unwrap_or(DEFAULT_READ_BYTES)
+            .clamp(1, MAX_READ_BYTES);
+        let deadline = window.wait_ms.filter(|ms| *ms > 0).map(|ms| {
+            tokio::time::Instant::now() + std::time::Duration::from_millis(ms.min(MAX_READ_WAIT_MS))
+        });
+        // Resolved once: a tail is where the read starts, and while waiting
+        // for bytes it must not move along with them.
+        let mut after = window.after_id;
+        loop {
+            let page = self
+                .with_storage(port, move |storage| {
+                    let (first_id, last_id) = storage.chunk_id_range()?;
+                    let start = match (after, window.tail_bytes) {
+                        (Some(after), _) => after,
+                        (None, Some(tail)) => storage.chunk_tail_start(tail)?,
+                        (None, None) => 0,
+                    };
+                    let chunks = storage.read_chunks(start, window.since_ns, limit)?;
+                    let next_after_id = chunks.last().map_or(start, |chunk| chunk.id);
+                    Ok(BytesPage {
+                        chunks,
+                        next_after_id,
+                        first_id,
+                        last_id,
+                    })
+                })
+                .await?;
+            after = Some(page.next_after_id);
+            if !page.chunks.is_empty() {
+                return Ok(ResponsePayload::Bytes(page));
+            }
+            match deadline {
+                Some(deadline) if tokio::time::Instant::now() < deadline => {
+                    tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+                }
+                _ => return Ok(ResponsePayload::Bytes(page)),
             }
         }
     }
@@ -684,20 +851,39 @@ impl CommandEngine {
             )));
         }
 
+        // Page by page, with the storage free between pages and while the
+        // file is written: a capture of any size neither has to fit into
+        // memory nor keeps the port's reader from storing what arrives.
         let target = path.clone();
-        let lines_exported = self
-            .with_storage(port, move |storage| {
-                let lines = storage.export_range(start, end)?;
-                let file = std::fs::File::create(&target)?;
-                let mut writer = std::io::BufWriter::new(file);
-                export::write_all(&mut writer, &lines, format).map_err(|e| match e {
-                    export::ExportError::Io(io) => StorageError::Io(io),
-                    other @ export::ExportError::UnknownFormat(_) => {
-                        StorageError::Io(std::io::Error::other(other.to_string()))
-                    }
-                })
-            })
-            .await?;
+        let storage = self.storage(port).await?;
+        let lines_exported = tokio::task::spawn_blocking(move || {
+            let as_storage = |e: export::ExportError| match e {
+                export::ExportError::Io(io) => StorageError::Io(io),
+                other @ export::ExportError::UnknownFormat(_) => {
+                    StorageError::Io(std::io::Error::other(other.to_string()))
+                }
+            };
+            let file = std::fs::File::create(&target)?;
+            let mut writer = std::io::BufWriter::new(file);
+            export::write_header(&mut writer, format).map_err(as_storage)?;
+            let mut next = start;
+            let mut written: u64 = 0;
+            while next <= end {
+                let page = storage
+                    .lock()
+                    .unwrap_or_else(std::sync::PoisonError::into_inner)
+                    .read_lines(next, EXPORT_PAGE_LINES)?;
+                let Some(last) = page.last() else { break };
+                next = last.id.saturating_add(1);
+                for line in page.iter().take_while(|line| line.id <= end) {
+                    export::write_line(&mut writer, line, format).map_err(as_storage)?;
+                    written += 1;
+                }
+            }
+            std::io::Write::flush(&mut writer)?;
+            Ok::<u64, StorageError>(written)
+        })
+        .await??;
 
         let absolute = std::fs::canonicalize(&path).unwrap_or(path);
         Ok(ResponsePayload::ExportSuccess {
@@ -792,6 +978,20 @@ impl CommandEngine {
                 storage.delete_around(bound, through, target.as_deref())
             })
             .await?;
+        // The screen is drawn from the raw log, and the deletion took its
+        // share of that log: built anew, the screen and its scrollback no
+        // longer show what was deleted. Without this a password deleted from
+        // the capture stayed readable on the screen until the port closed.
+        if let Ok(terminal) = self.port_manager.get_terminal(port).await {
+            let chunks = self
+                .with_storage(port, |storage| {
+                    storage.raw_tail(crate::terminal::REPLAY_BYTES)
+                })
+                .await
+                .unwrap_or_default();
+            terminal.reset();
+            terminal.replay(chunks.iter().map(Vec::as_slice));
+        }
         if lines > 0 {
             let side = match bound {
                 crate::storage::LineBound::Above(id) => format!("above line {id}"),
@@ -814,8 +1014,9 @@ impl CommandEngine {
         port: &str,
         data: &str,
         is_hex: bool,
+        literal: bool,
     ) -> Result<ResponsePayload, EngineError> {
-        let bytes = if is_hex || crate::hex::has_prefix(data) {
+        let bytes = if is_hex || (!literal && crate::hex::has_prefix(data)) {
             crate::hex::decode(data)?
         } else {
             data.as_bytes().to_vec()
@@ -958,7 +1159,7 @@ impl CommandEngine {
         port: &str,
         duration_ms: Option<u64>,
     ) -> Result<ResponsePayload, EngineError> {
-        let duration_ms = duration_ms.unwrap_or(DEFAULT_BREAK_MS);
+        let duration_ms = duration_ms.unwrap_or(DEFAULT_BREAK_MS).min(MAX_BREAK_MS);
         let handle = self.port_manager.get_serial_port(port).await?;
 
         let guard = handle.lock().await;
@@ -1026,6 +1227,7 @@ impl CommandEngine {
                 })?;
 
         let handle = self.port_manager.get_serial_port(port).await?;
+        let _claim = self.claim(port, "a macro")?;
         let mut executed = Vec::new();
 
         for step in steps {
@@ -1098,11 +1300,30 @@ impl CommandEngine {
             .unwrap_or("file.bin")
             .to_string();
 
+        // The port first: a request for a port that is not open should not
+        // read a file at all.
+        let handle = self.port_manager.get_serial_port(port).await?;
+        let _claim = self.claim(port, "a file transfer")?;
+
+        let size = tokio::fs::metadata(file_path)
+            .await
+            .map_err(|e| EngineError::io(file_path, e))?;
+        if !size.is_file() {
+            return Err(EngineError::invalid(format!(
+                "'{file_path}' is not a regular file"
+            )));
+        }
+        if size.len() > MAX_SEND_FILE_BYTES {
+            return Err(EngineError::invalid(format!(
+                "'{file_path}' is {} bytes; the largest file that can be sent is {} bytes",
+                size.len(),
+                MAX_SEND_FILE_BYTES
+            )));
+        }
         let data = tokio::fs::read(file_path)
             .await
             .map_err(|e| EngineError::io(file_path, e))?;
 
-        let handle = self.port_manager.get_serial_port(port).await?;
         let mut guard = handle.lock().await;
         let bytes = crate::modem::send(&mut *guard, protocol, &file_name, &data)
             .await
@@ -1133,6 +1354,7 @@ impl CommandEngine {
         protocol: FileTransferProtocol,
     ) -> Result<ResponsePayload, EngineError> {
         let handle = self.port_manager.get_serial_port(port).await?;
+        let _claim = self.claim(port, "a file transfer")?;
         let mut guard = handle.lock().await;
         let received = crate::modem::receive(&mut *guard, protocol)
             .await
@@ -1410,6 +1632,7 @@ impl CommandEngine {
         F: FnOnce(String) -> Fut,
         Fut: std::future::Future<Output = Result<String, String>>,
     {
+        let _claim = self.claim(port, "a chip operation")?;
         // Read the identity while the port is still there: a chip that
         // restarts can come back on another path.
         let watch = crate::esp::watch(port).await;
@@ -1453,6 +1676,7 @@ impl CommandEngine {
             }
             crate::esp::Located::Here | crate::esp::Located::Missing => (port.to_string(), None),
         };
+        let recorded = config.clone();
         match self.reopen_port(&target, config).await {
             Err(reason) => {
                 let note = format!(
@@ -1461,12 +1685,24 @@ impl CommandEngine {
                 with_note(result, &note)
             }
             Ok(()) => match moved {
-                Some(path) => with_note(
-                    result,
-                    &format!(
-                        "{port} is gone; the device now appears as {path}, and devserial opened it there."
-                    ),
-                ),
+                Some(path) => {
+                    // The record follows the device. It kept the old path, so
+                    // the next start waited for a device that is gone, and
+                    // the port it now is was not reopened.
+                    if let Ok(db) = self.state_db.lock()
+                        && let Err(e) = db
+                            .port_closed(port)
+                            .and_then(|()| db.port_opened(&path, &recorded))
+                    {
+                        tracing::warn!(port = %path, error = %e, "could not persist the new path");
+                    }
+                    with_note(
+                        result,
+                        &format!(
+                            "{port} is gone; the device now appears as {path}, and devserial opened it there."
+                        ),
+                    )
+                }
                 None => result,
             },
         }
@@ -1618,13 +1854,38 @@ async fn write_received_file(
     tokio::fs::create_dir_all(dir)
         .await
         .map_err(|e| EngineError::io(dir, e))?;
-    let out_path = dir.join(name);
-    let mut file = tokio::fs::OpenOptions::new()
-        .write(true)
-        .create_new(true)
-        .open(&out_path)
-        .await
-        .map_err(|e| EngineError::io(&out_path, e))?;
+    // A name that is taken gets a number, ` (1)` before the extension, as
+    // the Finder and Explorer do. Refusing it threw away a transfer that had
+    // already finished, which the sender cannot always repeat.
+    let stem = name
+        .file_stem()
+        .map_or_else(String::new, |s| s.to_string_lossy().into_owned());
+    let extension = name
+        .extension()
+        .map(|e| format!(".{}", e.to_string_lossy()));
+    let mut attempt = 0_u32;
+    let (out_path, mut file) = loop {
+        let candidate = if attempt == 0 {
+            dir.join(name)
+        } else {
+            dir.join(format!(
+                "{stem} ({attempt}){}",
+                extension.as_deref().unwrap_or_default()
+            ))
+        };
+        match tokio::fs::OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&candidate)
+            .await
+        {
+            Ok(file) => break (candidate, file),
+            Err(e) if e.kind() == std::io::ErrorKind::AlreadyExists && attempt < 999 => {
+                attempt += 1;
+            }
+            Err(e) => return Err(EngineError::io(&candidate, e)),
+        }
+    };
     file.write_all(data)
         .await
         .map_err(|e| EngineError::io(&out_path, e))?;
@@ -1737,6 +1998,7 @@ mod tests {
                 port: "mock_secret".into(),
                 data: format!("{data}\r\n"),
                 is_hex: false,
+                literal: false,
             })
         };
         ctrl.feed_data(b"board login: ").await;
@@ -2399,12 +2661,17 @@ mod tests {
         assert!(!absolute.exists());
         assert!(!dir.path().join("outside.bin").exists());
 
-        assert!(
-            write_received_file(&destination, "firmware.bin", b"replacement")
-                .await
-                .is_err()
-        );
+        // A taken name is numbered: the existing file stays, the new one is kept.
+        let second = write_received_file(&destination, "firmware.bin", b"replacement")
+            .await
+            .unwrap();
+        assert_eq!(second, destination.join("firmware (1).bin"));
         assert_eq!(tokio::fs::read(&valid).await.unwrap(), b"first");
+        assert_eq!(tokio::fs::read(&second).await.unwrap(), b"replacement");
+        let third = write_received_file(&destination, "firmware.bin", b"again")
+            .await
+            .unwrap();
+        assert_eq!(third, destination.join("firmware (2).bin"));
     }
 
     #[tokio::test]
@@ -2715,7 +2982,7 @@ mod tests {
             .execute(RequestPayload::RestEnable {
                 bind: None,
                 port: None,
-                token: Some("lan-secret".to_string()),
+                token: Some("lan-secret-of-sixteen".to_string()),
                 tls_cert: Some(pair.cert.clone()),
                 tls_key: None,
             })
@@ -2727,7 +2994,7 @@ mod tests {
             .execute(RequestPayload::RestEnable {
                 bind: None,
                 port: None,
-                token: Some("lan-secret".to_string()),
+                token: Some("lan-secret-of-sixteen".to_string()),
                 tls_cert: None,
                 tls_key: None,
             })
@@ -2989,6 +3256,116 @@ mod tests {
             Some(crate::terminal::TermColor::Index(2))
         );
         drop(device.await);
+    }
+
+    #[tokio::test]
+    async fn the_bytes_of_a_port_are_read_as_they_arrived() {
+        use crate::protocol::BytesWindow;
+        let (engine, dir) = make_test_engine();
+        let path = dir.path().join("bytes.db");
+        let storage = Arc::new(Mutex::new(SqliteStorage::open(&path).unwrap()));
+        let ctrl = open_writable(&engine, "raw_bytes", storage).await;
+        let read = |window: BytesWindow| {
+            let engine = engine.clone();
+            async move {
+                match engine
+                    .execute(RequestPayload::ReadBytes {
+                        port: "raw_bytes".into(),
+                        window,
+                    })
+                    .await
+                    .unwrap()
+                {
+                    ResponsePayload::Bytes(page) => page,
+                    other => panic!("expected Bytes, got {other:?}"),
+                }
+            }
+        };
+
+        // Nothing yet, and a read that does not wait says so at once.
+        let empty = read(BytesWindow::default()).await;
+        assert_eq!(empty.chunks.len(), 0);
+        assert_eq!(
+            (empty.first_id, empty.last_id, empty.next_after_id),
+            (0, 0, 0)
+        );
+
+        // A frame that is not text, with a line ending and a NUL in it.
+        let frame = [0x7e, 0x00, 0xff, b'\r', b'\n', 0x80, 0x7e];
+        ctrl.feed_data(&frame).await;
+        let page = read(BytesWindow {
+            wait_ms: Some(2_000),
+            ..BytesWindow::default()
+        })
+        .await;
+        let got: Vec<u8> = page.chunks.iter().flat_map(|c| c.data.clone()).collect();
+        assert_eq!(got, frame, "every byte, in order, none replaced");
+        assert_eq!(page.next_after_id, page.last_id);
+
+        // Continuing from there waits for what comes next and returns only it.
+        let after = page.next_after_id;
+        let waiting = tokio::spawn(read(BytesWindow {
+            after_id: Some(after),
+            wait_ms: Some(2_000),
+            ..BytesWindow::default()
+        }));
+        tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        ctrl.feed_data(b"\x01\x02").await;
+        let next = waiting.await.unwrap();
+        let got: Vec<u8> = next.chunks.iter().flat_map(|c| c.data.clone()).collect();
+        assert_eq!(got, [0x01, 0x02]);
+        assert!(next.chunks.iter().all(|c| c.id > after));
+
+        // A tail of nothing is the end of the log, where a follow starts.
+        let end = read(BytesWindow {
+            tail_bytes: Some(0),
+            ..BytesWindow::default()
+        })
+        .await;
+        assert_eq!(end.chunks.len(), 0);
+        assert_eq!(end.next_after_id, next.next_after_id);
+    }
+
+    #[tokio::test]
+    async fn a_port_is_taken_by_one_exclusive_operation_at_a_time() {
+        let (engine, _dir) = make_test_engine();
+        let transfer = engine.claim("COM3", "a file transfer").unwrap();
+        // Every clone of the engine sees the same claims.
+        let shared = engine.clone();
+        let refused = shared.claim("COM3", "a chip operation").err().unwrap();
+        assert_eq!(
+            refused.to_string(),
+            "COM3 is busy with a file transfer; try again when it has finished"
+        );
+        // Another port is not affected, and the claim ends with its holder.
+        let _other = engine.claim("COM4", "a macro").unwrap();
+        drop(transfer);
+        let _again = engine.claim("COM3", "a chip operation").unwrap();
+    }
+
+    #[tokio::test]
+    async fn text_that_starts_with_0x_can_be_sent_as_text() {
+        let (engine, dir) = make_test_engine();
+        let storage = Arc::new(Mutex::new(
+            SqliteStorage::open(&dir.path().join("literal.db")).unwrap(),
+        ));
+        let ctrl = open_writable(&engine, "literal", storage).await;
+        let write = |literal: bool| {
+            engine.execute(RequestPayload::WriteData {
+                port: "literal".into(),
+                data: "0x41".into(),
+                is_hex: false,
+                literal,
+            })
+        };
+        write(false).await.unwrap();
+        assert_eq!(
+            ctrl.drain_written().await,
+            b"A",
+            "decoded, as it always was"
+        );
+        write(true).await.unwrap();
+        assert_eq!(ctrl.drain_written().await, b"0x41", "the four characters");
     }
 
     #[tokio::test]

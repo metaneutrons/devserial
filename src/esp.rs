@@ -116,7 +116,11 @@ impl ProgressCallbacks for LineProgress<'_> {
         self.total = total;
         self.reached = 0;
         self.report
-            .line(format!("Writing {total} bytes at {addr:#x}"));
+            // espflash counts blocks here, not bytes: `total` is the number of
+            // chunks it will send (FlashTarget::write_segment). The line used
+            // to call them bytes, which made a 1 MiB image read as a few
+            // hundred bytes.
+            .line(format!("Writing at {addr:#x}, {total} blocks"));
     }
 
     fn update(&mut self, current: usize) {
@@ -196,6 +200,17 @@ fn connect(
     reset: EspResetBefore,
     report: &mut Report,
 ) -> Result<Flasher, String> {
+    // Without synchronization the chip cannot be asked what it is, and the
+    // library then needs to be told, which no request of devserial can do.
+    // Said here, before the port is opened, in place of the library's own
+    // error after it.
+    if reset == EspResetBefore::NoResetNoSync {
+        return Err(format!(
+            "the reset `no-reset-no-sync` cannot be used on {port}: without synchronization \
+             the chip type has to be given, and devserial has no way to give it. Use \
+             `no-reset` for a loader that is already running. The port was not touched."
+        ));
+    }
     let serial = serialport::new(port, CONNECT_BAUD)
         .flow_control(FlowControl::None)
         .open_native()
@@ -637,34 +652,40 @@ fn flash_blocking(
     let mut flasher = connect(port, baud, reset, &mut report)?;
     describe(&mut flasher, &mut report)?;
 
-    let chip = flasher.chip();
-    let metadata = Metadata::from_bytes(Some(&elf));
-    if let Some(built_for) = metadata.chip_name()
-        && !built_for.eq_ignore_ascii_case(&chip.to_string())
-    {
-        return Err(format!(
-            "this firmware is built for {built_for}, the chip on {port} is {chip}"
-        ));
-    }
-    if !flasher.secure_download_mode() {
-        let wanted = metadata.min_chip_revision().unwrap_or(0);
-        if wanted > 0 {
-            flasher
-                .verify_minimum_revision(wanted)
-                .map_err(|error| error.to_string())?;
+    // Everything up to the write can still fail without the chip having
+    // been changed: the wrong chip, a revision too old, a layout that does
+    // not fit. The chip then runs its application again.
+    let prepared = (|| {
+        let chip = flasher.chip();
+        let metadata = Metadata::from_bytes(Some(&elf));
+        if let Some(built_for) = metadata.chip_name()
+            && !built_for.eq_ignore_ascii_case(&chip.to_string())
+        {
+            return Err(format!(
+                "this firmware is built for {built_for}, the chip on {port} is {chip}"
+            ));
         }
-    }
+        if !flasher.secure_download_mode() {
+            let wanted = metadata.min_chip_revision().unwrap_or(0);
+            if wanted > 0 {
+                flasher
+                    .verify_minimum_revision(wanted)
+                    .map_err(|error| error.to_string())?;
+            }
+        }
 
-    let xtal = chip
-        .xtal_frequency(flasher.connection())
-        .map_err(|error| format!("could not read the crystal frequency: {error}"))?;
-    let size = flasher
-        .flash_detect()
-        .ok()
-        .flatten()
-        .unwrap_or_else(FlashSize::default);
-    flasher.set_flash_size(layout.size_for(size));
-    let image = build_image(&elf, chip, xtal, size, &layout)?;
+        let xtal = chip
+            .xtal_frequency(flasher.connection())
+            .map_err(|error| format!("could not read the crystal frequency: {error}"))?;
+        let size = flasher
+            .flash_detect()
+            .ok()
+            .flatten()
+            .unwrap_or_else(FlashSize::default);
+        flasher.set_flash_size(layout.size_for(size));
+        build_image(&elf, chip, xtal, size, &layout)
+    })();
+    let image = unchanged(&mut flasher, &mut report, prepared)?;
 
     for line in layout.describe() {
         report.line(line);
@@ -672,7 +693,7 @@ fn flash_blocking(
     report.line(format!("Flashing {}", firmware.display()));
     flasher
         .load_image_to_flash(&mut LineProgress::new(&mut report), image.into())
-        .map_err(|error| format!("flashing failed: {error}"))?;
+        .map_err(|error| format!("flashing failed: {error}. {STILL_IN_LOADER}"))?;
     report.line("Flashing has completed");
     Ok(report.into_output())
 }
@@ -707,6 +728,30 @@ fn build_image<'a>(
         layout.target_app_partition.as_deref(),
     )
     .map_err(|error| format!("could not build the flash image: {error}. Nothing was written."))
+}
+
+/// Size of a flash sector, the unit in which the flash is erased.
+const FLASH_SECTOR: u32 = 0x1000;
+
+/// Said after a write or an erase that failed part way. The chip is left in
+/// its loader on purpose: what is on the flash is no longer whole, and
+/// starting it would run that.
+const STILL_IN_LOADER: &str = "The chip is still in its loader and its flash may be incomplete: \
+                               run the operation again, or reset the board to start what is on it";
+
+/// Pass a result on, and when it is an error that came before the chip was
+/// changed, let the chip run its application again first. Without this an
+/// operation refused after the connect left the board in its loader, silent
+/// until someone reset it.
+fn unchanged<T>(
+    flasher: &mut Flasher,
+    report: &mut Report,
+    result: Result<T, String>,
+) -> Result<T, String> {
+    if result.is_err() {
+        restart(flasher, report);
+    }
+    result
 }
 
 /// Let the chip leave the loader and run its application again.
@@ -768,7 +813,7 @@ pub async fn erase_flash_with_progress(
         report.line("Erasing the flash");
         flasher
             .erase_flash()
-            .map_err(|error| format!("erasing failed: {error}"))?;
+            .map_err(|error| format!("erasing failed: {error}. {STILL_IN_LOADER}"))?;
         report.line("Flash has been erased");
         restart(&mut flasher, &mut report);
         Ok(report.into_output())
@@ -795,9 +840,37 @@ pub async fn write_bin(
         let mut report = Report::new(None);
         let mut flasher = connect(&port, None, reset, &mut report)?;
         describe(&mut flasher, &mut report)?;
+        // A file that runs past the end of the flash is refused before a
+        // byte is written. What the chip does with such a write is not
+        // something to find out on a board.
+        let fits = match flasher.flash_detect() {
+            Ok(Some(size)) => {
+                let end = u64::from(address) + data.len() as u64;
+                if end > u64::from(size.size()) {
+                    Err(format!(
+                        "{} bytes at {address:#x} end at {end:#x}, past the end of the flash \
+                         ({:#x}). Nothing was written. An address without `0x` is read as \
+                         decimal.",
+                        data.len(),
+                        size.size()
+                    ))
+                } else {
+                    Ok(())
+                }
+            }
+            // A chip that does not report its size is written as before.
+            Ok(None) | Err(_) => Ok(()),
+        };
+        unchanged(&mut flasher, &mut report, fits)?;
+        if address % FLASH_SECTOR != 0 {
+            report.line(format!(
+                "Note: {address:#x} is not on a {FLASH_SECTOR:#x} boundary. The flash is erased \
+                 in whole sectors, so the bytes before it in its sector are erased as well."
+            ));
+        }
         flasher
             .write_bin_to_flash(address, &data, &mut LineProgress::new(&mut report))
-            .map_err(|error| format!("writing failed: {error}"))?;
+            .map_err(|error| format!("writing failed: {error}. {STILL_IN_LOADER}"))?;
         report.line("Binary successfully written to flash");
         Ok(report.into_output())
     })
@@ -868,6 +941,7 @@ fn read_range(
 /// A read never replaces a file: a backup is the last thing to overwrite by
 /// accident. The checks come before the chip is touched.
 fn read_target(file: &str) -> Result<(PathBuf, PathBuf, PathBuf), String> {
+    static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     let target = PathBuf::from(file);
     if !target.is_absolute() {
         return Err(format!(
@@ -890,11 +964,69 @@ fn read_target(file: &str) -> Result<(PathBuf, PathBuf, PathBuf), String> {
         .parent()
         .filter(|folder| folder.is_dir())
         .ok_or_else(|| format!("the folder of {file} does not exist"))?;
+    // Names of this read alone. Fixed names (`dump.bin.part`) let two reads
+    // into the same file write into one another, and removed a file of that
+    // name that the user had put there.
+    let unique = format!(
+        "{}-{}",
+        std::process::id(),
+        NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+    );
     Ok((
         target.clone(),
-        folder.join(format!("{name}.part")),
-        folder.join(format!("{name}.piece")),
+        folder.join(format!(".{name}.{unique}.part")),
+        folder.join(format!(".{name}.{unique}.piece")),
     ))
+}
+
+/// Put the finished read at `target`, unless a file has appeared there.
+///
+/// The check in [`read_target`] comes before a read that can take an hour, and
+/// a rename replaces whatever is there by then. A hard link does not: it fails
+/// when the name is taken. A file system without hard links gets a copy into
+/// a file that is created only if it does not exist.
+fn place_new(partial: &Path, target: &Path) -> Result<(), Placed> {
+    match std::fs::hard_link(partial, target) {
+        Ok(()) => {
+            let _ = std::fs::remove_file(partial);
+            Ok(())
+        }
+        Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => Err(Placed::Taken),
+        Err(_) => {
+            let mut out = std::fs::OpenOptions::new()
+                .write(true)
+                .create_new(true)
+                .open(target)
+                .map_err(|error| {
+                    if error.kind() == std::io::ErrorKind::AlreadyExists {
+                        Placed::Taken
+                    } else {
+                        Placed::Failed(error.to_string())
+                    }
+                })?;
+            let copied = std::fs::File::open(partial)
+                .and_then(|mut from| std::io::copy(&mut from, &mut out))
+                .and_then(|_| out.sync_all());
+            match copied {
+                Ok(()) => {
+                    let _ = std::fs::remove_file(partial);
+                    Ok(())
+                }
+                Err(error) => {
+                    drop(out);
+                    let _ = std::fs::remove_file(target);
+                    Err(Placed::Failed(error.to_string()))
+                }
+            }
+        }
+    }
+}
+
+/// Why the finished read is not at its name.
+enum Placed {
+    /// Another file got the name during the read; the read stays where it is.
+    Taken,
+    Failed(String),
 }
 
 /// Read the flash into a file.
@@ -927,12 +1059,16 @@ pub async fn read_flash(
         let mut report = Report::new(None);
         let mut flasher = connect(&port, baud, reset, &mut report)?;
         describe(&mut flasher, &mut report)?;
-        let size = flasher
+        // Reading changes nothing on the chip, so whatever fails here, the
+        // chip goes back to its application.
+        let range = flasher
             .flash_detect()
-            .map_err(|error| format!("could not read the size of the flash: {error}"))?
-            .ok_or("the chip does not report the size of its flash")?
-            .size();
-        let (start, length) = read_range(address.as_deref(), length.as_deref(), size)?;
+            .map_err(|error| format!("could not read the size of the flash: {error}"))
+            .and_then(|size| {
+                size.ok_or_else(|| "the chip does not report the size of its flash".to_string())
+            })
+            .and_then(|size| read_range(address.as_deref(), length.as_deref(), size.size()));
+        let (start, length) = unchanged(&mut flasher, &mut report, range)?;
         report.line(format!(
             "Reading {length} bytes from {start:#x} to {}",
             target.display()
@@ -943,17 +1079,32 @@ pub async fn read_flash(
             (&partial, &piece),
             &mut report,
         )
+        .map_err(|error| (error, false))
         .and_then(|()| {
-            std::fs::rename(&partial, &target).map_err(|error| {
-                format!("could not move the result to {}: {error}", target.display())
+            place_new(&partial, &target).map_err(|placed| match placed {
+                // An hour of reading is not thrown away for a name.
+                Placed::Taken => (
+                    format!(
+                        "{} was created while the flash was read, and a read does not \
+                         overwrite a file. The read is complete and kept as {}",
+                        target.display(),
+                        partial.display()
+                    ),
+                    true,
+                ),
+                Placed::Failed(error) => (
+                    format!("could not move the result to {}: {error}", target.display()),
+                    false,
+                ),
             })
         });
-        // Whatever the outcome, no temporary file stays behind.
+        // No temporary file stays behind, except a complete read kept above.
         let _ = std::fs::remove_file(&piece);
-        if result.is_err() {
+        if let Err((_, false)) = result {
             let _ = std::fs::remove_file(&partial);
         }
-        result?;
+        let result = result.map_err(|(error, _)| error);
+        unchanged(&mut flasher, &mut report, result)?;
         report.line(format!("Read {length} bytes into {}", target.display()));
         restart(&mut flasher, &mut report);
         Ok(report.into_output())
@@ -969,7 +1120,10 @@ fn read_pieces(
     report: &mut Report,
 ) -> Result<(), String> {
     use std::io::Write;
-    let mut out = std::fs::File::create(part)
+    let mut out = std::fs::OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(part)
         .map_err(|error| format!("could not create {}: {error}", part.display()))?;
     let mut done = 0;
     while done < length {
@@ -1030,8 +1184,14 @@ mod tests {
         let new = folder.path().join("dump.bin");
         let (target, part, piece) = read_target(new.to_str().unwrap()).unwrap();
         assert_eq!(target, new);
-        assert_eq!(part, folder.path().join("dump.bin.part"));
-        assert_eq!(piece, folder.path().join("dump.bin.piece"));
+        // Hidden, beside the target, and of this read alone.
+        let name = |path: &Path| path.file_name().unwrap().to_string_lossy().into_owned();
+        assert_eq!(part.parent(), Some(folder.path()));
+        assert!(name(&part).starts_with(".dump.bin."));
+        assert_eq!(part.extension().unwrap(), "part");
+        assert_eq!(piece.extension().unwrap(), "piece");
+        let (_, other, _) = read_target(new.to_str().unwrap()).unwrap();
+        assert_ne!(part, other, "a second read gets other names");
         // Counter-probes: relative, existing, and in a folder that is not there.
         assert!(read_target("dump.bin").unwrap_err().contains("absolute"));
         std::fs::write(&new, b"a backup").unwrap();
@@ -1046,6 +1206,24 @@ mod tests {
                 .unwrap_err()
                 .contains("folder")
         );
+    }
+
+    #[test]
+    fn a_finished_read_does_not_replace_a_file_that_appeared_meanwhile() {
+        let folder = tempfile::tempdir().unwrap();
+        let target = folder.path().join("dump.bin");
+        let partial = folder.path().join(".dump.bin.1.part");
+
+        std::fs::write(&partial, b"flash").unwrap();
+        assert!(place_new(&partial, &target).is_ok());
+        assert_eq!(std::fs::read(&target).unwrap(), b"flash");
+        assert!(!partial.exists());
+
+        // Someone saved a file under the name while the read ran.
+        std::fs::write(&partial, b"second read").unwrap();
+        assert!(matches!(place_new(&partial, &target), Err(Placed::Taken)));
+        assert_eq!(std::fs::read(&target).unwrap(), b"flash");
+        assert_eq!(std::fs::read(&partial).unwrap(), b"second read");
     }
 
     #[tokio::test]
@@ -1119,7 +1297,7 @@ mod tests {
         while let Ok(line) = lines.try_recv() {
             seen.push(line.text);
         }
-        assert_eq!(seen.first().unwrap(), "Writing 1000 bytes at 0x10000");
+        assert_eq!(seen.first().unwrap(), "Writing at 0x10000, 1000 blocks");
         assert_eq!(seen.iter().filter(|line| line.ends_with('%')).count(), 10);
         assert!(seen.contains(&"  100%".to_string()));
         assert_eq!(seen.last().unwrap(), "Written");

@@ -122,6 +122,52 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS lines (
         data BLOB NOT NULL
     );";
 
+/// Running totals of the `lines` table, kept by triggers.
+///
+/// The byte total was a `SUM` over every payload, a scan of the whole buffer,
+/// and it ran on every status request while the port's storage lock was held,
+/// so the reader's next insert waited for it. On a buffer of millions of lines
+/// that is seconds. The triggers live in the file, so they also count what an
+/// older devserial or another process writes. The first open of an existing
+/// file counts once, in the same transaction that creates the triggers, so no
+/// insert falls between the count and the first trigger.
+const TOTALS_TABLE: &str = "CREATE TABLE IF NOT EXISTS line_totals (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        lines INTEGER NOT NULL,
+        bytes INTEGER NOT NULL
+    );";
+
+const TOTALS_TRIGGERS: &str = "
+    CREATE TRIGGER IF NOT EXISTS line_totals_insert AFTER INSERT ON lines BEGIN
+        UPDATE line_totals SET lines = lines + 1,
+            bytes = bytes + LENGTH(CAST(NEW.payload AS BLOB)) WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS line_totals_delete AFTER DELETE ON lines BEGIN
+        UPDATE line_totals SET lines = lines - 1,
+            bytes = bytes - LENGTH(CAST(OLD.payload AS BLOB)) WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS line_totals_update AFTER UPDATE OF payload ON lines BEGIN
+        UPDATE line_totals SET bytes = bytes - LENGTH(CAST(OLD.payload AS BLOB))
+            + LENGTH(CAST(NEW.payload AS BLOB)) WHERE id = 1;
+    END;";
+
+/// Create the totals and their triggers, counting once if they are new.
+fn ensure_totals(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(TOTALS_TABLE)?;
+    let present: i64 = tx.query_row("SELECT COUNT(*) FROM line_totals", [], |r| r.get(0))?;
+    if present == 0 {
+        tx.execute(
+            "INSERT INTO line_totals (id, lines, bytes)
+                SELECT 1, COUNT(*), COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) FROM lines",
+            [],
+        )?;
+    }
+    tx.execute_batch(TOTALS_TRIGGERS)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// SQLite-backed storage for a single port's serial data.
 ///
 /// Maintains separate connections for writing and reading to maximize concurrency
@@ -139,13 +185,20 @@ impl SqliteStorage {
     /// Returns error if the database cannot be opened or initialized.
     pub fn open(path: &Path) -> Result<Self, StorageError> {
         if let Some(parent) = path.parent() {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::create_private_dir(parent)?;
         }
 
-        let write_conn = Connection::open(path)?;
+        let existed = path.exists();
+        let mut write_conn = Connection::open(path)?;
+        // The write-ahead and shared-memory files copy the mode of the main
+        // file, so restricting it once covers all three.
+        if !existed {
+            crate::paths::restrict_to_owner(path)?;
+        }
         write_conn.execute_batch(WRITE_PRAGMAS)?;
         write_conn.execute_batch(PRAGMAS)?;
         write_conn.execute_batch(SCHEMA)?;
+        ensure_totals(&mut write_conn)?;
 
         let read_conn = Connection::open(path)?;
         read_conn.execute_batch(PRAGMAS)?;
@@ -170,7 +223,7 @@ impl SqliteStorage {
         let mem_id = NEXT_MEM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let uri = format!("file:devserial_mem_{mem_id}?mode=memory&cache=shared");
 
-        let write_conn = Connection::open_with_flags(
+        let mut write_conn = Connection::open_with_flags(
             &uri,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -178,6 +231,7 @@ impl SqliteStorage {
         )?;
         write_conn.execute_batch(PRAGMAS)?;
         write_conn.execute_batch(SCHEMA)?;
+        ensure_totals(&mut write_conn)?;
 
         let read_conn = Connection::open_with_flags(
             &uri,
@@ -363,6 +417,106 @@ impl SqliteStorage {
         Ok(chunks)
     }
 
+    /// Chunks of the raw log after `after_id`, oldest first, up to
+    /// `max_bytes` in whole chunks: at least one when there is one, however
+    /// large it is. `since_ns` leaves out what arrived at or before it.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn read_chunks(
+        &self,
+        after_id: i64,
+        since_ns: Option<i64>,
+        max_bytes: u64,
+    ) -> Result<Vec<crate::protocol::RawChunk>, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let mut stmt = conn.prepare_cached(
+            "SELECT id, timestamp_ns, data FROM raw_chunks
+             WHERE id > ?1 AND timestamp_ns > ?2 ORDER BY id",
+        )?;
+        // Stepped by hand and stopped at the size limit, so that a read from
+        // the start of a full log does not load all of it for one page.
+        let mut rows = stmt.query(params![after_id, since_ns.unwrap_or(i64::MIN)])?;
+        let mut chunks = Vec::new();
+        let mut total: u64 = 0;
+        while let Some(row) = rows.next()? {
+            let data: Vec<u8> = row.get(2)?;
+            total = total.saturating_add(data.len() as u64);
+            if total > max_bytes && !chunks.is_empty() {
+                break;
+            }
+            chunks.push(crate::protocol::RawChunk {
+                id: row.get(0)?,
+                timestamp_ns: row.get(1)?,
+                data,
+            });
+        }
+        drop(rows);
+        drop(stmt);
+        drop(conn);
+        Ok(chunks)
+    }
+
+    /// The id before the newest chunks that together hold at most
+    /// `max_bytes`: what to read after to get that tail. When the newest
+    /// chunk alone is larger, it is the tail.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn chunk_tail_start(&self, max_bytes: u64) -> Result<i64, StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let newest = || {
+            conn.query_row("SELECT COALESCE(MAX(id), 0) FROM raw_chunks", [], |row| {
+                row.get::<_, i64>(0)
+            })
+        };
+        if max_bytes == 0 {
+            // No tail at all: what comes after the newest chunk.
+            let start = newest()?;
+            drop(conn);
+            return Ok(start);
+        }
+        let limit = i64::try_from(max_bytes).unwrap_or(i64::MAX);
+        let first: Option<i64> = conn.query_row(
+            "SELECT MIN(id) FROM (
+                 SELECT id, SUM(LENGTH(data)) OVER (ORDER BY id DESC) AS total
+                 FROM raw_chunks)
+             WHERE total <= ?1",
+            params![limit],
+            |row| row.get(0),
+        )?;
+        let start = match first {
+            Some(id) => id - 1,
+            None => newest()? - 1,
+        };
+        drop(conn);
+        Ok(start.max(0))
+    }
+
+    /// The oldest and the newest chunk id held, `(0, 0)` for an empty log.
+    ///
+    /// # Errors
+    /// Returns error on `SQLite` failure.
+    pub fn chunk_id_range(&self) -> Result<(i64, i64), StorageError> {
+        let conn = self
+            .read_conn
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let range = conn.query_row(
+            "SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) FROM raw_chunks",
+            [],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?;
+        drop(conn);
+        Ok(range)
+    }
+
     /// Bytes held in the raw log.
     ///
     /// # Errors
@@ -457,15 +611,15 @@ impl SqliteStorage {
                 .read_conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let total_lines =
-                count_as_u64(
-                    conn.query_row("SELECT COUNT(*) FROM lines", [], |r| r.get::<_, i64>(0))?,
-                )?;
-            let total_bytes = count_as_u64(conn.query_row(
-                "SELECT COALESCE(SUM(LENGTH(payload)), 0) FROM lines",
+            // Bytes, not characters: `LENGTH` of text stops at a NUL, so the
+            // triggers count the payload cast to a blob.
+            let (lines, bytes) = conn.query_row(
+                "SELECT lines, bytes FROM line_totals WHERE id = 1",
                 [],
-                |r| r.get::<_, i64>(0),
-            )?)?;
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?;
+            let total_lines = count_as_u64(lines)?;
+            let total_bytes = count_as_u64(bytes)?;
             let last_timestamp_ns: Option<i64> =
                 conn.query_row("SELECT MAX(timestamp_ns) FROM lines", [], |r| r.get(0))?;
             drop(conn);
@@ -492,13 +646,9 @@ impl SqliteStorage {
         time_range: Option<TimeRange>,
         limit: u32,
     ) -> Result<Vec<StoredLine>, StorageError> {
-        // LIKE metacharacters are data in substring mode, not user-supplied
-        // pattern syntax. Regex mode is the explicit pattern-search surface.
-        let escaped = query
-            .replace('\\', "\\\\")
-            .replace('%', "\\%")
-            .replace('_', "\\_");
-        let pattern = format!("%{escaped}%");
+        // `instr` on BLOBs compares bytes: it has no pattern syntax to escape,
+        // does not stop at an embedded NUL and does not fold case, which
+        // `LIKE` would do for ASCII only.
         let conn = self
             .read_conn
             .lock()
@@ -507,19 +657,19 @@ impl SqliteStorage {
         let res = if let Some(tr) = time_range {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, timestamp_ns, payload FROM lines \
-                 WHERE payload LIKE ?1 ESCAPE '\\' AND timestamp_ns >= ?2 AND timestamp_ns <= ?3 \
+                 WHERE instr(CAST(payload AS BLOB), CAST(?1 AS BLOB)) > 0 AND timestamp_ns >= ?2 AND timestamp_ns <= ?3 \
                  ORDER BY id LIMIT ?4",
             )?;
-            let rows = stmt.query_map(params![pattern, tr.start_ns, tr.end_ns, limit], map_row)?;
+            let rows = stmt.query_map(params![query, tr.start_ns, tr.end_ns, limit], map_row)?;
             let r = rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
             drop(stmt);
             r
         } else {
             let mut stmt = conn.prepare_cached(
                 "SELECT id, timestamp_ns, payload FROM lines \
-                 WHERE payload LIKE ?1 ESCAPE '\\' ORDER BY id LIMIT ?2",
+                 WHERE instr(CAST(payload AS BLOB), CAST(?1 AS BLOB)) > 0 ORDER BY id LIMIT ?2",
             )?;
-            let rows = stmt.query_map(params![pattern, limit], map_row)?;
+            let rows = stmt.query_map(params![query, limit], map_row)?;
             let r = rows.collect::<Result<Vec<_>, _>>().map_err(Into::into);
             drop(stmt);
             r
@@ -567,8 +717,23 @@ impl SqliteStorage {
             Self::archive_to(&conn, archive)?;
         }
 
-        conn.execute_batch("DELETE FROM lines; DELETE FROM raw_chunks; VACUUM;")?;
+        let tx = conn.unchecked_transaction()?;
+        tx.execute_batch("DELETE FROM lines; DELETE FROM raw_chunks;")?;
+        tx.commit()?;
+        Self::compact_and_truncate(&conn)?;
         drop(conn);
+        Ok(())
+    }
+
+    /// Compact the file and empty the write-ahead log, so deleted rows do not
+    /// stay readable in free pages or in the log.
+    ///
+    /// `VACUUM` cannot run inside a transaction, so callers commit first.
+    fn compact_and_truncate(conn: &rusqlite::Connection) -> Result<(), StorageError> {
+        conn.execute_batch("VACUUM;")?;
+        // The checkpoint can be refused while a reader is busy; the deletion
+        // has happened either way, so that is not an error of the caller.
+        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
         Ok(())
     }
 
@@ -577,7 +742,7 @@ impl SqliteStorage {
         if let Some(parent) = archive.parent()
             && !parent.as_os_str().is_empty()
         {
-            std::fs::create_dir_all(parent)?;
+            crate::paths::create_private_dir(parent)?;
         }
         if archive.exists() {
             return Err(StorageError::ArchiveExists(archive.to_path_buf()));
@@ -587,6 +752,7 @@ impl SqliteStorage {
         // silently drop the newest lines.
         let target = archive.to_string_lossy().replace('\'', "''");
         conn.execute_batch(&format!("VACUUM INTO '{target}';"))?;
+        crate::paths::restrict_to_owner(archive)?;
         Ok(())
     }
 
@@ -643,16 +809,17 @@ impl SqliteStorage {
             Self::archive_to(&conn, archive)?;
         }
 
-        Self::delete_raw_around(&conn, bound, through)?;
+        // One transaction, so a failure cannot leave the raw bytes gone and
+        // the lines still there, or the other way round.
+        let tx = conn.unchecked_transaction()?;
+        Self::delete_raw_around(&tx, bound, through)?;
         let (condition, parameters) = bound.clause(through);
-        let deleted = conn.execute(
+        let deleted = tx.execute(
             &format!("DELETE FROM lines WHERE {condition}"),
             rusqlite::params_from_iter(parameters),
         )?;
-        conn.execute_batch("VACUUM;")?;
-        // The checkpoint can be refused while a reader is busy; the deletion
-        // has happened either way, so that is not an error of this call.
-        let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+        tx.commit()?;
+        Self::compact_and_truncate(&conn)?;
         drop(conn);
         count_as_u64(i64::try_from(deleted).unwrap_or(i64::MAX))
     }
@@ -679,8 +846,24 @@ impl SqliteStorage {
                 )
                 .optional()?)
         };
-        let Some(anchor) = at(bound.id())? else {
-            return Ok(());
+        // The line the cut is made at is the bound itself. When it is gone
+        // (deleted earlier, or a stale id), the nearest line that survives on
+        // the kept side stands in for it, so the raw bytes still follow the
+        // lines. With no such line, everything on the deleted side goes.
+        let nearest = |sql: &str| -> Result<Option<i64>, StorageError> {
+            Ok(conn
+                .query_row(sql, params![bound.id()], |r| r.get(0))
+                .optional()?)
+        };
+        let anchor = match bound {
+            LineBound::Above(_) => {
+                nearest("SELECT timestamp_ns FROM lines WHERE id >= ?1 ORDER BY id LIMIT 1")?
+                    .unwrap_or(i64::MAX)
+            }
+            LineBound::Below(_) => {
+                nearest("SELECT timestamp_ns FROM lines WHERE id <= ?1 ORDER BY id DESC LIMIT 1")?
+                    .unwrap_or(i64::MIN)
+            }
         };
         match (bound, through) {
             (LineBound::Above(_), _) => conn.execute(
@@ -1419,6 +1602,85 @@ mod tests {
     }
 
     #[test]
+    fn the_totals_follow_every_change_and_an_old_file_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.db");
+        let totals = |s: &SqliteStorage| {
+            let stats = s.get_stats().unwrap();
+            (stats.total_lines, stats.total_bytes)
+        };
+        {
+            let s = SqliteStorage::open(&path).unwrap();
+            s.insert_lines(&[(1, "abc"), (2, "a\0b"), (3, "ä")])
+                .unwrap();
+            assert_eq!(totals(&s), (3, 8));
+            s.trim_lines(2).unwrap();
+            assert_eq!(totals(&s), (2, 5));
+            // A file written before the totals existed: drop them and the
+            // triggers, add a line nobody counts.
+            s.write_conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "DROP TRIGGER line_totals_insert; DROP TRIGGER line_totals_delete;
+                     DROP TRIGGER line_totals_update; DROP TABLE line_totals;
+                     INSERT INTO lines (timestamp_ns, payload) VALUES (4, 'xyz');",
+                )
+                .unwrap();
+        }
+        let s = SqliteStorage::open(&path).unwrap();
+        assert_eq!(totals(&s), (3, 8), "counted on open");
+        drop(s);
+        let s = SqliteStorage::open(&path).unwrap();
+        assert_eq!(totals(&s), (3, 8), "and not counted twice");
+        s.clear(None).unwrap();
+        assert_eq!(totals(&s), (0, 0));
+    }
+
+    #[test]
+    fn the_raw_log_is_read_in_whole_chunks_up_to_a_size() {
+        let storage = make_storage();
+        assert_eq!(storage.chunk_id_range().unwrap(), (0, 0));
+        assert_eq!(storage.chunk_tail_start(100).unwrap(), 0);
+        storage
+            .insert_chunks(&[(10, &[0xff, 0x00, b'a'][..]), (20, b"bc"), (30, b"defgh")])
+            .unwrap();
+        assert_eq!(storage.chunk_id_range().unwrap(), (1, 3));
+
+        let data = |chunks: &[crate::protocol::RawChunk]| -> Vec<Vec<u8>> {
+            chunks.iter().map(|chunk| chunk.data.clone()).collect()
+        };
+        // Everything fits.
+        let all = storage.read_chunks(0, None, 1024).unwrap();
+        assert_eq!(
+            data(&all),
+            [vec![0xff, 0x00, b'a'], b"bc".to_vec(), b"defgh".to_vec()]
+        );
+        assert_eq!((all[0].id, all[0].timestamp_ns), (1, 10));
+        // Five bytes hold the first two chunks and not a part of the third.
+        assert_eq!(data(&storage.read_chunks(0, None, 5).unwrap()).len(), 2);
+        // A chunk larger than the limit still comes, alone.
+        assert_eq!(
+            data(&storage.read_chunks(2, None, 1).unwrap()),
+            [b"defgh".to_vec()]
+        );
+        // After the newest there is nothing.
+        assert_eq!(storage.read_chunks(3, None, 1024).unwrap().len(), 0);
+        // Only what arrived after the time given.
+        assert_eq!(
+            data(&storage.read_chunks(0, Some(20), 1024).unwrap()),
+            [b"defgh".to_vec()]
+        );
+
+        // The tail: seven bytes are the last two chunks, four not even the
+        // last one, which is then the tail, and none is the end of the log.
+        assert_eq!(storage.chunk_tail_start(7).unwrap(), 1);
+        assert_eq!(storage.chunk_tail_start(4).unwrap(), 2);
+        assert_eq!(storage.chunk_tail_start(0).unwrap(), 3);
+        assert_eq!(storage.chunk_tail_start(u64::MAX).unwrap(), 0);
+    }
+
+    #[test]
     fn the_raw_log_keeps_bytes_as_they_came_and_trims_from_the_oldest() {
         let storage = make_storage();
         storage
@@ -1461,5 +1723,118 @@ mod tests {
         assert_eq!(storage.raw_tail(u64::MAX).unwrap(), [b"old\n".to_vec()]);
         storage.clear(None).unwrap();
         assert_eq!(storage.raw_bytes().unwrap(), 0);
+    }
+
+    fn sparse_capture() -> SqliteStorage {
+        // Lines 2 and 4 are missing, as after an earlier deletion or on a
+        // mirror that holds only some ids.
+        let storage = make_storage();
+        let line = |id: i64, ts: i64| StoredLine {
+            id,
+            timestamp_ns: ts,
+            payload: format!("line {id}"),
+        };
+        storage
+            .insert_with_ids(&[line(1, 10), line(3, 30), line(5, 50)])
+            .unwrap();
+        storage
+            .insert_chunks(&[
+                (10, b"a".as_slice()),
+                (20, b"b"),
+                (30, b"c"),
+                (40, b"d"),
+                (50, b"e"),
+            ])
+            .unwrap();
+        storage
+    }
+
+    #[test]
+    fn a_missing_anchor_cuts_the_raw_bytes_at_the_nearest_kept_line() {
+        // Above(2): line 3 is the nearest survivor at or after the id.
+        let storage = sparse_capture();
+        assert_eq!(
+            storage
+                .delete_around(LineBound::Above(2), None, None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            storage.raw_tail(u64::MAX).unwrap(),
+            [b"d".to_vec(), b"e".to_vec()]
+        );
+
+        // Below(4): line 3 is the nearest survivor at or before the id.
+        let storage = sparse_capture();
+        assert_eq!(
+            storage
+                .delete_around(LineBound::Below(4), None, None)
+                .unwrap(),
+            1
+        );
+        assert_eq!(
+            storage.raw_tail(u64::MAX).unwrap(),
+            [b"a".to_vec(), b"b".to_vec()]
+        );
+    }
+
+    #[test]
+    fn a_missing_anchor_with_no_kept_line_deletes_all_raw_bytes_on_that_side() {
+        let storage = sparse_capture();
+        storage
+            .delete_around(LineBound::Above(9), None, None)
+            .unwrap();
+        assert_eq!(storage.line_count().unwrap(), 0);
+        assert_eq!(storage.raw_bytes().unwrap(), 0);
+
+        let storage = sparse_capture();
+        storage
+            .delete_around(LineBound::Below(0), None, None)
+            .unwrap();
+        assert_eq!(storage.line_count().unwrap(), 0);
+        assert_eq!(storage.raw_bytes().unwrap(), 0);
+    }
+
+    #[test]
+    fn clear_empties_the_write_ahead_log_too() {
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("capture.db");
+        let storage = SqliteStorage::open(&path).expect("storage");
+        storage.insert_lines(&[(1, "secret-WAL-text")]).unwrap();
+        storage.clear(None).unwrap();
+        let mut log = path.as_os_str().to_owned();
+        log.push("-wal");
+        let size = std::fs::metadata(Path::new(&log)).map_or(0, |m| m.len());
+        assert_eq!(size, 0, "the log still holds the cleared lines");
+    }
+
+    #[test]
+    fn sizes_and_search_count_bytes_past_a_nul() {
+        let s = make_storage();
+        s.insert_lines(&[(1, "ab\0cd"), (2, "Caf\u{e9}")]).unwrap();
+        // 5 bytes plus 5 bytes (the accent takes two).
+        assert_eq!(s.get_stats().unwrap().total_bytes, 10);
+        let found = s.search_substring("cd", None, 10).unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].id, 1);
+        // An empty query matches every line, as the previous pattern did.
+        assert_eq!(s.search_substring("", None, 10).unwrap().len(), 2);
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn new_database_files_and_archives_are_owner_only() {
+        use std::os::unix::fs::PermissionsExt;
+        let directory = tempfile::tempdir().unwrap();
+        let path = directory.path().join("data").join("capture.db");
+        let storage = SqliteStorage::open(&path).expect("storage");
+        storage.insert_lines(&[(1, "x")]).unwrap();
+        let archive = directory.path().join("arch").join("copy.db");
+        storage.clear(Some(&archive)).unwrap();
+        let mode = |p: &Path| std::fs::metadata(p).unwrap().permissions().mode() & 0o777;
+        assert_eq!(mode(&path), 0o600);
+        assert_eq!(mode(&archive), 0o600);
+        assert_eq!(mode(path.parent().unwrap()), 0o700);
+        assert_eq!(mode(archive.parent().unwrap()), 0o700);
     }
 }

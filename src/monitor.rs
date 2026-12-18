@@ -51,6 +51,36 @@ type RestWorkerMessage = (
 #[cfg(feature = "rest")]
 type RestWorkerReceiver = std::sync::mpsc::Receiver<RestWorkerMessage>;
 
+/// Whether a window may consume a native menu request.
+///
+/// Every window polls the same process-wide flag, so without this the first
+/// window to render took Cmd+K, Cmd+E and the others, whichever one the user
+/// was in. The focused window takes it; when no window reports focus (some
+/// platforms never do), the root window does.
+const fn owns_menu_request(this_focused: bool, any_focused: bool, is_root: bool) -> bool {
+    this_focused || (!any_focused && is_root)
+}
+
+/// Whether the window of `ctx` may consume a native menu request.
+fn window_owns_menu_request(ctx: &egui::Context) -> bool {
+    let (this_focused, any_focused) = ctx.input(|i| {
+        (
+            i.viewport().focused == Some(true),
+            i.raw.viewports.values().any(|v| v.focused == Some(true)),
+        )
+    });
+    owns_menu_request(
+        this_focused,
+        any_focused,
+        ctx.viewport_id() == egui::ViewportId::ROOT,
+    )
+}
+
+/// Consume `request` only when the window of `ctx` is the one the user is in.
+fn take_menu_request_here(ctx: &egui::Context, request: MenuRequest) -> bool {
+    window_owns_menu_request(ctx) && platform::take_menu_request(request)
+}
+
 /// Whether Cmd+F (Ctrl+F off macOS) was pressed, without Shift or Alt.
 fn filter_shortcut_pressed(input: &egui::InputState) -> bool {
     input.modifiers.command
@@ -587,6 +617,55 @@ fn port_action_of(event: &MonitorEvent) -> Option<crate::standalone::PortAction>
     }
 }
 
+/// Carry out one transfer, through the container when there is a sandbox.
+///
+/// The daemon reads and writes the file, and in the App Sandbox it is a
+/// child of the app with no part in what a panel granted this process. So
+/// there a file to send is copied into the container first, and received
+/// files land in the container and are moved to the folder that was picked.
+/// `staging` is the place for that, and `None` outside the sandbox, where
+/// the path goes to the daemon as it is.
+fn run_transfer(
+    transfer: &crate::standalone::TransferFn,
+    send: bool,
+    path: &str,
+    protocol: crate::modem::FileTransferProtocol,
+    staging: Option<&std::path::Path>,
+) -> Result<String, String> {
+    let Some(root) = staging else {
+        return transfer(send, path, protocol);
+    };
+    // What a crash left behind, if anything.
+    crate::staging::sweep_stale(root, crate::staging::STALE_AFTER);
+    let denied = |error: std::io::Error, what: &str| {
+        if error.kind() == std::io::ErrorKind::PermissionDenied {
+            format!("Choose the {what} with Browse… so that devserial may use it.")
+        } else {
+            error.to_string()
+        }
+    };
+    if send {
+        let staged = crate::staging::stage_input(root, std::path::Path::new(path))
+            .map_err(|e| denied(e, "file"))?;
+        transfer(true, &staged.path().display().to_string(), protocol)
+    } else {
+        if matches!(path, "" | ".") {
+            return Err("Choose the folder to receive into with Browse….".to_string());
+        }
+        let staged = crate::staging::stage_output_dir(root).map_err(|e| e.to_string())?;
+        transfer(false, &staged.path().display().to_string(), protocol)?;
+        let delivered = staged
+            .deliver_all(std::path::Path::new(path))
+            .map_err(|e| denied(e, "folder"))?;
+        let names: Vec<String> = delivered
+            .iter()
+            .filter_map(|file| file.file_name())
+            .map(|name| name.to_string_lossy().into_owned())
+            .collect();
+        Ok(format!("{} in {path}", names.join(", ")))
+    }
+}
+
 /// Reduce a tool's output to the one line that says what went wrong.
 ///
 /// The **last** line, not the first. espflash opens with timestamped notes and
@@ -632,6 +711,13 @@ impl MonitorHandle {
         self.shutdown.store(true, Ordering::SeqCst);
         self.child.kill().ok();
         self.child.wait().ok();
+    }
+
+    /// The process id of the monitor window, to tell one window of a port
+    /// from the next.
+    #[must_use]
+    pub fn id(&self) -> u32 {
+        self.child.id()
     }
 
     /// Check if the monitor process is still running.
@@ -768,6 +854,56 @@ pub fn update_macos_edit_state(state: EditState) {
 /// Clipboard text from the platform, if it offers native access.
 fn get_clipboard_text() -> Option<String> {
     platform::clipboard_text()
+}
+
+/// Shown where a typed path cannot be read in the App Sandbox.
+///
+/// Only the item the user picked in a panel is open to the sandboxed app, so
+/// a path that was typed fails with a permission error and the way out is the
+/// panel.
+#[cfg(feature = "esp")]
+const SANDBOX_READ_HINT: &str = "Choose the file with Browse… so that devserial may read it.";
+
+/// Shown where a typed destination cannot be written in the App Sandbox.
+const SANDBOX_WRITE_HINT: &str =
+    "Choose the destination with Browse… so that devserial may write it.";
+
+/// Whether the App Sandbox keeps this process from reading `path`.
+///
+/// Opening is the test, not a `stat`: the sandbox lets a process look at the
+/// metadata of many paths it may not read. Outside the sandbox a permission
+/// error is an ordinary one, so the answer is always no there.
+#[cfg(feature = "esp")]
+fn sandbox_denies_read(path: &str) -> bool {
+    crate::paths::in_app_sandbox()
+        && !path.trim().is_empty()
+        && matches!(
+            std::fs::File::open(path.trim()),
+            Err(e) if e.kind() == std::io::ErrorKind::PermissionDenied
+        )
+}
+
+/// A "Browse…" button for a path field, where the platform has a panel.
+///
+/// Returns the path the user chose. The panel is modal and blocks the frame
+/// until it closes, which is what a native panel does; egui is told to draw
+/// again afterwards because the pointer state it holds is from before.
+fn browse_button(
+    ui: &mut egui::Ui,
+    label: &str,
+    kind: platform::PathChoice,
+    title: &str,
+    suggested_name: &str,
+) -> Option<String> {
+    if !platform::has_path_dialog() {
+        return None;
+    }
+    if !ui.button(label).on_hover_text(title).clicked() {
+        return None;
+    }
+    let chosen = platform::choose_path(kind, title, suggested_name)?;
+    ui.ctx().request_repaint();
+    Some(chosen.to_string_lossy().into_owned())
 }
 
 /// Context menu shared by every text field in the GUI.
@@ -1088,6 +1224,7 @@ pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), St
         touch_scale_saved: stored_zoom().unwrap_or(1.0),
         pinch: PinchTracker::default(),
         quit_question: None,
+        quit_pending: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
         skill_offer: if has_local_ports() {
@@ -1151,6 +1288,7 @@ fn run_monitor_inner(
         touch_scale_saved: stored_zoom().unwrap_or(1.0),
         pinch: PinchTracker::default(),
         quit_question: None,
+        quit_pending: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
         skill_offer: if has_local_ports() {
@@ -1240,6 +1378,9 @@ pub struct MacosDialogButtons<'a> {
     pub primary_label: &'a str,
     pub primary_enabled: bool,
     pub primary_tooltip: Option<&'a str>,
+    /// Whether Enter and Escape press the buttons. A dialog that is not modal
+    /// turns this off while the keyboard belongs to the window behind it.
+    pub keys_enabled: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -1257,6 +1398,7 @@ impl<'a> MacosDialogButtons<'a> {
             primary_label,
             primary_enabled: true,
             primary_tooltip: None,
+            keys_enabled: true,
         }
     }
 
@@ -1269,6 +1411,12 @@ impl<'a> MacosDialogButtons<'a> {
     #[must_use]
     pub const fn with_enabled(mut self, enabled: bool) -> Self {
         self.primary_enabled = enabled;
+        self
+    }
+
+    #[must_use]
+    pub const fn with_keys(mut self, enabled: bool) -> Self {
+        self.keys_enabled = enabled;
         self
     }
 
@@ -1315,7 +1463,9 @@ impl<'a> MacosDialogButtons<'a> {
                     primary_resp = primary_resp.on_hover_text(tt);
                 }
                 if primary_resp.clicked()
-                    || (self.primary_enabled && ui.input(|i| i.key_pressed(egui::Key::Enter)))
+                    || (self.primary_enabled
+                        && self.keys_enabled
+                        && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                 {
                     action = DialogAction::Primary;
                 }
@@ -1326,7 +1476,9 @@ impl<'a> MacosDialogButtons<'a> {
                     let cancel_btn =
                         egui::Button::new(self.cancel_label).min_size(egui::vec2(72.0, 24.0));
                     let cancel_resp = ui.add(cancel_btn);
-                    if cancel_resp.clicked() || ui.input(|i| i.key_pressed(egui::Key::Escape)) {
+                    if cancel_resp.clicked()
+                        || (self.keys_enabled && ui.input(|i| i.key_pressed(egui::Key::Escape)))
+                    {
                         action = DialogAction::Cancel;
                     }
                 }
@@ -1394,6 +1546,10 @@ fn is_active(active_ports: &[String], port: &str) -> bool {
 /// previously carried two copies of this list.
 /// Content width of the connection form, shared by both places that draw it.
 const FORM_WIDTH: f32 = 344.0;
+
+/// Room a "Browse…" button takes beside a path field, spacing included, which
+/// the field gives up so the dialog keeps its width.
+const BROWSE_WIDTH: f32 = 80.0;
 
 /// How much larger the connection form is drawn on a touch screen.
 ///
@@ -2567,6 +2723,14 @@ pub struct PortMonitorState {
     /// as the window holds the port itself. Every one of them therefore did
     /// nothing at all in `devserial gui`.
     pub action: Option<crate::standalone::DirectActionFn>,
+    /// Sends or receives a file through the session.
+    ///
+    /// The dialog had no way to the daemon at all: its two buttons went
+    /// through `send_event`, which refuses in a window that holds a session,
+    /// so in `devserial gui` they only ever showed "no action path".
+    pub transfer: Option<crate::standalone::TransferFn>,
+    /// The answer of a transfer that is under way.
+    transfer_running: Option<std::sync::mpsc::Receiver<Result<String, String>>>,
     show_transfer_dialog: bool,
     transfer_path: String,
     transfer_proto: crate::modem::FileTransferProtocol,
@@ -2623,6 +2787,10 @@ pub struct PortMonitorState {
     clear_capture: Option<ClearCaptureQuestion>,
     /// The question before the lines on one side of a line are deleted.
     delete_lines: Option<DeleteLinesQuestion>,
+    /// A clear or delete the daemon is carrying out, off the frame thread.
+    capture_job: Option<CaptureJob>,
+    /// Daemon calls of this window that are on their way.
+    jobs: WindowJobs,
     /// What quitting does to the daemon, as configured when the window opened.
     pub on_quit: crate::config::OnQuit,
     /// Where a setting saved from this window is written.
@@ -2764,6 +2932,8 @@ impl PortMonitorState {
             writer,
             reconfigure,
             action,
+            transfer: None,
+            transfer_running: None,
             show_transfer_dialog: false,
             transfer_path: String::new(),
             transfer_proto: crate::modem::FileTransferProtocol::Zmodem,
@@ -2799,6 +2969,8 @@ impl PortMonitorState {
             daemon: None,
             capture: None,
             clear_capture: None,
+            capture_job: None,
+            jobs: WindowJobs::default(),
             delete_lines: None,
             on_quit: crate::config::OnQuit::Ask,
             config_file: None,
@@ -2866,6 +3038,17 @@ impl PortMonitorState {
         };
         if let Some(remote) = &self.remote {
             self.flash.outcome = Some((crate::standalone::remote_flash_refusal(remote), true));
+            return;
+        }
+
+        // A typed path outside the container cannot be read in the sandbox.
+        // Say so before espflash does with an error that names nothing.
+        if !erase
+            && std::iter::once(self.flash.path.as_str())
+                .chain([0, 1].map(|i| self.flash.layout[i].as_str()))
+                .any(sandbox_denies_read)
+        {
+            self.flash.outcome = Some((SANDBOX_READ_HINT.to_string(), true));
             return;
         }
 
@@ -3010,13 +3193,29 @@ impl PortMonitorState {
 
                 ui.add_enabled_ui(!busy, |ui| {
                     ui.label(egui::RichText::new("Firmware image:").strong());
-                    let path_resp = ui.add(
-                        egui::TextEdit::singleline(&mut self.flash.path)
-                            .desired_width(FORM_WIDTH + 100.0)
-                            .hint_text("/path/to/firmware.elf"),
-                    );
-                    path_resp.context_menu(|ui| {
-                        text_edit_context_menu(ui, &mut self.flash.path);
+                    ui.horizontal(|ui| {
+                        let browse = if platform::has_path_dialog() {
+                            BROWSE_WIDTH
+                        } else {
+                            0.0
+                        };
+                        let path_resp = ui.add(
+                            egui::TextEdit::singleline(&mut self.flash.path)
+                                .desired_width(FORM_WIDTH + 100.0 - browse)
+                                .hint_text("/path/to/firmware.elf"),
+                        );
+                        path_resp.context_menu(|ui| {
+                            text_edit_context_menu(ui, &mut self.flash.path);
+                        });
+                        if let Some(chosen) = browse_button(
+                            ui,
+                            "Browse…",
+                            platform::PathChoice::OpenFile,
+                            "Choose the firmware image",
+                            "",
+                        ) {
+                            self.flash.path = chosen;
+                        }
                     });
 
                     ui.add_space(10.0);
@@ -3038,19 +3237,39 @@ impl PortMonitorState {
                     ui.label(
                         egui::RichText::new("Layout (empty keeps espflash's choice):").strong(),
                     );
-                    for ((label, hint), value) in crate::protocol::EspFlashLayout::FORM
+                    for (index, ((label, hint), value)) in crate::protocol::EspFlashLayout::FORM
                         .iter()
                         .zip(self.flash.layout.iter_mut())
+                        .enumerate()
                     {
+                        // The first two lines are paths to files, the rest
+                        // are values.
+                        let is_file = index < 2;
                         ui.horizontal(|ui| {
                             ui.label(format!("{label}:"));
+                            let browse = if is_file && platform::has_path_dialog() {
+                                BROWSE_WIDTH
+                            } else {
+                                0.0
+                            };
                             let response = ui.add(
                                 egui::TextEdit::singleline(&mut *value)
-                                    .desired_width(FORM_WIDTH)
+                                    .desired_width(FORM_WIDTH - browse)
                                     .font(egui::TextStyle::Monospace)
                                     .hint_text(*hint),
                             );
                             response.context_menu(|ui| text_edit_context_menu(ui, value));
+                            if is_file
+                                && let Some(chosen) = browse_button(
+                                    ui,
+                                    "Browse…",
+                                    platform::PathChoice::OpenFile,
+                                    &format!("Choose the {}", label.to_lowercase()),
+                                    "",
+                                )
+                            {
+                                *value = chosen;
+                            }
                         });
                     }
 
@@ -3177,9 +3396,19 @@ impl PortMonitorState {
             return;
         };
 
+        if self.jobs.toggle.is_some() {
+            return;
+        }
         let config = self.current_config();
         let connect = !self.connected;
-        if let Err(e) = toggle(connect, &config) {
+        // Opening or closing goes through the daemon, a round trip that is
+        // noticeable over SSH; the window keeps drawing meanwhile.
+        self.jobs.toggle = Some((connect, Background::spawn(move || toggle(connect, &config))));
+    }
+
+    /// Show what a connect or disconnect came to, once it has an answer.
+    fn finish_toggle(&mut self, connect: bool, outcome: Result<(), String>) {
+        if let Err(e) = outcome {
             let action = if connect { "Reconnect" } else { "Disconnect" };
             self.settings_status = Some((format!("{action} failed: {e}"), true));
             return;
@@ -3229,28 +3458,34 @@ impl PortMonitorState {
     /// Push one line into the display buffer, keeping it within its cap.
     fn push_display_line(&mut self, line: DisplayLine) {
         self.lines.push_back(line);
-        while self.lines.len() > MAX_DISPLAY_LINES {
-            self.lines.pop_front();
-            self.filtered_indices.retain_mut(|index| {
-                if *index == 0 {
-                    false
-                } else {
-                    *index -= 1;
-                    true
-                }
-            });
+        let excess = self.lines.len().saturating_sub(MAX_DISPLAY_LINES);
+        if excess == 0 {
+            return;
+        }
+        self.lines.drain(..excess);
+        // One pass for all dropped lines. The indices ascend, so the dropped
+        // ones are a prefix.
+        let gone = self
+            .filtered_indices
+            .partition_point(|&index| index < excess);
+        self.filtered_indices.drain(..gone);
+        for index in &mut self.filtered_indices {
+            *index -= excess;
         }
     }
 
     fn update_lines(&mut self) {
         if !self.paused {
+            // The highest id, not the number of lines: after a trim or a
+            // delete the count is lower, and the window would replay lines
+            // that were already behind it.
             if self.last_id == i64::MAX
-                && let Ok(stats) = self.storage.get_stats()
+                && let Ok(last_id) = self.storage.last_id()
             {
-                self.last_id = i64::try_from(stats.total_lines).unwrap_or(0);
+                self.last_id = last_id;
             }
 
-            if let Ok(new_lines) = self.storage.read_lines(self.last_id + 1, 500) {
+            if let Ok(new_lines) = self.storage.read_lines(self.last_id.saturating_add(1), 500) {
                 for line in &new_lines {
                     let timestamp = crate::export::format_time_of_day(line.timestamp_ns);
                     self.last_id = line.id;
@@ -3263,7 +3498,7 @@ impl PortMonitorState {
                     });
                 }
                 if !new_lines.is_empty() {
-                    self.rebuild_filter();
+                    self.filter_new_lines(new_lines.len());
                 }
             }
         }
@@ -3276,7 +3511,7 @@ impl PortMonitorState {
         #[cfg(feature = "rest")]
         self.refresh_rest(ui.ctx(), false);
 
-        if platform::take_menu_request(MenuRequest::Export) {
+        if take_menu_request_here(ui.ctx(), MenuRequest::Export) {
             self.show_export_dialog = true;
             if self.export_path.is_empty() {
                 let sanitized_port = crate::paths::sanitize_port_name(&self.port_name);
@@ -3285,7 +3520,7 @@ impl PortMonitorState {
             }
         }
 
-        if platform::take_menu_request(MenuRequest::ToggleConnect) {
+        if take_menu_request_here(ui.ctx(), MenuRequest::ToggleConnect) {
             self.toggle_connection();
         }
 
@@ -3374,6 +3609,11 @@ impl PortMonitorState {
             self.render_settings_dialog(ui.ctx());
         }
 
+        // Every frame, not only while the dialog is open: a transfer goes on
+        // when the dialog is closed, and its answer belongs to the next time
+        // it is opened.
+        self.poll_transfer(&ctx);
+        self.poll_jobs(&ctx);
         if self.show_transfer_dialog {
             self.render_transfer_dialog(ui.ctx());
         }
@@ -3491,6 +3731,8 @@ struct MultiMonitorApp {
     pinch: PinchTracker,
     /// The question on quit while it is shown (#114).
     quit_question: Option<QuitQuestion>,
+    /// A daemon call made on quit, until it has an answer.
+    quit_pending: Option<QuitPending>,
     /// Whether quitting has been decided, so the window may close.
     quit_resolved: bool,
     /// The agent skill offered at start, until it is answered (#124).
@@ -3587,6 +3829,9 @@ impl MultiMonitorApp {
     /// Leave it, stop it, or ask, as the setting says. Asking keeps the window
     /// open until the question is answered.
     fn begin_quit(&mut self, window: usize) {
+        if self.quit_pending.is_some() {
+            return;
+        }
         let mon = &self.monitors[window];
         let Some(daemon) = mon.daemon.clone() else {
             self.resolve_quit(window);
@@ -3600,23 +3845,58 @@ impl MultiMonitorApp {
             .unwrap_or(mon.on_quit);
         match on_quit {
             crate::config::OnQuit::Keep => self.resolve_quit(window),
-            crate::config::OnQuit::Stop => {
-                if let Err(e) = daemon(crate::standalone::DaemonRequest::Stop) {
+            crate::config::OnQuit::Stop => self.quit_with(window, QuitStep::Stop, daemon),
+            crate::config::OnQuit::Ask => self.quit_with(window, QuitStep::Ask, daemon),
+        }
+    }
+
+    /// Send the daemon call a quit needs; the answer arrives in a later frame.
+    ///
+    /// The window keeps drawing meanwhile and shows what it waits for. Over
+    /// SSH the round trip is long enough that a frozen window looked hung.
+    fn quit_with(
+        &mut self,
+        window: usize,
+        step: QuitStep,
+        daemon: crate::standalone::DaemonControlFn,
+    ) {
+        let request = match step {
+            QuitStep::Stop => crate::standalone::DaemonRequest::Stop,
+            QuitStep::Ask => crate::standalone::DaemonRequest::Status,
+        };
+        self.quit_pending = Some(QuitPending {
+            window,
+            step,
+            answer: Background::spawn(move || daemon(request)),
+        });
+    }
+
+    /// Carry on with a quit once its daemon call has an answer.
+    fn poll_quit(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.quit_pending else {
+            return;
+        };
+        let Some(answer) = pending.answer.poll() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        let QuitPending { window, step, .. } = self.quit_pending.take().expect("checked above");
+        match (step, answer.unwrap_or_else(Err)) {
+            (QuitStep::Ask, Ok(view)) => {
+                self.quit_question = Some(QuitQuestion {
+                    window,
+                    view,
+                    remember: false,
+                });
+            }
+            // Nothing answering: nothing to stop.
+            (QuitStep::Ask, Err(_)) => self.resolve_quit(window),
+            (QuitStep::Stop, outcome) => {
+                if let Err(e) = outcome {
                     tracing::warn!(error = %e, "could not stop the daemon on quit");
                 }
                 self.resolve_quit(window);
             }
-            crate::config::OnQuit::Ask => match daemon(crate::standalone::DaemonRequest::Status) {
-                Ok(view) => {
-                    self.quit_question = Some(QuitQuestion {
-                        window,
-                        view,
-                        remember: false,
-                    });
-                }
-                // Nothing answering: nothing to stop.
-                Err(_) => self.resolve_quit(window),
-            },
         }
     }
 
@@ -3626,7 +3906,7 @@ impl MultiMonitorApp {
     /// window does. Returns whether the application may close right away; when
     /// it asks, the answer closes it later.
     fn quit_from_menu(&mut self) -> bool {
-        if self.quit_question.is_some() {
+        if self.quit_question.is_some() || self.quit_pending.is_some() {
             return false;
         }
         let asking = self
@@ -3663,6 +3943,24 @@ impl MultiMonitorApp {
 
     /// The question on quit, over the window that asked.
     fn render_quit_question(&mut self, ctx: &egui::Context) {
+        self.poll_quit(ctx);
+        if let Some(pending) = &self.quit_pending {
+            let text = match pending.step {
+                QuitStep::Stop => "Stopping the daemon...",
+                QuitStep::Ask => "Asking the daemon...",
+            };
+            egui::Window::new("Quit devserial")
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(text);
+                    });
+                });
+            return;
+        }
         let Some(question) = self.quit_question.as_mut() else {
             return;
         };
@@ -3727,13 +4025,10 @@ impl MultiMonitorApp {
                 tracing::warn!(error = %e, "could not save the answer");
             }
         }
-        if stop
-            && let Some(daemon) = mon.daemon.clone()
-            && let Err(e) = daemon(crate::standalone::DaemonRequest::Stop)
-        {
-            tracing::warn!(error = %e, "could not stop the daemon on quit");
+        match mon.daemon.clone() {
+            Some(daemon) if stop => self.quit_with(window, QuitStep::Stop, daemon),
+            _ => self.resolve_quit(window),
         }
-        self.resolve_quit(window);
     }
 
     /// Act on one command from another invocation.
@@ -4098,10 +4393,28 @@ impl eframe::App for MultiMonitorApp {
             ctx.send_viewport_cmd(egui::ViewportCommand::Close);
         }
 
-        if platform::take_menu_request(MenuRequest::PortSettings)
-            && let Some(mon) = self.monitors.iter_mut().find(|m| m.is_open)
-        {
-            mon.show_settings_dialog = !mon.show_settings_dialog;
+        if platform::take_menu_request(MenuRequest::PortSettings) {
+            // The settings of the window the user is in. The first open
+            // monitor owns the root window, the others their own viewports.
+            let open: Vec<usize> = (0..self.monitors.len())
+                .filter(|&i| self.monitors[i].is_open)
+                .collect();
+            let focused = open.iter().enumerate().find_map(|(n, &i)| {
+                let id = if n == 0 {
+                    egui::ViewportId::ROOT
+                } else {
+                    egui::ViewportId::from_hash_of(self.monitors[i].view_key())
+                };
+                let has_focus =
+                    ctx.input(|input| input.raw.viewports.get(&id).and_then(|v| v.focused));
+                (has_focus == Some(true)).then_some(i)
+            });
+            if let Some(mon) = focused
+                .or_else(|| open.first().copied())
+                .and_then(|i| self.monitors.get_mut(i))
+            {
+                mon.show_settings_dialog = !mon.show_settings_dialog;
+            }
         }
 
         // Interface scale. The menu items, the status-bar buttons and the
@@ -4411,7 +4724,7 @@ impl MultiMonitorApp {
                 // The last window: the daemon question comes first (#114).
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if self.quit_question.is_none() {
+                if self.quit_question.is_none() && self.quit_pending.is_none() {
                     self.begin_quit(p_idx);
                 }
             }
@@ -4502,6 +4815,7 @@ impl PortMonitorState {
         let mut is_open = self.show_settings_dialog;
         let mut close_requested = false;
         let mut apply_requested = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new(format!("⚙ Port Settings — {}", self.port_name))
             .open(&mut is_open)
@@ -4556,6 +4870,7 @@ impl PortMonitorState {
                 match MacosDialogButtons::new("✓ Apply Changes")
                     .with_cancel("Cancel")
                     .with_tooltip("Apply new connection parameters immediately")
+                    .with_keys(keys)
                     .show(ui)
                 {
                     DialogAction::Primary => apply_requested = true,
@@ -4613,9 +4928,28 @@ impl PortMonitorState {
     }
 
     #[allow(clippy::too_many_lines)] // one contiguous egui layout description
+    /// Whether Enter and Escape belong to the open dialogs.
+    ///
+    /// The dialogs are windows, not modal, so the keys reach them while the
+    /// user types in the send field, the filter or the terminal view. Those
+    /// three keep their keys; anywhere else, or with nothing focused, the
+    /// dialog takes them.
+    fn dialog_keys_live(&self, ctx: &egui::Context) -> bool {
+        let key = self.view_key();
+        let behind = [
+            egui::Id::unique(format!("input_text_{key}")),
+            egui::Id::unique(format!("filter_text_{key}")),
+            egui::Id::unique(format!("terminal_screen_{key}")),
+        ];
+        ctx.memory(egui::Memory::focused)
+            .is_none_or(|id| !behind.contains(&id))
+    }
+
+    #[allow(clippy::too_many_lines)]
     fn render_transfer_dialog(&mut self, ctx: &egui::Context) {
         let mut is_open = self.show_transfer_dialog;
         let mut close_requested = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new(format!("File Transfer — {}", self.port_name))
             .open(&mut is_open)
@@ -4662,6 +4996,31 @@ impl PortMonitorState {
                     });
                 });
 
+                // Send reads a file and receive writes into a folder, so each
+                // has its own panel and both fill the one field.
+                if platform::has_path_dialog() {
+                    ui.horizontal(|ui| {
+                        if let Some(chosen) = browse_button(
+                            ui,
+                            "Browse file…",
+                            platform::PathChoice::OpenFile,
+                            "Choose the file to send",
+                            "",
+                        ) {
+                            self.transfer_path = chosen;
+                        }
+                        if let Some(chosen) = browse_button(
+                            ui,
+                            "Browse folder…",
+                            platform::PathChoice::Directory,
+                            "Choose the folder to receive into",
+                            "",
+                        ) {
+                            self.transfer_path = chosen;
+                        }
+                    });
+                }
+
                 if let Some(status) = &self.transfer_status {
                     ui.add_space(4.0);
                     ui.colored_label(egui::Color32::from_rgb(100, 200, 255), status);
@@ -4671,9 +5030,11 @@ impl PortMonitorState {
                 ui.separator();
                 ui.add_space(8.0);
 
+                // One transfer at a time: the port is taken while it runs.
+                let idle = self.transfer_running.is_none();
                 ui.horizontal(|ui| {
                     if ui
-                        .button("Receive File")
+                        .add_enabled(idle, egui::Button::new("Receive File"))
                         .on_hover_text("Receive file into directory")
                         .clicked()
                     {
@@ -4686,12 +5047,7 @@ impl PortMonitorState {
                             "Waiting to receive via {:?} into '{dir}'...",
                             self.transfer_proto
                         ));
-                        if let Err(e) = self.send_event(&MonitorEvent::ReceiveFile {
-                            dir,
-                            protocol: self.transfer_proto,
-                        }) {
-                            self.transfer_status = Some(format!("Transfer failed: {e}"));
-                        }
+                        self.start_transfer(false, dir);
                     }
 
                     ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
@@ -4704,7 +5060,7 @@ impl PortMonitorState {
                         .fill(egui::Color32::from_rgb(0, 122, 255));
 
                         if ui
-                            .add(send_btn)
+                            .add_enabled(idle, send_btn)
                             .on_hover_text("Transmit file via selected protocol")
                             .clicked()
                         {
@@ -4717,12 +5073,7 @@ impl PortMonitorState {
                                     "Initiating {:?} send for '{}'...",
                                     self.transfer_proto, path
                                 ));
-                                if let Err(e) = self.send_event(&MonitorEvent::SendFile {
-                                    path,
-                                    protocol: self.transfer_proto,
-                                }) {
-                                    self.transfer_status = Some(format!("Transfer failed: {e}"));
-                                }
+                                self.start_transfer(true, path);
                             }
                         }
 
@@ -4731,7 +5082,7 @@ impl PortMonitorState {
                         if ui
                             .add(egui::Button::new("Cancel").min_size(egui::vec2(72.0, 24.0)))
                             .clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            || (keys && ui.input(|i| i.key_pressed(egui::Key::Escape)))
                         {
                             close_requested = true;
                         }
@@ -5166,6 +5517,7 @@ impl PortMonitorState {
     ) {
         let mut is_open = self.show_about_dialog;
         let mut close_requested = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new("About devserial")
             .open(&mut is_open)
@@ -5246,9 +5598,11 @@ impl PortMonitorState {
                         .fill(egui::Color32::from_rgb(0, 122, 255));
 
                         if ui.add(done_btn).clicked()
-                            || ui.input(|i| {
-                                i.key_pressed(egui::Key::Enter) || i.key_pressed(egui::Key::Escape)
-                            })
+                            || (keys
+                                && ui.input(|i| {
+                                    i.key_pressed(egui::Key::Enter)
+                                        || i.key_pressed(egui::Key::Escape)
+                                }))
                         {
                             close_requested = true;
                         }
@@ -5265,6 +5619,7 @@ impl PortMonitorState {
         let mut close_requested = false;
         let mut do_export = false;
         let mut do_copy = false;
+        let keys = self.dialog_keys_live(ctx);
 
         egui::Window::new(format!("Export Buffer — {}", self.port_name))
             .open(&mut is_open)
@@ -5370,15 +5725,38 @@ impl PortMonitorState {
                 // Destination path
                 ui.label(egui::RichText::new("Destination File Path:").strong());
                 ui.horizontal(|ui| {
+                    let browse = if platform::has_path_dialog() {
+                        BROWSE_WIDTH
+                    } else {
+                        0.0
+                    };
                     let ep_resp = ui.add(
                         egui::TextEdit::singleline(&mut self.export_path)
-                            .desired_width(300.0)
+                            .desired_width(300.0 - browse)
                             .font(egui::TextStyle::Monospace)
                             .hint_text("devserial_export.txt"),
                     );
                     ep_resp.context_menu(|ui| {
                         text_edit_context_menu(ui, &mut self.export_path);
                     });
+                    // The panel proposes the current name with the extension
+                    // of the chosen format. What the user then types in the
+                    // panel is kept as it is.
+                    let suggested = std::path::Path::new(&self.export_path)
+                        .file_name()
+                        .and_then(|n| n.to_str())
+                        .map_or_else(String::new, |n| {
+                            export::with_format_extension(n, self.export_format)
+                        });
+                    if let Some(chosen) = browse_button(
+                        ui,
+                        "Browse…",
+                        platform::PathChoice::Save,
+                        "Choose where to save the export",
+                        &suggested,
+                    ) {
+                        self.export_path = chosen;
+                    }
                     if ui.button("Default").clicked() {
                         let sanitized_port = crate::paths::sanitize_port_name(&self.port_name);
                         let ext = match self.export_format {
@@ -5427,7 +5805,7 @@ impl PortMonitorState {
                             .add(primary_btn)
                             .on_hover_text("Write data to specified file path")
                             .clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Enter))
+                            || (keys && ui.input(|i| i.key_pressed(egui::Key::Enter)))
                         {
                             do_export = true;
                         }
@@ -5437,7 +5815,7 @@ impl PortMonitorState {
                         if ui
                             .add(egui::Button::new("Cancel").min_size(egui::vec2(72.0, 24.0)))
                             .clicked()
-                            || ui.input(|i| i.key_pressed(egui::Key::Escape))
+                            || (keys && ui.input(|i| i.key_pressed(egui::Key::Escape)))
                         {
                             close_requested = true;
                         }
@@ -5532,7 +5910,14 @@ impl PortMonitorState {
                         ));
                     }
                     Err(e) => {
-                        self.export_status = Some((format!("Export failed: {e}"), true));
+                        let hint = if crate::paths::in_app_sandbox()
+                            && e.kind() == std::io::ErrorKind::PermissionDenied
+                        {
+                            SANDBOX_WRITE_HINT.to_string()
+                        } else {
+                            format!("Export failed: {e}")
+                        };
+                        self.export_status = Some((hint, true));
                     }
                 }
             }
@@ -5878,17 +6263,22 @@ impl PortMonitorState {
         let row_height = ui.text_style_height(&text_style) + 2.0;
         let color_enabled = color::ui_enabled();
 
-        let indices: Vec<usize> = if self.filter_active {
-            self.filtered_indices.clone()
-        } else {
-            (0..self.lines.len()).collect()
-        };
+        // Borrowed out for the frame and put back below, rather than copied:
+        // with a full buffer that was 100,000 indices per window per frame.
+        // Unfiltered, a row is its line, and no list is built at all.
+        let filtered = self
+            .filter_active
+            .then(|| std::mem::take(&mut self.filtered_indices));
+        let shown = filtered.as_ref().map_or(self.lines.len(), Vec::len);
         // Text received since the last delimiter, such as a prompt, on a row
         // of its own after the last line until it ends and is stored.
+        // The same matcher as for the stored lines, so a row does not appear
+        // or vanish when its line ends.
+        let matcher = LineFilter::new(&self.filter);
         let open_line = self.open_line().filter(|open| {
-            !self.filter_active || self.filter.is_empty() || open.payload.contains(&self.filter)
+            !self.filter_active || self.filter.is_empty() || matcher.matches(&open.payload)
         });
-        let total_rows = indices.len() + usize::from(open_line.is_some());
+        let total_rows = shown + usize::from(open_line.is_some());
 
         // Rows have one height so that only the visible ones are laid out, so
         // a long line is not wrapped. Where the screen is narrow it can be
@@ -5911,8 +6301,12 @@ impl PortMonitorState {
 
         let response = scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
             for row_idx in row_range {
-                let line = match indices.get(row_idx) {
-                    Some(&line_idx) => self.lines.get(line_idx),
+                let line_idx = filtered.as_ref().map_or_else(
+                    || (row_idx < shown).then_some(row_idx),
+                    |indices| indices.get(row_idx).copied(),
+                );
+                let line = match line_idx {
+                    Some(line_idx) => self.lines.get(line_idx),
                     None => open_line.as_ref(),
                 };
                 let Some(line) = line else {
@@ -6030,6 +6424,9 @@ impl PortMonitorState {
                 });
             }
         });
+        if let Some(indices) = filtered {
+            self.filtered_indices = indices;
+        }
 
         if clear_requested {
             self.lines.clear();
@@ -6514,24 +6911,56 @@ impl PortMonitorState {
     fn open_daemon_dialog(&mut self) {
         self.show_daemon_dialog = true;
         self.daemon_status = None;
-        self.refresh_daemon();
-        if let Some(view) = &self.daemon_view {
-            self.daemon_idle =
-                IdleTimeout(std::time::Duration::from_secs(view.lifecycle.idle_seconds))
-                    .to_string();
-        }
+        self.ask_daemon(DaemonJob::Status { fill: true });
     }
 
-    fn refresh_daemon(&mut self) {
+    /// Send a request about the daemon itself; the answer arrives in a later
+    /// frame. One at a time: the dialog shows one state.
+    fn ask_daemon(&mut self, job: DaemonJob) {
         let Some(daemon) = self.daemon.clone() else {
             return;
         };
-        match daemon(crate::standalone::DaemonRequest::Status) {
-            Ok(view) => self.daemon_view = Some(view),
-            Err(e) => {
-                self.daemon_view = None;
-                self.daemon_status = Some((format!("Daemon not reachable: {e}"), true));
+        if self.jobs.daemon.is_some() {
+            return;
+        }
+        let request = match &job {
+            DaemonJob::Status { .. } => crate::standalone::DaemonRequest::Status,
+            DaemonJob::SetIdle { timeout, .. } => {
+                crate::standalone::DaemonRequest::SetIdle(timeout.0.as_secs())
             }
+        };
+        self.daemon_status = Some(("Asking the daemon...".to_string(), false));
+        self.jobs.daemon = Some((job, Background::spawn(move || daemon(request))));
+    }
+
+    /// Show what the daemon answered.
+    fn finish_daemon(&mut self, job: DaemonJob, answer: DaemonReply) {
+        match job {
+            DaemonJob::Status { fill } => match answer {
+                Ok(view) => {
+                    if fill {
+                        self.daemon_idle = IdleTimeout(std::time::Duration::from_secs(
+                            view.lifecycle.idle_seconds,
+                        ))
+                        .to_string();
+                    }
+                    self.daemon_view = Some(view);
+                    self.daemon_status = None;
+                }
+                Err(e) => {
+                    self.daemon_view = None;
+                    self.daemon_status = Some((format!("Daemon not reachable: {e}"), true));
+                }
+            },
+            DaemonJob::SetIdle { timeout, save } => match answer {
+                Ok(view) => {
+                    self.daemon_view = Some(view);
+                    self.save_daemon_idle(timeout, save);
+                }
+                Err(e) => {
+                    self.daemon_status = Some((format!("Could not change it: {e}"), true));
+                }
+            },
         }
     }
 
@@ -6544,18 +6973,11 @@ impl PortMonitorState {
                 return;
             }
         };
-        let Some(daemon) = self.daemon.clone() else {
-            return;
-        };
-        match daemon(crate::standalone::DaemonRequest::SetIdle(
-            timeout.0.as_secs(),
-        )) {
-            Ok(view) => self.daemon_view = Some(view),
-            Err(e) => {
-                self.daemon_status = Some((format!("Could not change it: {e}"), true));
-                return;
-            }
-        }
+        self.ask_daemon(DaemonJob::SetIdle { timeout, save });
+    }
+
+    /// Report the period the daemon took, and save it if asked.
+    fn save_daemon_idle(&mut self, timeout: IdleTimeout, save: bool) {
         if !save {
             self.daemon_status = Some((format!("{timeout} for the running daemon"), false));
             return;
@@ -6693,7 +7115,7 @@ impl PortMonitorState {
 
     /// Ask what the capture holds and open the question before it is emptied.
     fn open_clear_capture(&mut self) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest};
+        use crate::standalone::CaptureRequest;
         let Some(control) = self.capture.clone() else {
             self.settings_status = Some((
                 "No daemon behind this window, so the capture cannot be cleared from here."
@@ -6702,7 +7124,15 @@ impl PortMonitorState {
             ));
             return;
         };
-        let summary = match control(CaptureRequest::Summary) {
+        if self.jobs.summary.is_none() && self.clear_capture.is_none() {
+            self.jobs.summary = Some(Background::spawn(move || control(CaptureRequest::Summary)));
+        }
+    }
+
+    /// Open the question to clear, with the size the daemon reported.
+    fn finish_summary(&mut self, answer: CaptureReply) {
+        use crate::standalone::CaptureAnswer;
+        let summary = match answer {
             Ok(CaptureAnswer::Summary { lines, bytes }) => Ok((lines, bytes)),
             Ok(_) => Err("unexpected answer from the daemon".to_string()),
             Err(e) => Err(e),
@@ -6717,7 +7147,7 @@ impl PortMonitorState {
     /// the key first and reports it as a request; elsewhere, and in a window
     /// the menu does not reach, the shortcut itself arrives here.
     fn poll_filter_shortcut(&mut self, ui: &egui::Ui) {
-        if platform::take_menu_request(MenuRequest::FocusFilter)
+        if take_menu_request_here(ui.ctx(), MenuRequest::FocusFilter)
             || ui.input(filter_shortcut_pressed)
         {
             self.focus_filter = true;
@@ -6732,14 +7162,14 @@ impl PortMonitorState {
         // Where Ctrl is the command key, the terminal needs Ctrl+L and
         // Ctrl+H for the device while it holds the keyboard.
         let free = !self.terminal_focused || apple;
-        if platform::take_menu_request(MenuRequest::FocusInput)
+        if take_menu_request_here(ui.ctx(), MenuRequest::FocusInput)
             || (free && ui.input(input_shortcut_pressed))
         {
             self.leave_terminal_view();
             self.history_popup = None;
             self.focus_input = true;
         }
-        if platform::take_menu_request(MenuRequest::SendHistory)
+        if take_menu_request_here(ui.ctx(), MenuRequest::SendHistory)
             || (free && ui.input(|i| history_shortcut_pressed(i, apple)))
         {
             self.leave_terminal_view();
@@ -6922,7 +7352,7 @@ impl PortMonitorState {
 
     /// Count what a deletion around a line would take and open the question.
     fn open_delete_lines(&mut self, side: crate::standalone::LineSide, anchor: String) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest, LineSide};
+        use crate::standalone::{CaptureRequest, LineSide};
         let Some(control) = self.capture.clone() else {
             self.settings_status = Some((
                 "No daemon behind this window, so lines cannot be deleted from here.".to_string(),
@@ -6934,12 +7364,35 @@ impl PortMonitorState {
             LineSide::Below(_) if self.last_id != i64::MAX => Some(self.last_id),
             _ => None,
         };
-        let count = match control(CaptureRequest::Delete {
+        if self.jobs.count.is_some() || self.delete_lines.is_some() {
+            return;
+        }
+        let answer = Background::spawn(move || {
+            control(CaptureRequest::Delete {
+                side,
+                through,
+                archive: false,
+                dry_run: true,
+            })
+        });
+        self.jobs.count = Some(PendingCount {
             side,
             through,
-            archive: false,
-            dry_run: true,
-        }) {
+            anchor,
+            answer,
+        });
+    }
+
+    /// Open the question to delete, with the count the daemon reported.
+    fn finish_count(&mut self, pending: PendingCount, answer: CaptureReply) {
+        use crate::standalone::CaptureAnswer;
+        let PendingCount {
+            side,
+            through,
+            anchor,
+            ..
+        } = pending;
+        let count = match answer {
             Ok(CaptureAnswer::Deleted { lines, .. }) => Ok(lines),
             Ok(_) => Err("unexpected answer from the daemon".to_string()),
             Err(e) => Err(e),
@@ -6961,21 +7414,34 @@ impl PortMonitorState {
     /// Delete the lines, take them off the screen, and say what happened. A
     /// failure is reported and the display is left alone.
     fn confirm_delete_lines(&mut self) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest, LineSide};
+        use crate::standalone::CaptureRequest;
         let Some(question) = self.delete_lines.take() else {
             return;
         };
-        let Some(control) = self.capture.clone() else {
-            return;
-        };
-        match control(CaptureRequest::Delete {
-            side: question.side,
-            through: question.through,
-            archive: question.archive,
-            dry_run: false,
-        }) {
+        let (side, through) = (question.side, question.through);
+        self.start_capture_job(
+            CaptureRequest::Delete {
+                side,
+                through,
+                archive: question.archive,
+                dry_run: false,
+            },
+            CaptureJobKind::Delete { side, through },
+            "Deleting the lines...",
+        );
+    }
+
+    /// Take the deleted lines off the screen, and say what happened. A
+    /// failure is reported and the display is left alone.
+    fn finish_delete_lines(
+        &mut self,
+        side: crate::standalone::LineSide,
+        through: Option<i64>,
+        answer: Result<crate::standalone::CaptureAnswer, String>,
+    ) {
+        use crate::standalone::{CaptureAnswer, LineSide};
+        match answer {
             Ok(CaptureAnswer::Deleted { lines, archive, .. }) => {
-                let (side, through) = (question.side, question.through);
                 self.lines.retain(|line| {
                     line.id.is_none_or(|id| match side {
                         LineSide::Above(line_id) => id >= line_id,
@@ -7084,6 +7550,114 @@ impl PortMonitorState {
     }
 
     /// Close the question without deleting anything.
+    /// Hand a clear or delete to a worker thread.
+    ///
+    /// With a copy kept, the daemon first writes the whole capture to a file,
+    /// which takes seconds on a large one, longer over SSH. Waited for on the
+    /// frame thread, every window of the app froze for that time.
+    fn start_capture_job(
+        &mut self,
+        request: crate::standalone::CaptureRequest,
+        kind: CaptureJobKind,
+        busy: &str,
+    ) {
+        let Some(control) = self.capture.clone() else {
+            return;
+        };
+        if self.capture_job.is_some() {
+            self.settings_status =
+                Some(("The daemon is still busy with the last one".into(), true));
+            return;
+        }
+        let (tx, answer) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("devserial-capture".into())
+            .spawn(move || {
+                let _ = tx.send(control(request));
+            });
+        match spawned {
+            Ok(_) => {
+                self.capture_job = Some(CaptureJob { kind, answer });
+                self.settings_status = Some((busy.to_string(), false));
+            }
+            Err(e) => {
+                self.settings_status = Some((format!("Could not ask the daemon: {e}"), true));
+            }
+        }
+    }
+
+    /// Apply every daemon call of this window that has an answer; called
+    /// every frame.
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        let mut waiting = false;
+        if let Some((connect, job)) = &self.jobs.toggle {
+            match job.poll() {
+                Some(outcome) => {
+                    let connect = *connect;
+                    self.jobs.toggle = None;
+                    self.finish_toggle(connect, outcome.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        if let Some(job) = &self.jobs.summary {
+            match job.poll() {
+                Some(answer) => {
+                    self.jobs.summary = None;
+                    self.finish_summary(answer.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        if let Some(pending) = &self.jobs.count {
+            match pending.answer.poll() {
+                Some(answer) => {
+                    let pending = self.jobs.count.take().expect("checked above");
+                    self.finish_count(pending, answer.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        if let Some((_, job)) = &self.jobs.daemon {
+            match job.poll() {
+                Some(answer) => {
+                    let (job, _) = self.jobs.daemon.take().expect("checked above");
+                    self.finish_daemon(job, answer.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        self.poll_capture_job(ctx);
+        if waiting {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Apply a clear or delete that has ended.
+    fn poll_capture_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.capture_job.as_ref() else {
+            return;
+        };
+        let answer = match job.answer.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the request ended without an answer".to_string())
+            }
+        };
+        let kind = job.kind;
+        self.capture_job = None;
+        match kind {
+            CaptureJobKind::Clear => self.finish_clear_capture(answer),
+            CaptureJobKind::Delete { side, through } => {
+                self.finish_delete_lines(side, through, answer);
+            }
+        }
+    }
+
     fn cancel_clear_capture(&mut self) {
         self.clear_capture = None;
     }
@@ -7091,16 +7665,24 @@ impl PortMonitorState {
     /// Empty the capture, and show what happened. The question is closed
     /// either way; a failure is reported in the status line.
     fn confirm_clear_capture(&mut self) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest};
+        use crate::standalone::CaptureRequest;
         let Some(question) = self.clear_capture.take() else {
             return;
         };
-        let Some(control) = self.capture.clone() else {
-            return;
-        };
-        match control(CaptureRequest::Clear {
-            archive: question.archive,
-        }) {
+        self.start_capture_job(
+            CaptureRequest::Clear {
+                archive: question.archive,
+            },
+            CaptureJobKind::Clear,
+            "Clearing the capture...",
+        );
+    }
+
+    /// Empty the display after the capture was cleared, and say what
+    /// happened; a failure leaves the display alone.
+    fn finish_clear_capture(&mut self, answer: Result<crate::standalone::CaptureAnswer, String>) {
+        use crate::standalone::CaptureAnswer;
+        match answer {
             Ok(CaptureAnswer::Cleared { lines, archive }) => {
                 self.lines.clear();
                 self.filtered_indices.clear();
@@ -7195,6 +7777,63 @@ impl PortMonitorState {
         }
     }
 
+    /// Start a transfer without holding up the window for it.
+    fn start_transfer(&mut self, send: bool, path: String) {
+        let protocol = self.transfer_proto;
+        let Some(transfer) = self.transfer.clone() else {
+            // A window another program opened reports the wish to it.
+            let event = if send {
+                MonitorEvent::SendFile { path, protocol }
+            } else {
+                MonitorEvent::ReceiveFile {
+                    dir: path,
+                    protocol,
+                }
+            };
+            if let Err(e) = self.send_event(&event) {
+                self.transfer_status = Some(format!("Transfer failed: {e}"));
+            }
+            return;
+        };
+        // A daemon on another machine reads the path there, where neither
+        // the sandbox nor the container of this one means anything.
+        let staging = (crate::paths::in_app_sandbox() && self.remote.is_none())
+            .then(crate::staging::staging_root);
+        let (answer, running) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = answer.send(run_transfer(
+                &transfer,
+                send,
+                &path,
+                protocol,
+                staging.as_deref(),
+            ));
+        });
+        self.transfer_running = Some(running);
+    }
+
+    /// Take the answer of a running transfer once it is there.
+    fn poll_transfer(&mut self, ctx: &egui::Context) {
+        let Some(running) = &self.transfer_running else {
+            return;
+        };
+        let outcome = match running.try_recv() {
+            Ok(outcome) => outcome,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(120));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the transfer ended without an answer".to_string())
+            }
+        };
+        self.transfer_running = None;
+        self.transfer_status = Some(match outcome {
+            Ok(summary) => format!("Transfer finished: {summary}"),
+            Err(e) => format!("Transfer failed: {e}"),
+        });
+    }
+
     /// The lines are no longer known to be what this window set: a macro ran,
     /// or the port was opened again, which sets them as the system does.
     const fn forget_signal_lines(&mut self) {
@@ -7254,7 +7893,10 @@ impl PortMonitorState {
     }
 
     fn send_input(&mut self) {
-        let input = self.input.trim().to_string();
+        // What was typed goes out as typed, leading and trailing spaces
+        // included, as in the terminal UI. Only hex detection looks at the
+        // trimmed text, so " 0x41" still reads as hex.
+        let input = self.input.clone();
 
         // The answer to a password prompt is sent, but not remembered and
         // not shown.
@@ -7262,15 +7904,18 @@ impl PortMonitorState {
         // An empty line is sent too: Enter alone answers a prompt, wakes a
         // console or accepts a default, and sends just the line ending. It is
         // not worth a place in the history.
-        if !input.is_empty() && !secret && self.history.last().is_none_or(|last| *last != input) {
+        if !input.trim().is_empty()
+            && !secret
+            && self.history.last().is_none_or(|last| *last != input)
+        {
             self.history.push(input.clone());
             self.storage.append_send_history(&input).ok();
         }
         self.history_idx = None;
         self.history_draft.clear();
 
-        let data = if crate::hex::has_prefix(&input) {
-            match crate::hex::decode(&input) {
+        let data = if crate::hex::has_prefix(input.trim()) {
+            match crate::hex::decode(input.trim()) {
                 Ok(bytes) => bytes,
                 Err(e) => {
                     self.settings_status = Some((format!("Invalid hex input: {e}"), true));
@@ -7366,34 +8011,210 @@ impl PortMonitorState {
         }
     }
 
+    /// Add the last `count` lines to the filter result, if they match.
+    ///
+    /// New lines are only appended, so the lines already judged keep their
+    /// verdict; judging all of them again in every frame that brought one
+    /// line cost a lowercase copy of up to 100,000 lines.
+    fn filter_new_lines(&mut self, count: usize) {
+        if !self.filter_active || self.filter.is_empty() {
+            return;
+        }
+        let matcher = LineFilter::new(&self.filter);
+        let start = self.lines.len().saturating_sub(count);
+        self.filtered_indices.extend(
+            self.lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .filter(|(_, line)| matcher.matches(&line.payload))
+                .map(|(idx, _)| idx),
+        );
+    }
+
     fn rebuild_filter(&mut self) {
         if !self.filter_active || self.filter.is_empty() {
             self.filtered_indices.clear();
             return;
         }
 
-        let is_regex =
-            self.filter.starts_with('/') && self.filter.ends_with('/') && self.filter.len() > 2;
-        let re = if is_regex {
-            regex::Regex::new(&self.filter[1..self.filter.len() - 1]).ok()
-        } else {
-            None
-        };
-
-        let filter_lower = self.filter.to_lowercase();
-
+        let matcher = LineFilter::new(&self.filter);
         self.filtered_indices = self
             .lines
             .iter()
             .enumerate()
-            .filter(|(_, line)| {
-                re.as_ref().map_or_else(
-                    || line.payload.to_lowercase().contains(&filter_lower),
-                    |r| r.is_match(&line.payload),
-                )
-            })
+            .filter(|(_, line)| matcher.matches(&line.payload))
             .map(|(idx, _)| idx)
             .collect();
+    }
+}
+
+#[cfg(test)]
+impl PortMonitorState {
+    /// Wait for every daemon call of the window and apply it, as frames
+    /// would.
+    pub(crate) fn wait_for_jobs(&mut self) {
+        let ctx = egui::Context::default();
+        let busy = |m: &Self| {
+            m.capture_job.is_some()
+                || m.jobs.toggle.is_some()
+                || m.jobs.summary.is_some()
+                || m.jobs.count.is_some()
+                || m.jobs.daemon.is_some()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while busy(self) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.poll_jobs(&ctx);
+        }
+        assert!(!busy(self), "a daemon call did not end");
+    }
+}
+
+#[cfg(test)]
+impl MultiMonitorApp {
+    /// Wait for the daemon call of a quit and carry on with it.
+    fn wait_for_quit(&mut self) {
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.quit_pending.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.poll_quit(&ctx);
+        }
+        assert!(self.quit_pending.is_none(), "the quit call did not end");
+    }
+}
+
+/// What the daemon answered about the capture.
+type CaptureReply = Result<crate::standalone::CaptureAnswer, String>;
+
+/// A call made on a worker thread, whose answer the frame loop picks up.
+///
+/// Every request to the daemon is a round trip over a socket, and over SSH a
+/// noticeable one. Made on the frame thread, it froze every window of the
+/// app until the answer came.
+struct Background<T> {
+    answer: std::sync::mpsc::Receiver<T>,
+}
+
+impl<T: Send + 'static> Background<T> {
+    fn spawn(call: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (tx, answer) = std::sync::mpsc::channel();
+        // If no thread can be started, the sender is dropped with the
+        // closure, and `poll` reports the call as lost.
+        let _ = std::thread::Builder::new()
+            .name("devserial-daemon-call".into())
+            .spawn(move || {
+                let _ = tx.send(call());
+            });
+        Self { answer }
+    }
+
+    /// `None` while the call runs; then its answer, or an error when the
+    /// worker ended without one.
+    fn poll(&self) -> Option<Result<T, String>> {
+        match self.answer.try_recv() {
+            Ok(answer) => Some(Ok(answer)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("the request ended without an answer".to_string()))
+            }
+        }
+    }
+}
+
+/// Daemon calls of one window that are on their way.
+#[derive(Default)]
+struct WindowJobs {
+    /// A connect or disconnect, and which of the two it is.
+    toggle: Option<(bool, Background<Result<(), String>>)>,
+    /// The size of the capture, read before the question to clear it opens.
+    summary: Option<Background<CaptureReply>>,
+    /// The count of lines a deletion would take, read before its question.
+    count: Option<PendingCount>,
+    /// A question to the daemon about itself, or a change of its period.
+    daemon: Option<(DaemonJob, Background<DaemonReply>)>,
+}
+
+/// A daemon call made on quit.
+struct QuitPending {
+    window: usize,
+    step: QuitStep,
+    answer: Background<DaemonReply>,
+}
+
+/// What a quit asked the daemon for.
+#[derive(Clone, Copy)]
+enum QuitStep {
+    /// Stop it, as configured or as answered.
+    Stop,
+    /// Its state, for the question whether to stop it.
+    Ask,
+}
+
+/// What the daemon answered about itself.
+type DaemonReply = Result<crate::standalone::DaemonView, String>;
+
+/// What a [`WindowJobs::daemon`] call was for.
+#[derive(Clone, Copy)]
+enum DaemonJob {
+    /// Its state, for the dialog; `fill` also puts its period in the field.
+    Status { fill: bool },
+    /// A new idle period, and whether to save it once the daemon took it.
+    SetIdle { timeout: IdleTimeout, save: bool },
+}
+
+/// A count of lines to delete on its way, with what its question needs.
+struct PendingCount {
+    side: crate::standalone::LineSide,
+    through: Option<i64>,
+    anchor: String,
+    answer: Background<CaptureReply>,
+}
+
+/// A clear or delete running on a worker thread.
+struct CaptureJob {
+    kind: CaptureJobKind,
+    answer: std::sync::mpsc::Receiver<Result<crate::standalone::CaptureAnswer, String>>,
+}
+
+/// What to do with the screen once a [`CaptureJob`] has an answer.
+#[derive(Clone, Copy)]
+enum CaptureJobKind {
+    Clear,
+    Delete {
+        side: crate::standalone::LineSide,
+        through: Option<i64>,
+    },
+}
+
+/// The filter text as a matcher: `/pattern/` is a regular expression, anything
+/// else a case-insensitive substring. One type for stored lines and the open
+/// line, so both are judged the same way.
+struct LineFilter {
+    regex: Option<regex::Regex>,
+    lower: String,
+}
+
+impl LineFilter {
+    fn new(filter: &str) -> Self {
+        let is_regex = filter.starts_with('/') && filter.ends_with('/') && filter.len() > 2;
+        Self {
+            // An invalid pattern falls back to the substring match, as before.
+            regex: if is_regex {
+                regex::Regex::new(&filter[1..filter.len() - 1]).ok()
+            } else {
+                None
+            },
+            lower: filter.to_lowercase(),
+        }
+    }
+
+    fn matches(&self, payload: &str) -> bool {
+        self.regex.as_ref().map_or_else(
+            || payload.to_lowercase().contains(&self.lower),
+            |r| r.is_match(payload),
+        )
     }
 }
 
@@ -7637,6 +8458,15 @@ mod flash_tests {
     }
 
     #[test]
+    fn outside_the_sandbox_a_denied_read_is_not_blamed_on_the_sandbox() {
+        // The tests do not run in the App Sandbox, so even a path that cannot
+        // be opened must not get the hint to use Browse….
+        assert!(!crate::paths::in_app_sandbox());
+        assert!(!sandbox_denies_read("/nonexistent/firmware.bin"));
+        assert!(!sandbox_denies_read("  "));
+    }
+
+    #[test]
     fn a_flash_without_an_image_is_refused_before_the_port_is_released() {
         assert!(check_flash_request("   ", "", false).is_err());
     }
@@ -7752,6 +8582,7 @@ mod marker_tests {
         let mut state = monitor();
 
         state.toggle_connection();
+        state.wait_for_jobs();
         // Two frames, so a second read cannot bring it back either.
         state.update_lines();
         state.update_lines();
@@ -7781,6 +8612,7 @@ mod marker_tests {
             .insert_lines(&[(1, "captured before the click")])
             .expect("insert");
         state.toggle_connection();
+        state.wait_for_jobs();
         state.update_lines();
 
         assert_eq!(
@@ -7790,6 +8622,86 @@ mod marker_tests {
                 "━━━ PORT DISCONNECTED: /dev/ttyTEST ━━━"
             ],
         );
+    }
+
+    /// A slow daemon does not hold the frame: the switch returns at once,
+    /// a second click waits for the first, and the answer lands later.
+    #[test]
+    fn a_slow_switch_does_not_hold_the_window() {
+        let mut state = monitor();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        state.toggle_connect = Some(Arc::new(move |_: bool, _: &PortConfig| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = gate.lock().unwrap().recv();
+            Ok(())
+        }));
+        let was = state.connected;
+
+        state.toggle_connection();
+        state.toggle_connection();
+        assert_eq!(state.connected, was, "applied before the daemon answered");
+
+        release.send(()).unwrap();
+        state.wait_for_jobs();
+        assert_eq!(state.connected, !was);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
+    }
+
+    /// New lines are judged as they come; dropped lines leave the result.
+    #[test]
+    fn the_filter_follows_new_and_dropped_lines() {
+        let mut state = monitor();
+        state.filter = "keep".to_string();
+        state.filter_active = true;
+        state.rebuild_filter();
+
+        state
+            .storage
+            .insert_lines(&[(1, "keep a"), (2, "drop"), (3, "KEEP b")])
+            .expect("insert");
+        state.update_lines();
+        let matched = |state: &PortMonitorState| -> Vec<String> {
+            state
+                .filtered_indices
+                .iter()
+                .map(|&i| state.lines[i].payload.clone())
+                .collect()
+        };
+        assert_eq!(matched(&state), ["keep a", "KEEP b"]);
+
+        // Fill past the cap: the first lines go, and the indices follow.
+        let filler: Vec<(i64, String)> = (0..MAX_DISPLAY_LINES)
+            .map(|i| (10 + i64::try_from(i).unwrap(), format!("keep {i}")))
+            .collect();
+        let rows: Vec<(i64, &str)> = filler.iter().map(|(t, p)| (*t, p.as_str())).collect();
+        for chunk in rows.chunks(10_000) {
+            state.storage.insert_lines(chunk).expect("insert");
+        }
+        while state.lines.back().map(|l| l.payload.as_str())
+            != Some(&format!("keep {}", MAX_DISPLAY_LINES - 1))
+        {
+            state.update_lines();
+        }
+        assert_eq!(state.lines.len(), MAX_DISPLAY_LINES);
+        let fresh = {
+            let mut fresh = monitor_like(&state);
+            fresh.rebuild_filter();
+            fresh.filtered_indices
+        };
+        assert_eq!(state.filtered_indices, fresh);
+        assert_eq!(matched(&state).first().map(String::as_str), Some("keep 0"));
+    }
+
+    /// The same lines and filter, with the result built from scratch.
+    fn monitor_like(state: &PortMonitorState) -> PortMonitorState {
+        let mut other = monitor();
+        other.lines = state.lines.clone();
+        other.filter.clone_from(&state.filter);
+        other.filter_active = true;
+        other
     }
 }
 
@@ -7958,6 +8870,7 @@ mod quit_tests {
             touch_scale_saved: 1.0,
             pinch: PinchTracker::default(),
             quit_question: None,
+            quit_pending: None,
             quit_resolved: false,
             skill_offer: None,
             skill_result: None,
@@ -7970,16 +8883,19 @@ mod quit_tests {
     fn closing_the_last_window_follows_the_setting() {
         let (mut keep, asked) = app(OnQuit::Keep);
         keep.begin_quit(0);
+        keep.wait_for_quit();
         assert!(keep.quit_resolved && !keep.monitors[0].is_open);
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
 
         let (mut stop, asked) = app(OnQuit::Stop);
         stop.begin_quit(0);
+        stop.wait_for_quit();
         assert!(stop.quit_resolved);
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Stop]);
 
         let (mut ask, asked) = app(OnQuit::Ask);
         ask.begin_quit(0);
+        ask.wait_for_quit();
         assert!(!ask.quit_resolved, "asking must keep the window open");
         assert!(ask.monitors[0].is_open);
         assert!(ask.quit_question.is_some());
@@ -7995,6 +8911,7 @@ mod quit_tests {
         let (mut app, asked) = app(OnQuit::Ask);
         app.monitors[0].config_file = Some(file);
         app.begin_quit(0);
+        app.wait_for_quit();
         assert!(app.quit_resolved, "the saved 'keep' should have answered");
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
     }
@@ -8009,19 +8926,23 @@ mod quit_tests {
         let (mut once, _) = app(OnQuit::Ask);
         once.monitors[0].config_file = Some(file.clone());
         once.begin_quit(0);
+        once.wait_for_quit();
         once.answer_quit(false);
+        once.wait_for_quit();
         assert!(once.quit_resolved);
         assert!(!file.exists(), "an answer without the tick was saved");
 
         let (mut remembered, asked) = app(OnQuit::Ask);
         remembered.monitors[0].config_file = Some(file.clone());
         remembered.begin_quit(0);
+        remembered.wait_for_quit();
         remembered
             .quit_question
             .as_mut()
             .expect("question")
             .remember = true;
         remembered.answer_quit(false);
+        remembered.wait_for_quit();
         assert!(remembered.quit_resolved);
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Status]);
         assert_eq!(crate::config::saved_on_quit(&file), Some(OnQuit::Keep));
@@ -8029,6 +8950,7 @@ mod quit_tests {
         let (mut next, asked) = app(OnQuit::Ask);
         next.monitors[0].config_file = Some(file);
         next.begin_quit(0);
+        next.wait_for_quit();
         assert!(next.quit_resolved, "the remembered answer did not count");
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
     }
@@ -8045,15 +8967,18 @@ mod quit_tests {
 
         window.daemon_idle = "30".to_string();
         window.apply_daemon_idle(true);
+        window.wait_for_jobs();
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
         assert!(!file.exists(), "a period without a unit was saved");
 
         window.daemon_idle = "30m".to_string();
         window.apply_daemon_idle(false);
+        window.wait_for_jobs();
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::SetIdle(1800)]);
         assert!(!file.exists(), "applying alone must not save");
 
         window.apply_daemon_idle(true);
+        window.wait_for_jobs();
         assert_eq!(
             *asked.lock().unwrap(),
             vec![DaemonRequest::SetIdle(1800), DaemonRequest::SetIdle(1800)]
@@ -8111,6 +9036,8 @@ mod quit_tests {
         app.monitors.push(second);
 
         assert!(!app.quit_from_menu(), "asking must not close yet");
+        assert!(!app.quit_from_menu(), "a second Cmd+Q while asking");
+        app.wait_for_quit();
         assert!(!app.quit_from_menu(), "a second Cmd+Q must not ask again");
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Status]);
         assert!(app.monitors.iter().all(|m| m.is_open));
@@ -8119,11 +9046,15 @@ mod quit_tests {
         assert!(app.monitors.iter().all(|m| !m.is_open));
     }
 
-    /// With the setting decided, Cmd+Q closes at once.
+    /// With the setting decided, Cmd+Q asks nothing and closes once the
+    /// daemon has stopped.
     #[test]
     fn quitting_from_the_menu_without_asking_closes_at_once() {
         let (mut app, asked) = app(OnQuit::Stop);
-        assert!(app.quit_from_menu());
+        app.quit_from_menu();
+        assert!(app.quit_question.is_none());
+        app.wait_for_quit();
+        assert!(app.quit_resolved);
         assert!(!app.monitors[0].is_open);
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Stop]);
     }
@@ -8321,6 +9252,7 @@ mod clear_capture_tests {
     fn the_question_reads_the_capture_and_proposes_a_copy() {
         let (mut monitor, asked) = window(42, false);
         monitor.open_clear_capture();
+        monitor.wait_for_jobs();
         let question = monitor.clear_capture.as_ref().expect("a question");
         assert!(matches!(question.summary, Ok((42, _))));
         assert!(
@@ -8341,8 +9273,10 @@ mod clear_capture_tests {
         for archive in [true, false] {
             let (mut monitor, asked) = window(42, false);
             monitor.open_clear_capture();
+            monitor.wait_for_jobs();
             monitor.clear_capture.as_mut().unwrap().archive = archive;
             monitor.confirm_clear_capture();
+            monitor.wait_for_jobs();
             assert_eq!(
                 *asked.lock().unwrap(),
                 vec![CaptureRequest::Summary, CaptureRequest::Clear { archive }]
@@ -8365,7 +9299,9 @@ mod clear_capture_tests {
     fn a_refusal_is_reported_and_the_display_stays() {
         let (mut monitor, _) = window(42, true);
         monitor.open_clear_capture();
+        monitor.wait_for_jobs();
         monitor.confirm_clear_capture();
+        monitor.wait_for_jobs();
         let status = monitor.settings_status.clone().expect("a status");
         assert!(status.1 && status.0.contains("failed"), "{status:?}");
         assert_eq!(
@@ -8381,6 +9317,7 @@ mod clear_capture_tests {
         let (mut monitor, asked) = window(42, false);
         monitor.capture = None;
         monitor.open_clear_capture();
+        monitor.wait_for_jobs();
         assert!(monitor.clear_capture.is_none());
         assert!(monitor.settings_status.as_ref().is_some_and(|s| s.1));
         assert!(asked.lock().unwrap().is_empty());
@@ -8523,6 +9460,7 @@ mod delete_lines_tests {
     fn the_question_counts_first_and_proposes_a_copy() {
         let (mut monitor, asked) = window(false);
         monitor.open_delete_lines(LineSide::Above(4), "12:00:00.000 line 4".to_string());
+        monitor.wait_for_jobs();
         let question = monitor.delete_lines.as_ref().expect("a question");
         assert!(matches!(question.count, Ok(5)), "{:?}", question.count);
         assert!(
@@ -8549,6 +9487,7 @@ mod delete_lines_tests {
     fn below_a_line_ends_at_the_last_line_seen() {
         let (mut monitor, asked) = window(false);
         monitor.open_delete_lines(LineSide::Below(2), "x".to_string());
+        monitor.wait_for_jobs();
         assert_eq!(
             asked.lock().unwrap()[0],
             CaptureRequest::Delete {
@@ -8568,6 +9507,7 @@ mod delete_lines_tests {
             id: Some(7),
         });
         monitor.confirm_delete_lines();
+        monitor.wait_for_jobs();
         assert_eq!(ids(&monitor), vec![Some(1), Some(2), Some(7)]);
     }
 
@@ -8584,8 +9524,10 @@ mod delete_lines_tests {
                 id: None,
             });
             monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
+            monitor.wait_for_jobs();
             monitor.delete_lines.as_mut().unwrap().archive = archive;
             monitor.confirm_delete_lines();
+            monitor.wait_for_jobs();
             assert_eq!(
                 asked.lock().unwrap().last().copied(),
                 Some(CaptureRequest::Delete {
@@ -8610,7 +9552,9 @@ mod delete_lines_tests {
     fn a_refusal_is_reported_and_the_display_stays() {
         let (mut monitor, _) = window(true);
         monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
+        monitor.wait_for_jobs();
         monitor.confirm_delete_lines();
+        monitor.wait_for_jobs();
         let status = monitor.settings_status.clone().expect("a status");
         assert!(status.1 && status.0.contains("failed"), "{status:?}");
         assert_eq!(
@@ -8625,6 +9569,7 @@ mod delete_lines_tests {
         let (mut monitor, asked) = window(false);
         monitor.capture = None;
         monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
+        monitor.wait_for_jobs();
         assert!(monitor.delete_lines.is_none());
         assert!(monitor.settings_status.as_ref().is_some_and(|s| s.1));
         assert!(asked.lock().unwrap().is_empty());
@@ -9081,5 +10026,131 @@ mod send_history_ui_tests {
             monitor.storage.load_send_history(10).unwrap(),
             Vec::<String>::new()
         );
+    }
+}
+
+#[cfg(test)]
+mod audit_fix_tests {
+    use super::*;
+
+    /// Bytes the window wrote to the port.
+    #[derive(Clone, Default)]
+    struct Port(Arc<std::sync::Mutex<Vec<u8>>>);
+
+    impl std::io::Write for Port {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().unwrap().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn window() -> (PortMonitorState, Port) {
+        let mut monitor = PortMonitorState::new(
+            "demo".to_string(),
+            "115200 8N1".to_string(),
+            crate::storage::SqliteStorage::open_memory().expect("storage"),
+            Vec::new(),
+            None,
+        );
+        let port = Port::default();
+        monitor.writer = Some(Arc::new(std::sync::Mutex::new(Box::new(port.clone()))));
+        (monitor, port)
+    }
+
+    #[test]
+    fn only_the_focused_window_takes_a_menu_request() {
+        assert!(owns_menu_request(true, true, false));
+        assert!(!owns_menu_request(false, true, true));
+        assert!(!owns_menu_request(false, true, false));
+        // No window reports focus: the root window answers.
+        assert!(owns_menu_request(false, false, true));
+        assert!(!owns_menu_request(false, false, false));
+    }
+
+    #[test]
+    fn the_open_line_is_filtered_like_the_stored_lines() {
+        let plain = LineFilter::new("login");
+        assert!(plain.matches("Login:"));
+        assert!(!plain.matches("password"));
+
+        let pattern = LineFilter::new("/^Log.n:$/");
+        assert!(pattern.matches("Login:"));
+        assert!(!pattern.matches("login:"));
+        assert!(!pattern.matches("Login: x"));
+
+        // A pattern that does not compile is a plain substring again.
+        let broken = LineFilter::new("/(/");
+        assert!(broken.matches("a /(/ b"));
+    }
+
+    #[test]
+    fn what_is_typed_is_sent_as_typed() {
+        let (mut monitor, port) = window();
+        monitor.input = "  ls  ".to_string();
+        monitor.send_input();
+        let mut expected = b"  ls  ".to_vec();
+        expected.extend_from_slice(monitor.line_ending.suffix());
+        assert_eq!(*port.0.lock().unwrap(), expected);
+        assert_eq!(monitor.history, ["  ls  "]);
+
+        // Hex is still recognised behind a space.
+        port.0.lock().unwrap().clear();
+        monitor.input = " 0x41 42 ".to_string();
+        monitor.send_input();
+        assert_eq!(*port.0.lock().unwrap(), [0x41, 0x42]);
+
+        // Blank input is sent as an empty line and not remembered.
+        port.0.lock().unwrap().clear();
+        monitor.input = "   ".to_string();
+        monitor.send_input();
+        assert_eq!(monitor.history, ["  ls  ", " 0x41 42 "]);
+    }
+
+    #[test]
+    fn a_new_window_starts_after_the_highest_id() {
+        let (mut monitor, _) = window();
+        // Ids 10 to 12 are what is left after an older part was trimmed, so
+        // the count (3) is below the last id.
+        let lines: Vec<_> = (10..=12)
+            .map(|id| crate::storage::StoredLine {
+                id,
+                timestamp_ns: id,
+                payload: format!("line {id}"),
+            })
+            .collect();
+        monitor.storage.insert_with_ids(&lines).expect("insert");
+        monitor.update_lines();
+        assert!(monitor.lines.is_empty(), "{:?}", monitor.lines.len());
+        assert_eq!(monitor.last_id, 12);
+    }
+
+    #[test]
+    fn dialogs_leave_the_keys_to_the_send_field_and_the_terminal() {
+        let (monitor, _) = window();
+        let ctx = egui::Context::default();
+        assert!(monitor.dialog_keys_live(&ctx));
+
+        let input = egui::Id::unique(format!("input_text_{}", monitor.view_key()));
+        ctx.memory_mut(|m| m.request_focus(input));
+        assert!(!monitor.dialog_keys_live(&ctx));
+
+        let other = egui::Id::unique("a field of the dialog");
+        ctx.memory_mut(|m| m.request_focus(other));
+        assert!(monitor.dialog_keys_live(&ctx));
+    }
+
+    #[test]
+    fn a_window_the_user_closed_is_not_open() {
+        let child = std::process::Command::new("true").spawn().expect("spawn");
+        let mut handle = MonitorHandle {
+            child,
+            shutdown: Arc::new(AtomicBool::new(false)),
+        };
+        handle.child.wait().expect("wait");
+        assert!(!handle.is_open());
+        assert_ne!(handle.id(), 0);
     }
 }

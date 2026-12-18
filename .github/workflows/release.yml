@@ -46,6 +46,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           fetch-depth: 0
+          persist-credentials: false
       - name: The tag, the commit and both manifests must agree
         id: identity
         env:
@@ -136,10 +137,63 @@ jobs:
 
           echo "release $version from tag $TAG, prerelease=$prerelease, $payloads payloads"
 
+  # ---------------------------------------------------------------- stage 1b
+  # The licence texts of the Rust crates linked into the binaries. MIT, BSD,
+  # ISC, Apache-2.0, MPL-2.0 and Unicode-3.0 all require the text to accompany
+  # a binary. Generated here, from Cargo.lock, so that it cannot go stale, and
+  # handed to every job that packages a binary. Two files, because the iOS
+  # library has a lock file and a dependency set of its own.
+  licenses:
+    name: Licence texts of the Rust dependencies
+    needs: metadata
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      # cargo-about runs `cargo metadata`, which needs the pinned toolchain.
+      - run: rustup show
+      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+        with:
+          # Pinned to the version the configuration was written and tested
+          # with, so a new release of the tool cannot change the output of a
+          # release build.
+          tool: cargo-about@0.9.3
+      # --fail: a crate whose licence is not accepted in about.toml, or whose
+      # text cannot be found, stops the release instead of leaving a gap.
+      - name: Generate the desktop and iOS texts
+        run: |
+          set -euo pipefail
+          mkdir -p generated/desktop generated/ios
+          # The feature set of the release builds (`full`, not `testutil`).
+          cargo about generate --locked --fail --no-default-features --features full \
+            --output-file generated/desktop/THIRD-PARTY-LICENSES.txt about.hbs
+          cargo about generate --locked --fail --manifest-path ios/rust/Cargo.toml \
+            --output-file generated/ios/THIRD-PARTY-LICENSES.txt about.hbs
+          # An empty or truncated file would still pass the existence checks
+          # further down, so look at the content once, here.
+          for file in generated/desktop generated/ios; do
+            grep -q 'MIT License' "$file/THIRD-PARTY-LICENSES.txt" \
+              || { echo "::error::$file holds no MIT text"; exit 1; }
+            grep -q 'Apache License' "$file/THIRD-PARTY-LICENSES.txt" \
+              || { echo "::error::$file holds no Apache text"; exit 1; }
+            wc -c "$file/THIRD-PARTY-LICENSES.txt"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses
+          path: generated/desktop/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: third-party-licenses-ios
+          path: generated/ios/THIRD-PARTY-LICENSES.txt
+          if-no-files-found: error
+
   # ---------------------------------------------------------------- stage 2
   build:
     name: Build ${{ matrix.target }}
-    needs: metadata
+    needs: [metadata, licenses]
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -149,6 +203,8 @@ jobs:
       SOURCE_DATE_EPOCH: ${{ needs.metadata.outputs.source_date_epoch }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       # No dtolnay/rust-toolchain: the channel lives in rust-toolchain.toml.
       # rustup installs it from there, only the extra target is added here.
       - name: Install the toolchain the repository pins
@@ -182,6 +238,9 @@ jobs:
         # downloaded archive is never missing a subcommand, but not `testutil`,
         # which is test scaffolding and has no business in a signed artefact.
         # --locked keeps the build reproducible from the committed Cargo.lock.
+        env:
+          # Recorded in the binary next to the commit git would give.
+          DEVSERIAL_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --no-default-features --features full --target ${{ matrix.target }}
 
       - name: Audit dynamic linkage
@@ -223,6 +282,13 @@ jobs:
               exit 1
             fi
           fi
+
+      # The archives carry the whole licenses/ directory, so the generated text
+      # goes in there. It is not committed (see .gitignore).
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
 
       - name: Create archive
         shell: bash
@@ -268,6 +334,7 @@ jobs:
           test -f "$room/README.md"
           test -f "$room/LICENSE"
           test -f "$room/THIRD-PARTY-NOTICES.md"
+          test -s "$room/licenses/THIRD-PARTY-LICENSES.txt"
           # The font notices are worthless without the texts they point at.
           for text in OFL-1.1 UFL-1.0 Hack emoji-icon-font-MIT; do
             test -f "$room/licenses/${text}.txt"
@@ -288,7 +355,7 @@ jobs:
 
   deb:
     name: Debian package (${{ matrix.arch }})
-    needs: metadata
+    needs: [metadata, licenses]
     runs-on: ${{ matrix.os }}
     # Built on bookworm so the package installs on Debian 12 and everything
     # newer. Building on the runner image would raise the glibc floor to 24.04.
@@ -307,6 +374,8 @@ jobs:
         include: ${{ fromJSON(needs.metadata.outputs.deb_arches) }}
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - name: Install build prerequisites
         run: |
           set -euo pipefail
@@ -321,13 +390,22 @@ jobs:
       - name: Install the Rust toolchain
         run: |
           set -euo pipefail
-          curl -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs | sh -s -- -y --profile minimal --default-toolchain none
           echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: deb-${{ matrix.arch }}
       - name: Build the binary
+        env:
+          # The container has no git, so build.rs cannot ask it for the commit.
+          DEVSERIAL_BUILD_COMMIT: ${{ github.sha }}
         run: cargo build --release --locked --no-default-features --features full
+      # cargo-deb ships licenses/* (Cargo.toml), so the generated text goes in
+      # there. build-deb.sh refuses to run without it.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
       - name: Build the package
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -359,6 +437,7 @@ jobs:
           test -f /usr/share/doc/devserial/changelog.Debian.gz
           test -f /usr/share/doc/devserial/THIRD-PARTY-NOTICES.md
           test -f /usr/share/doc/devserial/licenses/OFL-1.1.txt
+          test -s /usr/share/doc/devserial/licenses/THIRD-PARTY-LICENSES.txt
           dpkg --verify devserial
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -385,6 +464,13 @@ jobs:
           merge-multiple: true
           path: archives
 
+      # make-macos-app.sh copies licenses/*.txt into the bundle and refuses to
+      # run without the generated text.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Fetch the pinned Sparkle framework
         run: bash scripts/release/fetch-sparkle.sh "$RUNNER_TEMP/sparkle"
 
@@ -404,6 +490,10 @@ jobs:
           ./scripts/release/make-macos-app.sh --version "$VERSION" \
             --arm64 bin/devserial-aarch64 --x86_64 bin/devserial-x86_64 \
             --output-dir dist --sparkle-framework "$RUNNER_TEMP/sparkle/Sparkle.framework"
+          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt licenses/THIRD-PARTY-LICENSES.txt; do
+            test -f "dist/devserial.app/Contents/Resources/$f" \
+              || { echo "::error::the bundle lacks $f"; exit 1; }
+          done
 
       - name: Import the Developer ID certificate into a throwaway keychain
         env:
@@ -565,6 +655,11 @@ jobs:
           name: archive-aarch64-apple-darwin
           path: archives
 
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses
+          path: licenses
+
       - name: Assemble the store bundle from the Apple silicon archive
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -576,6 +671,10 @@ jobs:
             -C bin devserial
           ./scripts/release/make-macos-app.sh --version "$VERSION" --variant app-store \
             --arm64 bin/devserial --output-dir dist
+          for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt licenses/THIRD-PARTY-LICENSES.txt; do
+            test -f "dist/devserial.app/Contents/Resources/$f" \
+              || { echo "::error::the bundle lacks $f"; exit 1; }
+          done
 
       - name: Run the bundle in the App Sandbox
         run: |
@@ -593,6 +692,11 @@ jobs:
           test ! -e "$app/Contents/Frameworks"
           if /usr/libexec/PlistBuddy -c 'Print :SUFeedURL' "$app/Contents/Info.plist" 2>/dev/null; then
             echo "::error::the store bundle carries a Sparkle feed"; exit 1
+          fi
+          # App Review rejects a binary that references private CoreGraphics
+          # or SkyLight functions; winit's blur did (see vendor/README.md).
+          if nm -u "$app/Contents/MacOS/devserial" | grep -E '_(CGS|SLS)[A-Z]'; then
+            echo "::error::the binary references private window server functions"; exit 1
           fi
           "$app/Contents/MacOS/devserial" --version
           # Starts the daemon inside the container: the socket path has to fit.
@@ -708,7 +812,7 @@ jobs:
 
   ios-app-store:
     name: iOS and iPadOS App Store package
-    needs: [metadata]
+    needs: [metadata, licenses]
     runs-on: macos-latest
     # The iPhone and iPad app, archived, signed for the store and validated. It
     # is uploaded by publish-app-store with the Mac package, once the release
@@ -719,6 +823,13 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+
+      # The iOS library's own dependency set, in the folder the Xcode project
+      # bundles (ios/project.yml), so it has to be there before xcodegen runs.
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: third-party-licenses-ios
+          path: licenses
 
       # The channel lives in rust-toolchain.toml; only the target is added.
       - name: Install the toolchain the repository pins
@@ -844,6 +955,10 @@ jobs:
             [[ "$got" == "$short_version" ]] \
               || { echo "::error::$key is $got, not $short_version"; exit 1; }
           done
+          # The folder reference in project.yml silently bundles nothing if
+          # the file is missing, so look into the package itself.
+          unzip -l "$ipa" | grep -q 'Payload/devserial.app/licenses/THIRD-PARTY-LICENSES.txt' \
+            || { echo "::error::the IPA lacks licenses/THIRD-PARTY-LICENSES.txt"; exit 1; }
           echo "IPA=$ipa" >> "$GITHUB_ENV"
 
       - name: Validate with App Store Connect
@@ -980,6 +1095,7 @@ jobs:
             payloads/*.tar.gz
             payloads/*.zip
             payloads/*.deb
+            payloads/*.spdx.json
 
       - name: Verify the attestations against the bytes on disk
         env:
@@ -989,10 +1105,10 @@ jobs:
           set -euo pipefail
           shopt -s nullglob
           cd payloads
-          for payload in *.tar.gz *.zip *.deb; do
-            gh attestation verify "$payload" --repo "$REPO"
+          for subject in *.tar.gz *.zip *.deb *.spdx.json; do
+            gh attestation verify "$subject" --repo "$REPO"
           done
-          echo "every payload attestation verifies"
+          echo "every payload and SBOM attestation verifies"
 
       - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
@@ -1052,6 +1168,8 @@ jobs:
       attestations: write
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: signed-payloads
@@ -1332,6 +1450,7 @@ jobs:
           # The font notices have to survive into the package as well.
           test -f /tmp/from-package/usr/share/licenses/devserial-bin/THIRD-PARTY-NOTICES.md
           test -f /tmp/from-package/usr/share/licenses/devserial-bin/OFL-1.1.txt
+          test -s /tmp/from-package/usr/share/licenses/devserial-bin/THIRD-PARTY-LICENSES.txt
 
           pacman -U --noconfirm "$package"
           /usr/bin/devserial --version
@@ -1355,7 +1474,7 @@ jobs:
         run: |
           set -euo pipefail
           pacman -Syu --noconfirm --needed \
-            base-devel git rust namcap \
+            base-devel git rust cargo-about namcap \
             libxcb libxkbcommon libx11 wayland libgl
       - name: makepkg from the tagged sources, then install and run the result
         run: |
@@ -1393,6 +1512,7 @@ jobs:
           # notices travel with the binary that embeds the fonts.
           test -f /usr/share/licenses/devserial/THIRD-PARTY-NOTICES.md
           test -f /usr/share/licenses/devserial/OFL-1.1.txt
+          test -s /usr/share/licenses/devserial/THIRD-PARTY-LICENSES.txt
           echo "source package builds, installs and runs"
 
   verify-homebrew:
@@ -1453,6 +1573,10 @@ jobs:
           brew audit --strict "$tap/devserial"
           brew install "$tap/devserial"
           brew test "$tap/devserial"
+          # The formula installs licenses/ with the notices, and the generated
+          # text of the Rust dependencies is part of that directory.
+          find "$(brew --cellar devserial)" -name THIRD-PARTY-LICENSES.txt -size +0 | grep -q . \
+            || { echo "::error::the formula installed no THIRD-PARTY-LICENSES.txt"; exit 1; }
           echo "formula audits, installs and passes its own test"
 
           # The cask exists only on macOS, and on macOS it has to survive the
@@ -1503,24 +1627,35 @@ jobs:
     runs-on: ubuntu-24.04
     environment: release-sparkle
     steps:
+      # Only for the requirements file below.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
       - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
         with:
           python-version: '3.13'
+      # No secret is in the environment while pip runs. The file pins every
+      # package, transitive ones included, by hash; --require-hashes makes pip
+      # refuse anything it does not list.
+      - name: Install the bucket client
+        run: python3 -m pip install --quiet --require-hashes -r scripts/release/requirements-bucket.txt
       - name: Required signing and bucket secrets exist
         env:
-          SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY }}
+          # Only whether the signing key is set matters here, not its value.
+          HAS_SPARKLE_ED_PRIVATE_KEY: ${{ secrets.SPARKLE_ED_PRIVATE_KEY != '' }}
           R2_ACCESS_KEY_ID: ${{ secrets.R2_ACCESS_KEY_ID }}
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          for name in SPARKLE_ED_PRIVATE_KEY R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
+          [[ "$HAS_SPARKLE_ED_PRIVATE_KEY" == true ]] || {
+            echo "::error::missing Sparkle configuration: SPARKLE_ED_PRIVATE_KEY"; exit 1; }
+          for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
             [[ -n "${!name:-}" ]] || { echo "::error::missing Sparkle configuration: $name"; exit 1; }
           done
           status=$(curl --silent --show-error --output /dev/null \
             --write-out '%{http_code}' https://devserial.metaneutrons.cc/appcast.xml)
           [[ "$status" == 200 || "$status" == 404 ]] || {
             echo "::error::Sparkle host returned HTTP $status"; exit 1; }
-          python3 -m pip install --quiet 'boto3==1.43.105'
           python3 - <<'PY'
           import boto3, os
           from botocore.config import Config
@@ -1709,7 +1844,13 @@ jobs:
           fi
 
           git commit -m "devserial ${VERSION}"
-          git push --set-upstream origin "$branch"
+          # A rerun after a partial failure finds the branch from the first
+          # attempt. The clone is shallow and single-branch, so the lease
+          # names the commit the remote branch has now (empty: no such
+          # branch), and a push by anyone else in the meantime is not
+          # overwritten.
+          remote_sha=$(git ls-remote --heads origin "$branch" | cut -f1)
+          git push --force-with-lease="${branch}:${remote_sha}" --set-upstream origin "$branch"
 
           # A pull request rather than a direct push: the tap's own checks are
           # the qualification, and pushing straight to its default branch would
@@ -1720,10 +1861,17 @@ jobs:
           # reported "branch 'devserial-0.1.7' set up to track
           # 'origin/devserial-0.1.7'". Inference from a shallow clone is not
           # something to rely on when the alternative is one flag.
-          pr=$(gh pr create --repo "$TAP" --base "$base" --head "$branch" \
-                 --title "devserial ${VERSION}" \
-                 --body "Generated by the devserial release pipeline for ${VERSION}.")
-          echo "opened $pr"
+          # A pull request left open by an earlier attempt is reused.
+          pr=$(gh pr list --repo "$TAP" --head "$branch" --state open \
+                 --json number --jq '.[0].number // empty')
+          if [[ -n "$pr" ]]; then
+            echo "pull request #$pr is already open for $branch"
+          else
+            pr=$(gh pr create --repo "$TAP" --base "$base" --head "$branch" \
+                   --title "devserial ${VERSION}" \
+                   --body "Generated by the devserial release pipeline for ${VERSION}.")
+            echo "opened $pr"
+          fi
 
           # gh pr checks exits with "no checks reported on the '<branch>'
           # branch" when the tap has not registered a check run yet, and the
@@ -1899,6 +2047,10 @@ jobs:
         with:
           name: macos-app
           path: candidate
+      # No secret is in the environment while pip runs. Every package is pinned
+      # by hash, see the header of the file.
+      - name: Install the publisher's Python dependencies
+        run: python3 -m pip install --require-hashes -r scripts/release/requirements-publish.txt
       - name: Sign, verify and publish the exact notarized ZIP
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -1907,7 +2059,6 @@ jobs:
           R2_SECRET_ACCESS_KEY: ${{ secrets.R2_SECRET_ACCESS_KEY }}
         run: |
           set -euo pipefail
-          python3 -m pip install 'boto3==1.43.105' 'cryptography==50.0.1'
           bash scripts/release/fetch-sparkle.sh "$RUNNER_TEMP/sparkle"
           python3 scripts/release/publish-sparkle.py \
             --archive "candidate/devserial-${VERSION}-macos-universal.app.zip" \
@@ -1968,8 +2119,20 @@ jobs:
               failed=1; return
             fi
             echo "uploading ${files[0]}"
-            xcrun altool --upload-app -f "${files[0]}" -t "$platform" \
-              --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER" || failed=1
+            local log rc=0
+            log=$(xcrun altool --upload-app -f "${files[0]}" -t "$platform" \
+              --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER" 2>&1) || rc=$?
+            printf '%s\n' "$log"
+            if [[ $rc -eq 0 ]]; then return; fi
+            # A rerun after one platform failed uploads the other one again,
+            # and App Store Connect refuses a build number it already has.
+            # That build is the same package, so the rerun goes on instead of
+            # failing on what the first run already did.
+            if grep -qE 'ITMS-90189|ITMS-4238|Redundant Binary Upload' <<<"$log"; then
+              echo "::notice::the $platform build was already uploaded; skipping it"
+              return
+            fi
+            failed=1
           }
           if [[ "$MACOS_RESULT" == success ]]; then upload macos store/macos/*.pkg
           else echo "::warning::the Mac package was not built ($MACOS_RESULT)"; fi
@@ -2024,6 +2187,8 @@ jobs:
       contents: read
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
 
       - name: Mint a token from the archive dispatch App
         id: archive-token

@@ -288,6 +288,63 @@ pub struct ReadWindow {
     pub wait_ms: Option<u64>,
 }
 
+/// Bytes one read of the raw log returns when the caller sets no limit.
+pub const DEFAULT_READ_BYTES: u64 = 64 * 1024;
+/// The most bytes one read of the raw log returns. As hex it is twice that,
+/// which stays well inside one frame.
+pub const MAX_READ_BYTES: u64 = 1024 * 1024;
+
+/// Where a read of the raw log starts.
+///
+/// The raw log holds the bytes as they arrived, in the chunks the reads of
+/// the port returned. A line has lost its delimiter and whatever was not
+/// UTF-8, so a binary protocol can only be read from here.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BytesWindow {
+    /// Return chunks after this id, exclusive. For incremental polling.
+    #[serde(default)]
+    pub after_id: Option<i64>,
+    /// Start at the newest chunks that together hold at most this many bytes.
+    #[serde(default)]
+    pub tail_bytes: Option<u64>,
+    /// Return only chunks newer than this timestamp.
+    #[serde(default)]
+    pub since_ns: Option<i64>,
+    /// The most bytes to return. Chunks are not split, so a page holds whole
+    /// chunks up to this size, and one chunk even when it alone is larger.
+    #[serde(default)]
+    pub limit_bytes: Option<u64>,
+    /// Wait up to this long for bytes when there are none.
+    #[serde(default)]
+    pub wait_ms: Option<u64>,
+}
+
+/// Bytes one read of the port returned.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct RawChunk {
+    /// Increases with every chunk and is never used twice.
+    pub id: i64,
+    /// Nanosecond UTC timestamp at which the bytes arrived.
+    pub timestamp_ns: i64,
+    /// The bytes, as hex.
+    #[serde(with = "crate::hex::serde_bytes")]
+    pub data: Vec<u8>,
+}
+
+/// A page of the raw log.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct BytesPage {
+    pub chunks: Vec<RawChunk>,
+    /// Id to pass as `after_id` for the next read.
+    pub next_after_id: i64,
+    /// The oldest chunk still held, `0` when the log is empty. The log has a
+    /// size limit and drops from the old end, so a caller that asked for
+    /// chunks after an id below `first_id - 1` has missed bytes.
+    pub first_id: i64,
+    /// The newest chunk held, `0` when the log is empty.
+    pub last_id: i64,
+}
+
 /// A page of captured lines together with the metadata a caller needs to
 /// continue reading.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -520,6 +577,8 @@ pub enum RequestPayload {
     ClosePort { name: String },
     /// Read lines from a port buffer.
     ReadLines { port: String, window: ReadWindow },
+    /// Read the bytes of a port as they arrived.
+    ReadBytes { port: String, window: BytesWindow },
     /// Connection state and buffer statistics of a port.
     GetStatus { port: String },
     /// The text received on a port since its last delimiter.
@@ -529,6 +588,12 @@ pub enum RequestPayload {
         port: String,
         data: String,
         is_hex: bool,
+        /// Send `data` as the text it is, even when it starts with `0x`.
+        /// Without it such text is taken for hex, which is what a caller
+        /// that passes `0x0D0A` means and what one that wants to type
+        /// `0x10` into a prompt does not.
+        #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+        literal: bool,
     },
     /// Send RS-232 serial break signal.
     SendBreak {
@@ -721,6 +786,7 @@ impl RequestPayload {
             | Self::ReconfigurePort { name, .. }
             | Self::ClosePort { name } => Some(name),
             Self::ReadLines { port, .. }
+            | Self::ReadBytes { port, .. }
             | Self::GetStatus { port }
             | Self::GetOpenLine { port }
             | Self::WriteData { port, .. }
@@ -784,6 +850,8 @@ pub enum ResponsePayload {
     PortClosed { name: String },
     /// Lines retrieved from port buffer.
     Lines(LinesPage),
+    /// A page of the raw log.
+    Bytes(BytesPage),
     /// The text received since the last delimiter, if any.
     OpenLine(Option<crate::reader::OpenLine>),
     /// Connection state and buffer statistics.

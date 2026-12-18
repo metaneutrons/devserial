@@ -178,6 +178,18 @@ pub fn line_object(line: &StoredLine) -> serde_json::Value {
     })
 }
 
+/// A chunk of the raw log as the JSON object every transport hands out.
+#[must_use]
+pub fn chunk_object(chunk: &crate::protocol::RawChunk) -> serde_json::Value {
+    serde_json::json!({
+        "id": chunk.id,
+        "timestamp": format_timestamp(chunk.timestamp_ns),
+        "timestamp_ns": chunk.timestamp_ns.to_string(),
+        "bytes": chunk.data.len(),
+        "data": crate::hex::encode(&chunk.data),
+    })
+}
+
 /// Write the header row a format requires, if any.
 ///
 /// # Errors

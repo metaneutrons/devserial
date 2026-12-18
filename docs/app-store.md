@@ -33,8 +33,7 @@ refuses a Sparkle framework for this variant.
 | `com.apple.security.device.usb` | USB devices the ESP tools work with |
 | `com.apple.security.network.client` | SSH to other daemons, mDNS browsing |
 | `com.apple.security.network.server` | HTTP interface, SSH server, mDNS announcement |
-| `com.apple.security.files.user-selected.read-write` | firmware, exports and flash backups the user picks |
-| `com.apple.security.files.bookmarks.app-scope` | keeping access to a picked folder across launches |
+| `com.apple.security.files.user-selected.read-write` | the open, folder and save panels behind the Browse… buttons (firmware images, exports, transfer files) |
 
 `device.usb` alone does not allow opening a serial port: a sandboxed `open` of
 `/dev/cu.*` fails with `EPERM` until `device.serial` is present. I measured this
@@ -42,6 +41,32 @@ with a sandboxed test program on macOS 27.
 
 The entitlements file must not contain XML comments; `codesign` rejects them
 ("AMFIUnserializeXML: syntax error").
+
+I dropped `com.apple.security.files.bookmarks.app-scope`. Nothing stores a
+security-scoped bookmark, so no access survives a launch, and the entitlement
+had no code behind it.
+
+## Picking files
+
+The window has no typed-path fallback that works in the sandbox, so every path
+field has a Browse… button (`platform::choose_path`, `devserial_choose_path` in
+`resources/macos.m`) that shows an `NSOpenPanel` or `NSSavePanel`. The access a
+panel grants belongs to the process that showed it, for the life of that
+process. The flash dialog and the export dialog read and write in the window's
+own process, so they use the picked path as it is. A path that was typed and
+lies outside the container fails with a permission error, and the dialog then
+says to use Browse….
+
+I do not rely on the daemon inheriting that access. It is a child process, and
+a file it has to read or write cannot be reached through a picked path. For
+that case `src/staging.rs` copies an input into `<data dir>/staging/in/<unique>/`
+and hands out an output directory under `staging/out/`, which both processes
+share because it lies in the container. An output is moved to the picked
+destination after the operation succeeded, and a leftover older than a day is
+swept before the next transfer. The transfer dialog uses this: a file to send
+is copied in first, and received files are moved into the folder that was
+picked. A daemon on another machine gets the path as it was typed, since
+neither the sandbox nor the container means anything there.
 
 ## Inside the sandbox
 
@@ -94,6 +119,21 @@ daemon, mDNS queries) and `network.server` allows listening (HTTP interface,
 SSH server, mDNS announcement). The application firewall may still ask the
 user once whether to accept incoming connections.
 
+The automated check of App Review does not see the listening code and
+rejected 0.2.23 for `network.server`. The entitlement is needed, so the answer
+was a reply and the same text under App Review Information: the daemon's SSH
+server is how the iPhone and iPad app, which has no serial ports of its own,
+and other machines reach the Mac's ports; the HTTP interface (the REST button
+in the status bar) listens on `127.0.0.1:9600` by default for scripts and
+agents; and the daemon announces itself as `_devserial._tcp` over Bonjour.
+
+## Private API
+
+The same review found `_CGSSetWindowBackgroundBlurRadius`. winit 0.30.13
+calls it for every window, so devserial builds against a patched copy in
+`vendor/winit` (see `vendor/README.md`). The store job fails when `nm -u`
+lists a private `CGS` or `SLS` function in the binary.
+
 ## Signing and upload
 
 The job then signs the bundle for the store and uploads it. Everything it needs
@@ -104,7 +144,7 @@ lives in the GitHub environment `app-store`:
 | `MAS_CERT_P12_BASE64`, `MAS_CERT_PASSWORD` | secret | P12 with exactly one Apple Distribution and one 3rd Party Mac Developer Installer identity, both current; the release stops if a name occurs twice |
 | `MAS_PROVISIONING_PROFILE_BASE64` | secret | Mac App Store profile for `cc.metaneutrons.devserial` |
 | `APPLE_API_KEY_CONTENT` | secret | App Store Connect API key |
-| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_TEAM_ID`, `ASC_APP_ID` | variable | key id, issuer, team, app record |
+| `APPLE_API_KEY`, `APPLE_API_ISSUER`, `APPLE_TEAM_ID` | variable | key id, issuer, team |
 
 1. The profile is embedded as `Contents/embedded.provisionprofile` after a check
    that it grants exactly this team and bundle identifier.
