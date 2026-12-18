@@ -1873,8 +1873,8 @@ impl DevSerialServer {
                 return;
             };
             let mut last_id = 0;
+            let mut polled = false;
             loop {
-                tokio::time::sleep(std::time::Duration::from_millis(50)).await;
                 let window_open = monitors
                     .lock()
                     .unwrap_or_else(std::sync::PoisonError::into_inner)
@@ -1885,8 +1885,32 @@ impl DevSerialServer {
                 }
                 // The MCP engine may be an IPC proxy. Read the latest retained
                 // id through the shared engine instead of the local port manager.
+                //
+                // A long poll after the last id seen: the daemon answers when a
+                // line arrives or after a second. Asking every 50 ms was twenty
+                // requests a second per window for nothing. And never a start:
+                // a daemon that was stopped stays stopped, and the window shows
+                // that it is gone.
+                // First wait for something after the last line seen (or a
+                // second), then read the newest id. The second read keeps the
+                // window right when ids start over, after a clear.
+                // Not keyed on the id: an empty buffer has id 0 throughout, and
+                // reading without waiting there would spin.
+                if polled {
+                    let _ = engine
+                        .execute_if_running(RequestPayload::ReadLines {
+                            port: port.clone(),
+                            window: ReadWindow {
+                                after_id: Some(last_id),
+                                limit: Some(1),
+                                wait_ms: Some(1_000),
+                                ..ReadWindow::default()
+                            },
+                        })
+                        .await;
+                }
                 let Ok(ResponsePayload::Lines(page)) = engine
-                    .execute(RequestPayload::ReadLines {
+                    .execute_if_running(RequestPayload::ReadLines {
                         port: port.clone(),
                         window: ReadWindow {
                             tail: Some(1),
@@ -1902,6 +1926,7 @@ impl DevSerialServer {
                     tokio::time::sleep(std::time::Duration::from_millis(500)).await;
                     continue;
                 };
+                polled = true;
                 let current = page.next_after_id;
                 if current != last_id {
                     last_id = current;

@@ -345,7 +345,7 @@ impl RestServer {
         let task = match tls {
             Some(tls) => tokio::spawn(tls::serve(listener, tls.acceptor, router, shutdown_signal)),
             None => tokio::spawn(async move {
-                let served = axum::serve(listener, router)
+                let served = axum::serve(Limited::new(listener), router)
                     .with_graceful_shutdown(shutdown_signal)
                     .await;
                 if let Err(e) = served {
@@ -2843,6 +2843,113 @@ fn problem(status: axum::http::StatusCode, kind: &str, detail: &str) -> axum::re
     response
 }
 
+/// Plain HTTP connections served at once.
+///
+/// Only loopback serves plain HTTP, so only programs on this machine can
+/// open connections here. One that opened thousands still took a task and a
+/// file descriptor each, and the daemon then could not open a serial port.
+const MAX_PLAIN_CONNECTIONS: usize = 64;
+
+/// A listener that accepts a connection only while a place is free.
+///
+/// A connection over the limit waits in the kernel's backlog until one ends,
+/// rather than being refused: on loopback the cause is a busy local client,
+/// which should be slowed, not failed.
+struct Limited {
+    inner: tokio::net::TcpListener,
+    places: Arc<tokio::sync::Semaphore>,
+}
+
+impl Limited {
+    fn new(inner: tokio::net::TcpListener) -> Self {
+        Self::with_places(inner, MAX_PLAIN_CONNECTIONS)
+    }
+
+    fn with_places(inner: tokio::net::TcpListener, places: usize) -> Self {
+        Self {
+            inner,
+            places: Arc::new(tokio::sync::Semaphore::new(places)),
+        }
+    }
+}
+
+impl axum::serve::Listener for Limited {
+    type Io = Held;
+    type Addr = std::net::SocketAddr;
+
+    async fn accept(&mut self) -> (Self::Io, Self::Addr) {
+        // The semaphore is never closed, so acquiring cannot fail.
+        let place = Arc::clone(&self.places)
+            .acquire_owned()
+            .await
+            .expect("the connection limit is never closed");
+        let (stream, peer) = axum::serve::Listener::accept(&mut self.inner).await;
+        (
+            Held {
+                stream,
+                _place: place,
+            },
+            peer,
+        )
+    }
+
+    fn local_addr(&self) -> std::io::Result<Self::Addr> {
+        self.inner.local_addr()
+    }
+}
+
+/// A connection with its place; dropping it frees the place.
+struct Held {
+    stream: tokio::net::TcpStream,
+    _place: tokio::sync::OwnedSemaphorePermit,
+}
+
+impl tokio::io::AsyncRead for Held {
+    fn poll_read(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &mut tokio::io::ReadBuf<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_read(cx, buf)
+    }
+}
+
+impl tokio::io::AsyncWrite for Held {
+    fn poll_write(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        buf: &[u8],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write(cx, buf)
+    }
+
+    fn poll_flush(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_flush(cx)
+    }
+
+    fn poll_shutdown(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+    ) -> std::task::Poll<std::io::Result<()>> {
+        std::pin::Pin::new(&mut self.stream).poll_shutdown(cx)
+    }
+
+    fn poll_write_vectored(
+        mut self: std::pin::Pin<&mut Self>,
+        cx: &mut std::task::Context<'_>,
+        bufs: &[std::io::IoSlice<'_>],
+    ) -> std::task::Poll<std::io::Result<usize>> {
+        std::pin::Pin::new(&mut self.stream).poll_write_vectored(cx, bufs)
+    }
+
+    fn is_write_vectored(&self) -> bool {
+        self.stream.is_write_vectored()
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4814,6 +4921,23 @@ mod tests {
             "two seconds after the client hung up the daemon still holds {} engines, was {before}",
             engine.shared_handles()
         );
+    }
+
+    /// A connection over the limit waits until one ends.
+    #[tokio::test]
+    async fn plain_connections_wait_for_a_free_place() {
+        use axum::serve::Listener as _;
+        let inner = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr = inner.local_addr().unwrap();
+        let mut limited = Limited::with_places(inner, 1);
+        let _a = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let _b = tokio::net::TcpStream::connect(addr).await.unwrap();
+        let (first, _) = limited.accept().await;
+        let waiting = tokio::time::timeout(std::time::Duration::from_millis(200), limited.accept());
+        assert!(waiting.await.is_err(), "a second connection got in");
+        drop(first);
+        let second = tokio::time::timeout(std::time::Duration::from_secs(2), limited.accept());
+        assert!(second.await.is_ok(), "the freed place was not given on");
     }
 
     /// The raw log comes as hex, with what a caller needs to go on.

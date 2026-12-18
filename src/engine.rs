@@ -317,6 +317,32 @@ impl CommandEngine {
         &self.config.global.archive_dir
     }
 
+    /// Execute a request, but never start a daemon for it.
+    ///
+    /// For background work that follows a daemon rather than needing one: a
+    /// poll that started the daemon each time it found it gone brought back
+    /// a daemon the user had just stopped, every few milliseconds.
+    ///
+    /// # Errors
+    /// Returns the operation's error, or the IPC error when no daemon runs.
+    pub async fn execute_if_running(
+        &self,
+        payload: RequestPayload,
+    ) -> Result<ResponsePayload, EngineError> {
+        match &self.remote {
+            Some(client) => {
+                let timeout = remote_timeout(&payload);
+                client
+                    .clone()
+                    .with_timeout(timeout)
+                    .send(payload)
+                    .await
+                    .map_err(Into::into)
+            }
+            None => self.execute(payload).await,
+        }
+    }
+
     /// Execute a request payload and return a response payload.
     ///
     /// # Errors
@@ -563,7 +589,18 @@ impl CommandEngine {
     }
 
     async fn close_port(&self, name: &str) -> Result<ResponsePayload, EngineError> {
-        self.port_manager.close(name).await?;
+        match self.port_manager.close(name).await {
+            Ok(()) => {}
+            // A port recorded from an earlier run whose device has not come
+            // back is not open, but it is waited for. Closing it removes the
+            // record, which ends the wait.
+            Err(PortManagerError::NotOpen(_))
+                if self
+                    .state_db
+                    .lock()
+                    .is_ok_and(|db| db.has_port(name).unwrap_or(false)) => {}
+            Err(e) => return Err(e.into()),
+        }
         if let Ok(db) = self.state_db.lock()
             && let Err(e) = db.port_closed(name)
         {
@@ -1639,6 +1676,7 @@ impl CommandEngine {
             }
             crate::esp::Located::Here | crate::esp::Located::Missing => (port.to_string(), None),
         };
+        let recorded = config.clone();
         match self.reopen_port(&target, config).await {
             Err(reason) => {
                 let note = format!(
@@ -1647,12 +1685,24 @@ impl CommandEngine {
                 with_note(result, &note)
             }
             Ok(()) => match moved {
-                Some(path) => with_note(
-                    result,
-                    &format!(
-                        "{port} is gone; the device now appears as {path}, and devserial opened it there."
-                    ),
-                ),
+                Some(path) => {
+                    // The record follows the device. It kept the old path, so
+                    // the next start waited for a device that is gone, and
+                    // the port it now is was not reopened.
+                    if let Ok(db) = self.state_db.lock()
+                        && let Err(e) = db
+                            .port_closed(port)
+                            .and_then(|()| db.port_opened(&path, &recorded))
+                    {
+                        tracing::warn!(port = %path, error = %e, "could not persist the new path");
+                    }
+                    with_note(
+                        result,
+                        &format!(
+                            "{port} is gone; the device now appears as {path}, and devserial opened it there."
+                        ),
+                    )
+                }
                 None => result,
             },
         }

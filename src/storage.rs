@@ -122,6 +122,52 @@ const SCHEMA: &str = "CREATE TABLE IF NOT EXISTS lines (
         data BLOB NOT NULL
     );";
 
+/// Running totals of the `lines` table, kept by triggers.
+///
+/// The byte total was a `SUM` over every payload, a scan of the whole buffer,
+/// and it ran on every status request while the port's storage lock was held,
+/// so the reader's next insert waited for it. On a buffer of millions of lines
+/// that is seconds. The triggers live in the file, so they also count what an
+/// older devserial or another process writes. The first open of an existing
+/// file counts once, in the same transaction that creates the triggers, so no
+/// insert falls between the count and the first trigger.
+const TOTALS_TABLE: &str = "CREATE TABLE IF NOT EXISTS line_totals (
+        id INTEGER PRIMARY KEY CHECK (id = 1),
+        lines INTEGER NOT NULL,
+        bytes INTEGER NOT NULL
+    );";
+
+const TOTALS_TRIGGERS: &str = "
+    CREATE TRIGGER IF NOT EXISTS line_totals_insert AFTER INSERT ON lines BEGIN
+        UPDATE line_totals SET lines = lines + 1,
+            bytes = bytes + LENGTH(CAST(NEW.payload AS BLOB)) WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS line_totals_delete AFTER DELETE ON lines BEGIN
+        UPDATE line_totals SET lines = lines - 1,
+            bytes = bytes - LENGTH(CAST(OLD.payload AS BLOB)) WHERE id = 1;
+    END;
+    CREATE TRIGGER IF NOT EXISTS line_totals_update AFTER UPDATE OF payload ON lines BEGIN
+        UPDATE line_totals SET bytes = bytes - LENGTH(CAST(OLD.payload AS BLOB))
+            + LENGTH(CAST(NEW.payload AS BLOB)) WHERE id = 1;
+    END;";
+
+/// Create the totals and their triggers, counting once if they are new.
+fn ensure_totals(conn: &mut Connection) -> Result<(), StorageError> {
+    let tx = conn.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+    tx.execute_batch(TOTALS_TABLE)?;
+    let present: i64 = tx.query_row("SELECT COUNT(*) FROM line_totals", [], |r| r.get(0))?;
+    if present == 0 {
+        tx.execute(
+            "INSERT INTO line_totals (id, lines, bytes)
+                SELECT 1, COUNT(*), COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) FROM lines",
+            [],
+        )?;
+    }
+    tx.execute_batch(TOTALS_TRIGGERS)?;
+    tx.commit()?;
+    Ok(())
+}
+
 /// SQLite-backed storage for a single port's serial data.
 ///
 /// Maintains separate connections for writing and reading to maximize concurrency
@@ -143,7 +189,7 @@ impl SqliteStorage {
         }
 
         let existed = path.exists();
-        let write_conn = Connection::open(path)?;
+        let mut write_conn = Connection::open(path)?;
         // The write-ahead and shared-memory files copy the mode of the main
         // file, so restricting it once covers all three.
         if !existed {
@@ -152,6 +198,7 @@ impl SqliteStorage {
         write_conn.execute_batch(WRITE_PRAGMAS)?;
         write_conn.execute_batch(PRAGMAS)?;
         write_conn.execute_batch(SCHEMA)?;
+        ensure_totals(&mut write_conn)?;
 
         let read_conn = Connection::open(path)?;
         read_conn.execute_batch(PRAGMAS)?;
@@ -176,7 +223,7 @@ impl SqliteStorage {
         let mem_id = NEXT_MEM_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let uri = format!("file:devserial_mem_{mem_id}?mode=memory&cache=shared");
 
-        let write_conn = Connection::open_with_flags(
+        let mut write_conn = Connection::open_with_flags(
             &uri,
             OpenFlags::SQLITE_OPEN_READ_WRITE
                 | OpenFlags::SQLITE_OPEN_CREATE
@@ -184,6 +231,7 @@ impl SqliteStorage {
         )?;
         write_conn.execute_batch(PRAGMAS)?;
         write_conn.execute_batch(SCHEMA)?;
+        ensure_totals(&mut write_conn)?;
 
         let read_conn = Connection::open_with_flags(
             &uri,
@@ -563,16 +611,15 @@ impl SqliteStorage {
                 .read_conn
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
-            let total_lines =
-                count_as_u64(
-                    conn.query_row("SELECT COUNT(*) FROM lines", [], |r| r.get::<_, i64>(0))?,
-                )?;
-            let total_bytes = count_as_u64(conn.query_row(
-                // Bytes, not characters: `LENGTH` of text stops at a NUL.
-                "SELECT COALESCE(SUM(LENGTH(CAST(payload AS BLOB))), 0) FROM lines",
+            // Bytes, not characters: `LENGTH` of text stops at a NUL, so the
+            // triggers count the payload cast to a blob.
+            let (lines, bytes) = conn.query_row(
+                "SELECT lines, bytes FROM line_totals WHERE id = 1",
                 [],
-                |r| r.get::<_, i64>(0),
-            )?)?;
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?)),
+            )?;
+            let total_lines = count_as_u64(lines)?;
+            let total_bytes = count_as_u64(bytes)?;
             let last_timestamp_ns: Option<i64> =
                 conn.query_row("SELECT MAX(timestamp_ns) FROM lines", [], |r| r.get(0))?;
             drop(conn);
@@ -1552,6 +1599,42 @@ mod tests {
             !contains(&on_disk(&path)),
             "the deleted text is still in the file or the log"
         );
+    }
+
+    #[test]
+    fn the_totals_follow_every_change_and_an_old_file_is_counted_once() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = dir.path().join("p.db");
+        let totals = |s: &SqliteStorage| {
+            let stats = s.get_stats().unwrap();
+            (stats.total_lines, stats.total_bytes)
+        };
+        {
+            let s = SqliteStorage::open(&path).unwrap();
+            s.insert_lines(&[(1, "abc"), (2, "a\0b"), (3, "ä")])
+                .unwrap();
+            assert_eq!(totals(&s), (3, 8));
+            s.trim_lines(2).unwrap();
+            assert_eq!(totals(&s), (2, 5));
+            // A file written before the totals existed: drop them and the
+            // triggers, add a line nobody counts.
+            s.write_conn
+                .lock()
+                .unwrap()
+                .execute_batch(
+                    "DROP TRIGGER line_totals_insert; DROP TRIGGER line_totals_delete;
+                     DROP TRIGGER line_totals_update; DROP TABLE line_totals;
+                     INSERT INTO lines (timestamp_ns, payload) VALUES (4, 'xyz');",
+                )
+                .unwrap();
+        }
+        let s = SqliteStorage::open(&path).unwrap();
+        assert_eq!(totals(&s), (3, 8), "counted on open");
+        drop(s);
+        let s = SqliteStorage::open(&path).unwrap();
+        assert_eq!(totals(&s), (3, 8), "and not counted twice");
+        s.clear(None).unwrap();
+        assert_eq!(totals(&s), (0, 0));
     }
 
     #[test]

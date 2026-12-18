@@ -105,6 +105,19 @@ impl StateDb {
         Ok(())
     }
 
+    /// Whether `name` is recorded as open.
+    ///
+    /// # Errors
+    /// Returns error on database failure.
+    pub fn has_port(&self, name: &str) -> Result<bool, StateError> {
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM ports WHERE name = ?1",
+            params![name],
+            |row| row.get(0),
+        )?;
+        Ok(count > 0)
+    }
+
     /// Get all ports that were active (for restore on startup).
     ///
     /// # Errors
