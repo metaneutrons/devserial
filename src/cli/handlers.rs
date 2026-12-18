@@ -1560,8 +1560,8 @@ fn daemon_path(session: &Session, path: String) -> Result<String, CliError> {
     if session.client.remote().is_some() {
         return Ok(path);
     }
-    Ok(std::path::absolute(&path)
-        .map_err(|error| CliError::msg(format!("invalid path '{path}': {error}")))?
+    Ok(crate::paths::absolute_keeping_parents(&path)
+        .ok_or_else(|| CliError::msg(format!("invalid path '{path}'")))?
         .to_string_lossy()
         .into_owned())
 }

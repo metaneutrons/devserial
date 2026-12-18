@@ -66,7 +66,8 @@ impl DevSerialServer {
         if self.engine.on_another_machine() {
             return path;
         }
-        std::path::absolute(&path).map_or(path, |p| p.to_string_lossy().into_owned())
+        crate::paths::absolute_keeping_parents(&path)
+            .map_or(path, |p| p.to_string_lossy().into_owned())
     }
 
     /// Create a server over an existing engine.

@@ -358,6 +358,23 @@ pub fn create_data_dir(dir: &Path) -> std::io::Result<()> {
     Ok(())
 }
 
+/// A path made absolute against the working directory, every component kept.
+///
+/// `std::path::absolute` resolves `..` on Windows, so `../evil.txt` lost its
+/// parent step there and got past the daemon's refusal of it, which it keeps
+/// on Unix. A plain join keeps the step on every platform. `None` when the
+/// working directory is unknown or the result is still relative, as a
+/// drive-relative `C:name` is on Windows.
+#[must_use]
+pub fn absolute_keeping_parents(path: impl AsRef<Path>) -> Option<PathBuf> {
+    let path = path.as_ref();
+    if path.is_absolute() {
+        return Some(path.to_path_buf());
+    }
+    let joined = std::env::current_dir().ok()?.join(path);
+    joined.is_absolute().then_some(joined)
+}
+
 /// Restrict a file to its owner where the platform supports it.
 ///
 /// For database files and archives, which hold whatever the device sent.
@@ -381,6 +398,21 @@ pub fn restrict_to_owner(path: &Path) -> std::io::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_relative_path_keeps_its_parent_steps() {
+        let made = absolute_keeping_parents("../evil.txt").expect("absolute");
+        assert!(made.is_absolute());
+        assert!(
+            made.components()
+                .any(|c| c == std::path::Component::ParentDir),
+            "{}",
+            made.display()
+        );
+        let here = std::env::current_dir().unwrap();
+        assert_eq!(absolute_keeping_parents("a.txt"), Some(here.join("a.txt")));
+        assert_eq!(absolute_keeping_parents(&here), Some(here));
+    }
 
     #[test]
     fn sanitize_covers_all_platform_separators() {

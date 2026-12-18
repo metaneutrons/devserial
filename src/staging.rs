@@ -69,6 +69,8 @@ fn create_unique_dir(root: &Path, kind: &str) -> io::Result<PathBuf> {
     let parent = root.join(kind);
     crate::paths::create_private_dir(&parent)?;
     let dir = parent.join(unique_name());
+    // Only Unix sets a mode on it.
+    #[cfg_attr(not(unix), allow(unused_mut))]
     let mut builder = std::fs::DirBuilder::new();
     #[cfg(unix)]
     {
