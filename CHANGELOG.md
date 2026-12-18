@@ -4,6 +4,13 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.25](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.24...devserial-v0.2.25) (2026-12-18)
+
+
+### Bug Fixes
+
+* **release:** bump the iOS lock file together with the version ([#230](https://github.com/metaneutrons/devserial/issues/230)) ([2424f2e](https://github.com/metaneutrons/devserial/commit/2424f2e8b09c1f95dabe23e1b7d7c1aad9732c86))
+
 ## [0.2.24](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.23...devserial-v0.2.24) (2026-12-18)
 
 

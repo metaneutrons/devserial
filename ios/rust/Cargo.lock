@@ -1126,7 +1126,7 @@ dependencies = [
 
 [[package]]
 name = "devserial"
-version = "0.2.24"
+version = "0.2.25"
 dependencies = [
  "agent-skill-installer",
  "apple-native-keyring-store",

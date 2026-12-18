@@ -11,7 +11,7 @@ settings:
   base:
     DEVELOPMENT_TEAM: 898G35U5LW
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.2.24" # x-release-please-version
+    MARKETING_VERSION: "0.2.25" # x-release-please-version
     CURRENT_PROJECT_VERSION: "1"
 targets:
   devserial:
