@@ -618,8 +618,10 @@ what it has already received before it ends, and a command that finds it gone
 starts a new one and sends again.
 
 The stop is the same as `devserial daemon --stop`: the ports stay recorded, and
-the next start reopens them and continues the same capture databases. What a
-device sends while no daemon runs is lost. A board that stays silent for longer
+the next start reopens them and continues the same capture databases. A port
+whose device is not attached at that start is tried again every two seconds
+until it appears; `devserial close` on it ends the wait and drops the record.
+What a device sends while no daemon runs is lost. A board that stays silent for longer
 than the idle period and then wakes up therefore talks into a closed port until
 something starts the daemon again. If that matters, raise the period or set it
 to `0`, which means never. The idle stop always concerns the one daemon with

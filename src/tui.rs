@@ -261,6 +261,8 @@ struct AppState {
     reconfigure: Option<crate::standalone::ReconfigureFn>,
     /// Sends and receives files over a modem protocol.
     transfer: Option<crate::standalone::TransferFn>,
+    /// The transfer running on a worker thread, if any.
+    transfer_running: Option<RunningTransfer>,
     /// Shows and changes the HTTP interface.
     #[cfg(feature = "rest")]
     rest: Option<crate::standalone::RestControlFn>,
@@ -949,6 +951,7 @@ impl AppState {
             write: None,
             reconfigure: None,
             transfer: None,
+            transfer_running: None,
             #[cfg(feature = "rest")]
             rest: None,
             #[cfg(feature = "rest")]
@@ -1223,6 +1226,7 @@ fn run_app(
         // A running flash reports between key presses, not because of them.
         #[cfg(feature = "esp")]
         poll_flash(&mut state);
+        poll_transfer(&mut state);
 
         if let Some(error) = state.terminal.as_ref().and_then(|link| link.take_error()) {
             state.set_status(error);
@@ -1831,6 +1835,73 @@ fn start_flash(state: &mut AppState, runtime: &tokio::runtime::Handle) {
     state.set_status("Flashing...");
 }
 
+/// A file transfer the daemon is running for this window.
+struct RunningTransfer {
+    send: bool,
+    label: &'static str,
+    result: std::sync::mpsc::Receiver<Result<String, String>>,
+}
+
+/// Run a transfer on a worker thread.
+///
+/// A ZMODEM transfer takes minutes. Run in the event loop it froze the
+/// screen: the "Sending..." status never showed and Ctrl+C did nothing until
+/// it ended. The daemon runs the protocol either way, so leaving the window
+/// while it runs does not stop it.
+fn start_transfer(state: &mut AppState, send: bool, path: String) {
+    let proto = state.transfer_proto;
+    let label = proto.label();
+    if state.transfer_running.is_some() {
+        state.set_status("A transfer is still running");
+        return;
+    }
+    let Some(transfer) = state.transfer.clone() else {
+        state.set_status(format!(
+            "{label} {} failed: no hardware connection",
+            if send { "send" } else { "receive" }
+        ));
+        return;
+    };
+    let (tx, result) = std::sync::mpsc::channel();
+    let spawned = std::thread::Builder::new()
+        .name("devserial-transfer".into())
+        .spawn(move || {
+            let _ = tx.send(transfer(send, &path, proto));
+        });
+    match spawned {
+        Ok(_) => {
+            state.transfer_running = Some(RunningTransfer {
+                send,
+                label,
+                result,
+            });
+        }
+        Err(e) => state.set_status(format!("could not start the transfer: {e}")),
+    }
+}
+
+/// Report a transfer that has ended.
+fn poll_transfer(state: &mut AppState) {
+    let Some(running) = state.transfer_running.as_ref() else {
+        return;
+    };
+    let outcome = match running.result.try_recv() {
+        Ok(outcome) => outcome,
+        Err(std::sync::mpsc::TryRecvError::Empty) => return,
+        Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+            Err("the transfer ended without a result".to_string())
+        }
+    };
+    let (send, label) = (running.send, running.label);
+    state.transfer_running = None;
+    state.set_status(match (send, outcome) {
+        (true, Ok(summary)) => format!("Sent {summary} via {label}"),
+        (false, Ok(summary)) => format!("Received {summary}"),
+        (true, Err(e)) => format!("{label} send failed: {e}"),
+        (false, Err(e)) => format!("{label} receive failed: {e}"),
+    });
+}
+
 /// Move finished lines into the log and finish the run when it ends.
 #[cfg(feature = "esp")]
 fn poll_flash(state: &mut AppState) {
@@ -2003,22 +2074,13 @@ fn handle_enter(
         InputMode::SendFile if !state.input.is_empty() => {
             let path = std::mem::take(&mut state.input);
             state.input_mode = InputMode::Normal;
-            let proto = state.transfer_proto;
-            let label = proto.label();
+            let label = state.transfer_proto.label();
             state.set_status(format!("Sending '{path}' via {label}..."));
-
             // The daemon reads the file and runs the protocol. Reading it here
             // and pushing the bytes needed a port handle to run the protocol
             // on, and a modem protocol needs to read the answers as well as
             // write, which a one-way writer cannot do.
-            let outcome = state.transfer.as_ref().map_or_else(
-                || Err("no hardware connection".to_string()),
-                |transfer| transfer(true, &path, proto),
-            );
-            match outcome {
-                Ok(summary) => state.set_status(format!("Sent {summary} via {label}")),
-                Err(e) => state.set_status(format!("{label} send failed: {e}")),
-            }
+            start_transfer(state, true, path);
         }
         #[cfg(feature = "rest")]
         InputMode::Rest => start_rest(state),
@@ -2029,18 +2091,9 @@ fn handle_enter(
                 std::mem::take(&mut state.input)
             };
             state.input_mode = InputMode::Normal;
-            let proto = state.transfer_proto;
-            let label = proto.label();
+            let label = state.transfer_proto.label();
             state.set_status(format!("Receiving into '{dir}' via {label}..."));
-
-            let outcome = state.transfer.as_ref().map_or_else(
-                || Err("no hardware connection".to_string()),
-                |transfer| transfer(false, &dir, proto),
-            );
-            match outcome {
-                Ok(summary) => state.set_status(format!("Received {summary}")),
-                Err(e) => state.set_status(format!("{label} receive failed: {e}")),
-            }
+            start_transfer(state, false, dir);
         }
         _ => {}
     }
@@ -3586,6 +3639,34 @@ mod tests {
         ControlLine::Dtr.record(&mut state, true);
         handle_macros_key(&mut state, KeyCode::Char('1'));
         assert_eq!(state.dtr_state, SignalLine::High);
+    }
+
+    /// A transfer runs beside the screen, and one at a time.
+    #[test]
+    fn a_transfer_does_not_hold_the_screen() {
+        let mut state = AppState::new("/dev/x", &PortConfig::default());
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        state.transfer = Some(Arc::new(move |_, path: &str, _| {
+            let _ = gate.lock().unwrap().recv();
+            Ok(format!("'{path}'"))
+        }));
+
+        start_transfer(&mut state, true, "a.bin".to_string());
+        // Returned while the transfer waits: the screen can draw.
+        assert!(state.transfer_running.is_some());
+        start_transfer(&mut state, true, "b.bin".to_string());
+        let (status, _) = state.status_msg.clone().expect("a status");
+        assert_eq!(status, "A transfer is still running");
+
+        release.send(()).unwrap();
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while state.transfer_running.is_some() && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+            poll_transfer(&mut state);
+        }
+        let (status, _) = state.status_msg.clone().expect("a status");
+        assert!(status.starts_with("Sent 'a.bin' via"), "{status}");
     }
 
     /// A port taken back is opened as the system sets its lines.

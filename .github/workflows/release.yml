@@ -2114,8 +2114,20 @@ jobs:
               failed=1; return
             fi
             echo "uploading ${files[0]}"
-            xcrun altool --upload-app -f "${files[0]}" -t "$platform" \
-              --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER" || failed=1
+            local log rc=0
+            log=$(xcrun altool --upload-app -f "${files[0]}" -t "$platform" \
+              --apiKey "$API_KEY_ID" --apiIssuer "$API_ISSUER" 2>&1) || rc=$?
+            printf '%s\n' "$log"
+            if [[ $rc -eq 0 ]]; then return; fi
+            # A rerun after one platform failed uploads the other one again,
+            # and App Store Connect refuses a build number it already has.
+            # That build is the same package, so the rerun goes on instead of
+            # failing on what the first run already did.
+            if grep -qE 'ITMS-90189|ITMS-4238|Redundant Binary Upload' <<<"$log"; then
+              echo "::notice::the $platform build was already uploaded; skipping it"
+              return
+            fi
+            failed=1
           }
           if [[ "$MACOS_RESULT" == success ]]; then upload macos store/macos/*.pkg
           else echo "::warning::the Mac package was not built ($MACOS_RESULT)"; fi

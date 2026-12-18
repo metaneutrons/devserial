@@ -2785,6 +2785,8 @@ pub struct PortMonitorState {
     clear_capture: Option<ClearCaptureQuestion>,
     /// The question before the lines on one side of a line are deleted.
     delete_lines: Option<DeleteLinesQuestion>,
+    /// A clear or delete the daemon is carrying out, off the frame thread.
+    capture_job: Option<CaptureJob>,
     /// What quitting does to the daemon, as configured when the window opened.
     pub on_quit: crate::config::OnQuit,
     /// Where a setting saved from this window is written.
@@ -2963,6 +2965,7 @@ impl PortMonitorState {
             daemon: None,
             capture: None,
             clear_capture: None,
+            capture_job: None,
             delete_lines: None,
             on_quit: crate::config::OnQuit::Ask,
             config_file: None,
@@ -3440,16 +3443,19 @@ impl PortMonitorState {
     /// Push one line into the display buffer, keeping it within its cap.
     fn push_display_line(&mut self, line: DisplayLine) {
         self.lines.push_back(line);
-        while self.lines.len() > MAX_DISPLAY_LINES {
-            self.lines.pop_front();
-            self.filtered_indices.retain_mut(|index| {
-                if *index == 0 {
-                    false
-                } else {
-                    *index -= 1;
-                    true
-                }
-            });
+        let excess = self.lines.len().saturating_sub(MAX_DISPLAY_LINES);
+        if excess == 0 {
+            return;
+        }
+        self.lines.drain(..excess);
+        // One pass for all dropped lines. The indices ascend, so the dropped
+        // ones are a prefix.
+        let gone = self
+            .filtered_indices
+            .partition_point(|&index| index < excess);
+        self.filtered_indices.drain(..gone);
+        for index in &mut self.filtered_indices {
+            *index -= excess;
         }
     }
 
@@ -3477,7 +3483,7 @@ impl PortMonitorState {
                     });
                 }
                 if !new_lines.is_empty() {
-                    self.rebuild_filter();
+                    self.filter_new_lines(new_lines.len());
                 }
             }
         }
@@ -3592,6 +3598,7 @@ impl PortMonitorState {
         // when the dialog is closed, and its answer belongs to the next time
         // it is opened.
         self.poll_transfer(&ctx);
+        self.poll_capture_job(&ctx);
         if self.show_transfer_dialog {
             self.render_transfer_dialog(ui.ctx());
         }
@@ -6186,11 +6193,13 @@ impl PortMonitorState {
         let row_height = ui.text_style_height(&text_style) + 2.0;
         let color_enabled = color::ui_enabled();
 
-        let indices: Vec<usize> = if self.filter_active {
-            self.filtered_indices.clone()
-        } else {
-            (0..self.lines.len()).collect()
-        };
+        // Borrowed out for the frame and put back below, rather than copied:
+        // with a full buffer that was 100,000 indices per window per frame.
+        // Unfiltered, a row is its line, and no list is built at all.
+        let filtered = self
+            .filter_active
+            .then(|| std::mem::take(&mut self.filtered_indices));
+        let shown = filtered.as_ref().map_or(self.lines.len(), Vec::len);
         // Text received since the last delimiter, such as a prompt, on a row
         // of its own after the last line until it ends and is stored.
         // The same matcher as for the stored lines, so a row does not appear
@@ -6199,7 +6208,7 @@ impl PortMonitorState {
         let open_line = self.open_line().filter(|open| {
             !self.filter_active || self.filter.is_empty() || matcher.matches(&open.payload)
         });
-        let total_rows = indices.len() + usize::from(open_line.is_some());
+        let total_rows = shown + usize::from(open_line.is_some());
 
         // Rows have one height so that only the visible ones are laid out, so
         // a long line is not wrapped. Where the screen is narrow it can be
@@ -6222,8 +6231,12 @@ impl PortMonitorState {
 
         let response = scroll.show_rows(ui, row_height, total_rows, |ui, row_range| {
             for row_idx in row_range {
-                let line = match indices.get(row_idx) {
-                    Some(&line_idx) => self.lines.get(line_idx),
+                let line_idx = filtered.as_ref().map_or_else(
+                    || (row_idx < shown).then_some(row_idx),
+                    |indices| indices.get(row_idx).copied(),
+                );
+                let line = match line_idx {
+                    Some(line_idx) => self.lines.get(line_idx),
                     None => open_line.as_ref(),
                 };
                 let Some(line) = line else {
@@ -6341,6 +6354,9 @@ impl PortMonitorState {
                 });
             }
         });
+        if let Some(indices) = filtered {
+            self.filtered_indices = indices;
+        }
 
         if clear_requested {
             self.lines.clear();
@@ -7272,21 +7288,34 @@ impl PortMonitorState {
     /// Delete the lines, take them off the screen, and say what happened. A
     /// failure is reported and the display is left alone.
     fn confirm_delete_lines(&mut self) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest, LineSide};
+        use crate::standalone::CaptureRequest;
         let Some(question) = self.delete_lines.take() else {
             return;
         };
-        let Some(control) = self.capture.clone() else {
-            return;
-        };
-        match control(CaptureRequest::Delete {
-            side: question.side,
-            through: question.through,
-            archive: question.archive,
-            dry_run: false,
-        }) {
+        let (side, through) = (question.side, question.through);
+        self.start_capture_job(
+            CaptureRequest::Delete {
+                side,
+                through,
+                archive: question.archive,
+                dry_run: false,
+            },
+            CaptureJobKind::Delete { side, through },
+            "Deleting the lines...",
+        );
+    }
+
+    /// Take the deleted lines off the screen, and say what happened. A
+    /// failure is reported and the display is left alone.
+    fn finish_delete_lines(
+        &mut self,
+        side: crate::standalone::LineSide,
+        through: Option<i64>,
+        answer: Result<crate::standalone::CaptureAnswer, String>,
+    ) {
+        use crate::standalone::{CaptureAnswer, LineSide};
+        match answer {
             Ok(CaptureAnswer::Deleted { lines, archive, .. }) => {
-                let (side, through) = (question.side, question.through);
                 self.lines.retain(|line| {
                     line.id.is_none_or(|id| match side {
                         LineSide::Above(line_id) => id >= line_id,
@@ -7395,6 +7424,67 @@ impl PortMonitorState {
     }
 
     /// Close the question without deleting anything.
+    /// Hand a clear or delete to a worker thread.
+    ///
+    /// With a copy kept, the daemon first writes the whole capture to a file,
+    /// which takes seconds on a large one, longer over SSH. Waited for on the
+    /// frame thread, every window of the app froze for that time.
+    fn start_capture_job(
+        &mut self,
+        request: crate::standalone::CaptureRequest,
+        kind: CaptureJobKind,
+        busy: &str,
+    ) {
+        let Some(control) = self.capture.clone() else {
+            return;
+        };
+        if self.capture_job.is_some() {
+            self.settings_status =
+                Some(("The daemon is still busy with the last one".into(), true));
+            return;
+        }
+        let (tx, answer) = std::sync::mpsc::channel();
+        let spawned = std::thread::Builder::new()
+            .name("devserial-capture".into())
+            .spawn(move || {
+                let _ = tx.send(control(request));
+            });
+        match spawned {
+            Ok(_) => {
+                self.capture_job = Some(CaptureJob { kind, answer });
+                self.settings_status = Some((busy.to_string(), false));
+            }
+            Err(e) => {
+                self.settings_status = Some((format!("Could not ask the daemon: {e}"), true));
+            }
+        }
+    }
+
+    /// Apply a clear or delete that has ended; called every frame.
+    fn poll_capture_job(&mut self, ctx: &egui::Context) {
+        let Some(job) = self.capture_job.as_ref() else {
+            return;
+        };
+        let answer = match job.answer.try_recv() {
+            Ok(answer) => answer,
+            Err(std::sync::mpsc::TryRecvError::Empty) => {
+                ctx.request_repaint_after(std::time::Duration::from_millis(100));
+                return;
+            }
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Err("the request ended without an answer".to_string())
+            }
+        };
+        let kind = job.kind;
+        self.capture_job = None;
+        match kind {
+            CaptureJobKind::Clear => self.finish_clear_capture(answer),
+            CaptureJobKind::Delete { side, through } => {
+                self.finish_delete_lines(side, through, answer);
+            }
+        }
+    }
+
     fn cancel_clear_capture(&mut self) {
         self.clear_capture = None;
     }
@@ -7402,16 +7492,24 @@ impl PortMonitorState {
     /// Empty the capture, and show what happened. The question is closed
     /// either way; a failure is reported in the status line.
     fn confirm_clear_capture(&mut self) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest};
+        use crate::standalone::CaptureRequest;
         let Some(question) = self.clear_capture.take() else {
             return;
         };
-        let Some(control) = self.capture.clone() else {
-            return;
-        };
-        match control(CaptureRequest::Clear {
-            archive: question.archive,
-        }) {
+        self.start_capture_job(
+            CaptureRequest::Clear {
+                archive: question.archive,
+            },
+            CaptureJobKind::Clear,
+            "Clearing the capture...",
+        );
+    }
+
+    /// Empty the display after the capture was cleared, and say what
+    /// happened; a failure leaves the display alone.
+    fn finish_clear_capture(&mut self, answer: Result<crate::standalone::CaptureAnswer, String>) {
+        use crate::standalone::CaptureAnswer;
+        match answer {
             Ok(CaptureAnswer::Cleared { lines, archive }) => {
                 self.lines.clear();
                 self.filtered_indices.clear();
@@ -7740,6 +7838,27 @@ impl PortMonitorState {
         }
     }
 
+    /// Add the last `count` lines to the filter result, if they match.
+    ///
+    /// New lines are only appended, so the lines already judged keep their
+    /// verdict; judging all of them again in every frame that brought one
+    /// line cost a lowercase copy of up to 100,000 lines.
+    fn filter_new_lines(&mut self, count: usize) {
+        if !self.filter_active || self.filter.is_empty() {
+            return;
+        }
+        let matcher = LineFilter::new(&self.filter);
+        let start = self.lines.len().saturating_sub(count);
+        self.filtered_indices.extend(
+            self.lines
+                .iter()
+                .enumerate()
+                .skip(start)
+                .filter(|(_, line)| matcher.matches(&line.payload))
+                .map(|(idx, _)| idx),
+        );
+    }
+
     fn rebuild_filter(&mut self) {
         if !self.filter_active || self.filter.is_empty() {
             self.filtered_indices.clear();
@@ -7755,6 +7874,36 @@ impl PortMonitorState {
             .map(|(idx, _)| idx)
             .collect();
     }
+}
+
+#[cfg(test)]
+impl PortMonitorState {
+    /// Wait for a clear or delete to end and apply it, as frames would.
+    fn wait_for_capture_job(&mut self) {
+        let ctx = egui::Context::default();
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while self.capture_job.is_some() && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.poll_capture_job(&ctx);
+        }
+        assert!(self.capture_job.is_none(), "the capture job did not end");
+    }
+}
+
+/// A clear or delete running on a worker thread.
+struct CaptureJob {
+    kind: CaptureJobKind,
+    answer: std::sync::mpsc::Receiver<Result<crate::standalone::CaptureAnswer, String>>,
+}
+
+/// What to do with the screen once a [`CaptureJob`] has an answer.
+#[derive(Clone, Copy)]
+enum CaptureJobKind {
+    Clear,
+    Delete {
+        side: crate::standalone::LineSide,
+        through: Option<i64>,
+    },
 }
 
 /// The filter text as a matcher: `/pattern/` is a regular expression, anything
@@ -8189,6 +8338,60 @@ mod marker_tests {
                 "━━━ PORT DISCONNECTED: /dev/ttyTEST ━━━"
             ],
         );
+    }
+
+    /// New lines are judged as they come; dropped lines leave the result.
+    #[test]
+    fn the_filter_follows_new_and_dropped_lines() {
+        let mut state = monitor();
+        state.filter = "keep".to_string();
+        state.filter_active = true;
+        state.rebuild_filter();
+
+        state
+            .storage
+            .insert_lines(&[(1, "keep a"), (2, "drop"), (3, "KEEP b")])
+            .expect("insert");
+        state.update_lines();
+        let matched = |state: &PortMonitorState| -> Vec<String> {
+            state
+                .filtered_indices
+                .iter()
+                .map(|&i| state.lines[i].payload.clone())
+                .collect()
+        };
+        assert_eq!(matched(&state), ["keep a", "KEEP b"]);
+
+        // Fill past the cap: the first lines go, and the indices follow.
+        let filler: Vec<(i64, String)> = (0..MAX_DISPLAY_LINES)
+            .map(|i| (10 + i64::try_from(i).unwrap(), format!("keep {i}")))
+            .collect();
+        let rows: Vec<(i64, &str)> = filler.iter().map(|(t, p)| (*t, p.as_str())).collect();
+        for chunk in rows.chunks(10_000) {
+            state.storage.insert_lines(chunk).expect("insert");
+        }
+        while state.lines.back().map(|l| l.payload.as_str())
+            != Some(&format!("keep {}", MAX_DISPLAY_LINES - 1))
+        {
+            state.update_lines();
+        }
+        assert_eq!(state.lines.len(), MAX_DISPLAY_LINES);
+        let fresh = {
+            let mut fresh = monitor_like(&state);
+            fresh.rebuild_filter();
+            fresh.filtered_indices
+        };
+        assert_eq!(state.filtered_indices, fresh);
+        assert_eq!(matched(&state).first().map(String::as_str), Some("keep 0"));
+    }
+
+    /// The same lines and filter, with the result built from scratch.
+    fn monitor_like(state: &PortMonitorState) -> PortMonitorState {
+        let mut other = monitor();
+        other.lines = state.lines.clone();
+        other.filter.clone_from(&state.filter);
+        other.filter_active = true;
+        other
     }
 }
 
@@ -8742,6 +8945,7 @@ mod clear_capture_tests {
             monitor.open_clear_capture();
             monitor.clear_capture.as_mut().unwrap().archive = archive;
             monitor.confirm_clear_capture();
+            monitor.wait_for_capture_job();
             assert_eq!(
                 *asked.lock().unwrap(),
                 vec![CaptureRequest::Summary, CaptureRequest::Clear { archive }]
@@ -8765,6 +8969,7 @@ mod clear_capture_tests {
         let (mut monitor, _) = window(42, true);
         monitor.open_clear_capture();
         monitor.confirm_clear_capture();
+        monitor.wait_for_capture_job();
         let status = monitor.settings_status.clone().expect("a status");
         assert!(status.1 && status.0.contains("failed"), "{status:?}");
         assert_eq!(
@@ -8967,6 +9172,7 @@ mod delete_lines_tests {
             id: Some(7),
         });
         monitor.confirm_delete_lines();
+        monitor.wait_for_capture_job();
         assert_eq!(ids(&monitor), vec![Some(1), Some(2), Some(7)]);
     }
 
@@ -8985,6 +9191,7 @@ mod delete_lines_tests {
             monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
             monitor.delete_lines.as_mut().unwrap().archive = archive;
             monitor.confirm_delete_lines();
+            monitor.wait_for_capture_job();
             assert_eq!(
                 asked.lock().unwrap().last().copied(),
                 Some(CaptureRequest::Delete {
@@ -9010,6 +9217,7 @@ mod delete_lines_tests {
         let (mut monitor, _) = window(true);
         monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
         monitor.confirm_delete_lines();
+        monitor.wait_for_capture_job();
         let status = monitor.settings_status.clone().expect("a status");
         assert!(status.1 && status.0.contains("failed"), "{status:?}");
         assert_eq!(
