@@ -1732,6 +1732,7 @@ mod tests {
         );
 
         window.toggle_connection();
+        window.wait_for_jobs();
 
         assert_eq!(
             window.settings_status, None,

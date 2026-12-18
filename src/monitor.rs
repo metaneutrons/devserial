@@ -1224,6 +1224,7 @@ pub fn run_monitor_gui(target: crate::standalone::DaemonTarget) -> Result<(), St
         touch_scale_saved: stored_zoom().unwrap_or(1.0),
         pinch: PinchTracker::default(),
         quit_question: None,
+        quit_pending: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
         skill_offer: if has_local_ports() {
@@ -1287,6 +1288,7 @@ fn run_monitor_inner(
         touch_scale_saved: stored_zoom().unwrap_or(1.0),
         pinch: PinchTracker::default(),
         quit_question: None,
+        quit_pending: None,
         quit_resolved: false,
         // An iPad or iPhone has no AI tools that read skill files.
         skill_offer: if has_local_ports() {
@@ -2787,6 +2789,8 @@ pub struct PortMonitorState {
     delete_lines: Option<DeleteLinesQuestion>,
     /// A clear or delete the daemon is carrying out, off the frame thread.
     capture_job: Option<CaptureJob>,
+    /// Daemon calls of this window that are on their way.
+    jobs: WindowJobs,
     /// What quitting does to the daemon, as configured when the window opened.
     pub on_quit: crate::config::OnQuit,
     /// Where a setting saved from this window is written.
@@ -2966,6 +2970,7 @@ impl PortMonitorState {
             capture: None,
             clear_capture: None,
             capture_job: None,
+            jobs: WindowJobs::default(),
             delete_lines: None,
             on_quit: crate::config::OnQuit::Ask,
             config_file: None,
@@ -3391,9 +3396,19 @@ impl PortMonitorState {
             return;
         };
 
+        if self.jobs.toggle.is_some() {
+            return;
+        }
         let config = self.current_config();
         let connect = !self.connected;
-        if let Err(e) = toggle(connect, &config) {
+        // Opening or closing goes through the daemon, a round trip that is
+        // noticeable over SSH; the window keeps drawing meanwhile.
+        self.jobs.toggle = Some((connect, Background::spawn(move || toggle(connect, &config))));
+    }
+
+    /// Show what a connect or disconnect came to, once it has an answer.
+    fn finish_toggle(&mut self, connect: bool, outcome: Result<(), String>) {
+        if let Err(e) = outcome {
             let action = if connect { "Reconnect" } else { "Disconnect" };
             self.settings_status = Some((format!("{action} failed: {e}"), true));
             return;
@@ -3598,7 +3613,7 @@ impl PortMonitorState {
         // when the dialog is closed, and its answer belongs to the next time
         // it is opened.
         self.poll_transfer(&ctx);
-        self.poll_capture_job(&ctx);
+        self.poll_jobs(&ctx);
         if self.show_transfer_dialog {
             self.render_transfer_dialog(ui.ctx());
         }
@@ -3716,6 +3731,8 @@ struct MultiMonitorApp {
     pinch: PinchTracker,
     /// The question on quit while it is shown (#114).
     quit_question: Option<QuitQuestion>,
+    /// A daemon call made on quit, until it has an answer.
+    quit_pending: Option<QuitPending>,
     /// Whether quitting has been decided, so the window may close.
     quit_resolved: bool,
     /// The agent skill offered at start, until it is answered (#124).
@@ -3812,6 +3829,9 @@ impl MultiMonitorApp {
     /// Leave it, stop it, or ask, as the setting says. Asking keeps the window
     /// open until the question is answered.
     fn begin_quit(&mut self, window: usize) {
+        if self.quit_pending.is_some() {
+            return;
+        }
         let mon = &self.monitors[window];
         let Some(daemon) = mon.daemon.clone() else {
             self.resolve_quit(window);
@@ -3825,23 +3845,58 @@ impl MultiMonitorApp {
             .unwrap_or(mon.on_quit);
         match on_quit {
             crate::config::OnQuit::Keep => self.resolve_quit(window),
-            crate::config::OnQuit::Stop => {
-                if let Err(e) = daemon(crate::standalone::DaemonRequest::Stop) {
+            crate::config::OnQuit::Stop => self.quit_with(window, QuitStep::Stop, daemon),
+            crate::config::OnQuit::Ask => self.quit_with(window, QuitStep::Ask, daemon),
+        }
+    }
+
+    /// Send the daemon call a quit needs; the answer arrives in a later frame.
+    ///
+    /// The window keeps drawing meanwhile and shows what it waits for. Over
+    /// SSH the round trip is long enough that a frozen window looked hung.
+    fn quit_with(
+        &mut self,
+        window: usize,
+        step: QuitStep,
+        daemon: crate::standalone::DaemonControlFn,
+    ) {
+        let request = match step {
+            QuitStep::Stop => crate::standalone::DaemonRequest::Stop,
+            QuitStep::Ask => crate::standalone::DaemonRequest::Status,
+        };
+        self.quit_pending = Some(QuitPending {
+            window,
+            step,
+            answer: Background::spawn(move || daemon(request)),
+        });
+    }
+
+    /// Carry on with a quit once its daemon call has an answer.
+    fn poll_quit(&mut self, ctx: &egui::Context) {
+        let Some(pending) = &self.quit_pending else {
+            return;
+        };
+        let Some(answer) = pending.answer.poll() else {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+            return;
+        };
+        let QuitPending { window, step, .. } = self.quit_pending.take().expect("checked above");
+        match (step, answer.unwrap_or_else(Err)) {
+            (QuitStep::Ask, Ok(view)) => {
+                self.quit_question = Some(QuitQuestion {
+                    window,
+                    view,
+                    remember: false,
+                });
+            }
+            // Nothing answering: nothing to stop.
+            (QuitStep::Ask, Err(_)) => self.resolve_quit(window),
+            (QuitStep::Stop, outcome) => {
+                if let Err(e) = outcome {
                     tracing::warn!(error = %e, "could not stop the daemon on quit");
                 }
                 self.resolve_quit(window);
             }
-            crate::config::OnQuit::Ask => match daemon(crate::standalone::DaemonRequest::Status) {
-                Ok(view) => {
-                    self.quit_question = Some(QuitQuestion {
-                        window,
-                        view,
-                        remember: false,
-                    });
-                }
-                // Nothing answering: nothing to stop.
-                Err(_) => self.resolve_quit(window),
-            },
         }
     }
 
@@ -3851,7 +3906,7 @@ impl MultiMonitorApp {
     /// window does. Returns whether the application may close right away; when
     /// it asks, the answer closes it later.
     fn quit_from_menu(&mut self) -> bool {
-        if self.quit_question.is_some() {
+        if self.quit_question.is_some() || self.quit_pending.is_some() {
             return false;
         }
         let asking = self
@@ -3888,6 +3943,24 @@ impl MultiMonitorApp {
 
     /// The question on quit, over the window that asked.
     fn render_quit_question(&mut self, ctx: &egui::Context) {
+        self.poll_quit(ctx);
+        if let Some(pending) = &self.quit_pending {
+            let text = match pending.step {
+                QuitStep::Stop => "Stopping the daemon...",
+                QuitStep::Ask => "Asking the daemon...",
+            };
+            egui::Window::new("Quit devserial")
+                .resizable(false)
+                .collapsible(false)
+                .anchor(egui::Align2::CENTER_CENTER, egui::vec2(0.0, 0.0))
+                .show(ctx, |ui| {
+                    ui.horizontal(|ui| {
+                        ui.spinner();
+                        ui.label(text);
+                    });
+                });
+            return;
+        }
         let Some(question) = self.quit_question.as_mut() else {
             return;
         };
@@ -3952,13 +4025,10 @@ impl MultiMonitorApp {
                 tracing::warn!(error = %e, "could not save the answer");
             }
         }
-        if stop
-            && let Some(daemon) = mon.daemon.clone()
-            && let Err(e) = daemon(crate::standalone::DaemonRequest::Stop)
-        {
-            tracing::warn!(error = %e, "could not stop the daemon on quit");
+        match mon.daemon.clone() {
+            Some(daemon) if stop => self.quit_with(window, QuitStep::Stop, daemon),
+            _ => self.resolve_quit(window),
         }
-        self.resolve_quit(window);
     }
 
     /// Act on one command from another invocation.
@@ -4654,7 +4724,7 @@ impl MultiMonitorApp {
                 // The last window: the daemon question comes first (#114).
                 ui.ctx()
                     .send_viewport_cmd(egui::ViewportCommand::CancelClose);
-                if self.quit_question.is_none() {
+                if self.quit_question.is_none() && self.quit_pending.is_none() {
                     self.begin_quit(p_idx);
                 }
             }
@@ -6841,24 +6911,56 @@ impl PortMonitorState {
     fn open_daemon_dialog(&mut self) {
         self.show_daemon_dialog = true;
         self.daemon_status = None;
-        self.refresh_daemon();
-        if let Some(view) = &self.daemon_view {
-            self.daemon_idle =
-                IdleTimeout(std::time::Duration::from_secs(view.lifecycle.idle_seconds))
-                    .to_string();
-        }
+        self.ask_daemon(DaemonJob::Status { fill: true });
     }
 
-    fn refresh_daemon(&mut self) {
+    /// Send a request about the daemon itself; the answer arrives in a later
+    /// frame. One at a time: the dialog shows one state.
+    fn ask_daemon(&mut self, job: DaemonJob) {
         let Some(daemon) = self.daemon.clone() else {
             return;
         };
-        match daemon(crate::standalone::DaemonRequest::Status) {
-            Ok(view) => self.daemon_view = Some(view),
-            Err(e) => {
-                self.daemon_view = None;
-                self.daemon_status = Some((format!("Daemon not reachable: {e}"), true));
+        if self.jobs.daemon.is_some() {
+            return;
+        }
+        let request = match &job {
+            DaemonJob::Status { .. } => crate::standalone::DaemonRequest::Status,
+            DaemonJob::SetIdle { timeout, .. } => {
+                crate::standalone::DaemonRequest::SetIdle(timeout.0.as_secs())
             }
+        };
+        self.daemon_status = Some(("Asking the daemon...".to_string(), false));
+        self.jobs.daemon = Some((job, Background::spawn(move || daemon(request))));
+    }
+
+    /// Show what the daemon answered.
+    fn finish_daemon(&mut self, job: DaemonJob, answer: DaemonReply) {
+        match job {
+            DaemonJob::Status { fill } => match answer {
+                Ok(view) => {
+                    if fill {
+                        self.daemon_idle = IdleTimeout(std::time::Duration::from_secs(
+                            view.lifecycle.idle_seconds,
+                        ))
+                        .to_string();
+                    }
+                    self.daemon_view = Some(view);
+                    self.daemon_status = None;
+                }
+                Err(e) => {
+                    self.daemon_view = None;
+                    self.daemon_status = Some((format!("Daemon not reachable: {e}"), true));
+                }
+            },
+            DaemonJob::SetIdle { timeout, save } => match answer {
+                Ok(view) => {
+                    self.daemon_view = Some(view);
+                    self.save_daemon_idle(timeout, save);
+                }
+                Err(e) => {
+                    self.daemon_status = Some((format!("Could not change it: {e}"), true));
+                }
+            },
         }
     }
 
@@ -6871,18 +6973,11 @@ impl PortMonitorState {
                 return;
             }
         };
-        let Some(daemon) = self.daemon.clone() else {
-            return;
-        };
-        match daemon(crate::standalone::DaemonRequest::SetIdle(
-            timeout.0.as_secs(),
-        )) {
-            Ok(view) => self.daemon_view = Some(view),
-            Err(e) => {
-                self.daemon_status = Some((format!("Could not change it: {e}"), true));
-                return;
-            }
-        }
+        self.ask_daemon(DaemonJob::SetIdle { timeout, save });
+    }
+
+    /// Report the period the daemon took, and save it if asked.
+    fn save_daemon_idle(&mut self, timeout: IdleTimeout, save: bool) {
         if !save {
             self.daemon_status = Some((format!("{timeout} for the running daemon"), false));
             return;
@@ -7020,7 +7115,7 @@ impl PortMonitorState {
 
     /// Ask what the capture holds and open the question before it is emptied.
     fn open_clear_capture(&mut self) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest};
+        use crate::standalone::CaptureRequest;
         let Some(control) = self.capture.clone() else {
             self.settings_status = Some((
                 "No daemon behind this window, so the capture cannot be cleared from here."
@@ -7029,7 +7124,15 @@ impl PortMonitorState {
             ));
             return;
         };
-        let summary = match control(CaptureRequest::Summary) {
+        if self.jobs.summary.is_none() && self.clear_capture.is_none() {
+            self.jobs.summary = Some(Background::spawn(move || control(CaptureRequest::Summary)));
+        }
+    }
+
+    /// Open the question to clear, with the size the daemon reported.
+    fn finish_summary(&mut self, answer: CaptureReply) {
+        use crate::standalone::CaptureAnswer;
+        let summary = match answer {
             Ok(CaptureAnswer::Summary { lines, bytes }) => Ok((lines, bytes)),
             Ok(_) => Err("unexpected answer from the daemon".to_string()),
             Err(e) => Err(e),
@@ -7249,7 +7352,7 @@ impl PortMonitorState {
 
     /// Count what a deletion around a line would take and open the question.
     fn open_delete_lines(&mut self, side: crate::standalone::LineSide, anchor: String) {
-        use crate::standalone::{CaptureAnswer, CaptureRequest, LineSide};
+        use crate::standalone::{CaptureRequest, LineSide};
         let Some(control) = self.capture.clone() else {
             self.settings_status = Some((
                 "No daemon behind this window, so lines cannot be deleted from here.".to_string(),
@@ -7261,12 +7364,35 @@ impl PortMonitorState {
             LineSide::Below(_) if self.last_id != i64::MAX => Some(self.last_id),
             _ => None,
         };
-        let count = match control(CaptureRequest::Delete {
+        if self.jobs.count.is_some() || self.delete_lines.is_some() {
+            return;
+        }
+        let answer = Background::spawn(move || {
+            control(CaptureRequest::Delete {
+                side,
+                through,
+                archive: false,
+                dry_run: true,
+            })
+        });
+        self.jobs.count = Some(PendingCount {
             side,
             through,
-            archive: false,
-            dry_run: true,
-        }) {
+            anchor,
+            answer,
+        });
+    }
+
+    /// Open the question to delete, with the count the daemon reported.
+    fn finish_count(&mut self, pending: PendingCount, answer: CaptureReply) {
+        use crate::standalone::CaptureAnswer;
+        let PendingCount {
+            side,
+            through,
+            anchor,
+            ..
+        } = pending;
+        let count = match answer {
             Ok(CaptureAnswer::Deleted { lines, .. }) => Ok(lines),
             Ok(_) => Err("unexpected answer from the daemon".to_string()),
             Err(e) => Err(e),
@@ -7460,7 +7586,54 @@ impl PortMonitorState {
         }
     }
 
-    /// Apply a clear or delete that has ended; called every frame.
+    /// Apply every daemon call of this window that has an answer; called
+    /// every frame.
+    fn poll_jobs(&mut self, ctx: &egui::Context) {
+        let mut waiting = false;
+        if let Some((connect, job)) = &self.jobs.toggle {
+            match job.poll() {
+                Some(outcome) => {
+                    let connect = *connect;
+                    self.jobs.toggle = None;
+                    self.finish_toggle(connect, outcome.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        if let Some(job) = &self.jobs.summary {
+            match job.poll() {
+                Some(answer) => {
+                    self.jobs.summary = None;
+                    self.finish_summary(answer.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        if let Some(pending) = &self.jobs.count {
+            match pending.answer.poll() {
+                Some(answer) => {
+                    let pending = self.jobs.count.take().expect("checked above");
+                    self.finish_count(pending, answer.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        if let Some((_, job)) = &self.jobs.daemon {
+            match job.poll() {
+                Some(answer) => {
+                    let (job, _) = self.jobs.daemon.take().expect("checked above");
+                    self.finish_daemon(job, answer.unwrap_or_else(Err));
+                }
+                None => waiting = true,
+            }
+        }
+        self.poll_capture_job(ctx);
+        if waiting {
+            ctx.request_repaint_after(std::time::Duration::from_millis(50));
+        }
+    }
+
+    /// Apply a clear or delete that has ended.
     fn poll_capture_job(&mut self, ctx: &egui::Context) {
         let Some(job) = self.capture_job.as_ref() else {
             return;
@@ -7878,16 +8051,125 @@ impl PortMonitorState {
 
 #[cfg(test)]
 impl PortMonitorState {
-    /// Wait for a clear or delete to end and apply it, as frames would.
-    fn wait_for_capture_job(&mut self) {
+    /// Wait for every daemon call of the window and apply it, as frames
+    /// would.
+    pub(crate) fn wait_for_jobs(&mut self) {
+        let ctx = egui::Context::default();
+        let busy = |m: &Self| {
+            m.capture_job.is_some()
+                || m.jobs.toggle.is_some()
+                || m.jobs.summary.is_some()
+                || m.jobs.count.is_some()
+                || m.jobs.daemon.is_some()
+        };
+        let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+        while busy(self) && std::time::Instant::now() < deadline {
+            std::thread::sleep(std::time::Duration::from_millis(2));
+            self.poll_jobs(&ctx);
+        }
+        assert!(!busy(self), "a daemon call did not end");
+    }
+}
+
+#[cfg(test)]
+impl MultiMonitorApp {
+    /// Wait for the daemon call of a quit and carry on with it.
+    fn wait_for_quit(&mut self) {
         let ctx = egui::Context::default();
         let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-        while self.capture_job.is_some() && std::time::Instant::now() < deadline {
+        while self.quit_pending.is_some() && std::time::Instant::now() < deadline {
             std::thread::sleep(std::time::Duration::from_millis(2));
-            self.poll_capture_job(&ctx);
+            self.poll_quit(&ctx);
         }
-        assert!(self.capture_job.is_none(), "the capture job did not end");
+        assert!(self.quit_pending.is_none(), "the quit call did not end");
     }
+}
+
+/// What the daemon answered about the capture.
+type CaptureReply = Result<crate::standalone::CaptureAnswer, String>;
+
+/// A call made on a worker thread, whose answer the frame loop picks up.
+///
+/// Every request to the daemon is a round trip over a socket, and over SSH a
+/// noticeable one. Made on the frame thread, it froze every window of the
+/// app until the answer came.
+struct Background<T> {
+    answer: std::sync::mpsc::Receiver<T>,
+}
+
+impl<T: Send + 'static> Background<T> {
+    fn spawn(call: impl FnOnce() -> T + Send + 'static) -> Self {
+        let (tx, answer) = std::sync::mpsc::channel();
+        // If no thread can be started, the sender is dropped with the
+        // closure, and `poll` reports the call as lost.
+        let _ = std::thread::Builder::new()
+            .name("devserial-daemon-call".into())
+            .spawn(move || {
+                let _ = tx.send(call());
+            });
+        Self { answer }
+    }
+
+    /// `None` while the call runs; then its answer, or an error when the
+    /// worker ended without one.
+    fn poll(&self) -> Option<Result<T, String>> {
+        match self.answer.try_recv() {
+            Ok(answer) => Some(Ok(answer)),
+            Err(std::sync::mpsc::TryRecvError::Empty) => None,
+            Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                Some(Err("the request ended without an answer".to_string()))
+            }
+        }
+    }
+}
+
+/// Daemon calls of one window that are on their way.
+#[derive(Default)]
+struct WindowJobs {
+    /// A connect or disconnect, and which of the two it is.
+    toggle: Option<(bool, Background<Result<(), String>>)>,
+    /// The size of the capture, read before the question to clear it opens.
+    summary: Option<Background<CaptureReply>>,
+    /// The count of lines a deletion would take, read before its question.
+    count: Option<PendingCount>,
+    /// A question to the daemon about itself, or a change of its period.
+    daemon: Option<(DaemonJob, Background<DaemonReply>)>,
+}
+
+/// A daemon call made on quit.
+struct QuitPending {
+    window: usize,
+    step: QuitStep,
+    answer: Background<DaemonReply>,
+}
+
+/// What a quit asked the daemon for.
+#[derive(Clone, Copy)]
+enum QuitStep {
+    /// Stop it, as configured or as answered.
+    Stop,
+    /// Its state, for the question whether to stop it.
+    Ask,
+}
+
+/// What the daemon answered about itself.
+type DaemonReply = Result<crate::standalone::DaemonView, String>;
+
+/// What a [`WindowJobs::daemon`] call was for.
+#[derive(Clone, Copy)]
+enum DaemonJob {
+    /// Its state, for the dialog; `fill` also puts its period in the field.
+    Status { fill: bool },
+    /// A new idle period, and whether to save it once the daemon took it.
+    SetIdle { timeout: IdleTimeout, save: bool },
+}
+
+/// A count of lines to delete on its way, with what its question needs.
+struct PendingCount {
+    side: crate::standalone::LineSide,
+    through: Option<i64>,
+    anchor: String,
+    answer: Background<CaptureReply>,
 }
 
 /// A clear or delete running on a worker thread.
@@ -8300,6 +8582,7 @@ mod marker_tests {
         let mut state = monitor();
 
         state.toggle_connection();
+        state.wait_for_jobs();
         // Two frames, so a second read cannot bring it back either.
         state.update_lines();
         state.update_lines();
@@ -8329,6 +8612,7 @@ mod marker_tests {
             .insert_lines(&[(1, "captured before the click")])
             .expect("insert");
         state.toggle_connection();
+        state.wait_for_jobs();
         state.update_lines();
 
         assert_eq!(
@@ -8338,6 +8622,32 @@ mod marker_tests {
                 "━━━ PORT DISCONNECTED: /dev/ttyTEST ━━━"
             ],
         );
+    }
+
+    /// A slow daemon does not hold the frame: the switch returns at once,
+    /// a second click waits for the first, and the answer lands later.
+    #[test]
+    fn a_slow_switch_does_not_hold_the_window() {
+        let mut state = monitor();
+        let (release, gate) = std::sync::mpsc::channel::<()>();
+        let gate = std::sync::Mutex::new(gate);
+        let calls = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let counted = Arc::clone(&calls);
+        state.toggle_connect = Some(Arc::new(move |_: bool, _: &PortConfig| {
+            counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+            let _ = gate.lock().unwrap().recv();
+            Ok(())
+        }));
+        let was = state.connected;
+
+        state.toggle_connection();
+        state.toggle_connection();
+        assert_eq!(state.connected, was, "applied before the daemon answered");
+
+        release.send(()).unwrap();
+        state.wait_for_jobs();
+        assert_eq!(state.connected, !was);
+        assert_eq!(calls.load(std::sync::atomic::Ordering::SeqCst), 1);
     }
 
     /// New lines are judged as they come; dropped lines leave the result.
@@ -8560,6 +8870,7 @@ mod quit_tests {
             touch_scale_saved: 1.0,
             pinch: PinchTracker::default(),
             quit_question: None,
+            quit_pending: None,
             quit_resolved: false,
             skill_offer: None,
             skill_result: None,
@@ -8572,16 +8883,19 @@ mod quit_tests {
     fn closing_the_last_window_follows_the_setting() {
         let (mut keep, asked) = app(OnQuit::Keep);
         keep.begin_quit(0);
+        keep.wait_for_quit();
         assert!(keep.quit_resolved && !keep.monitors[0].is_open);
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
 
         let (mut stop, asked) = app(OnQuit::Stop);
         stop.begin_quit(0);
+        stop.wait_for_quit();
         assert!(stop.quit_resolved);
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Stop]);
 
         let (mut ask, asked) = app(OnQuit::Ask);
         ask.begin_quit(0);
+        ask.wait_for_quit();
         assert!(!ask.quit_resolved, "asking must keep the window open");
         assert!(ask.monitors[0].is_open);
         assert!(ask.quit_question.is_some());
@@ -8597,6 +8911,7 @@ mod quit_tests {
         let (mut app, asked) = app(OnQuit::Ask);
         app.monitors[0].config_file = Some(file);
         app.begin_quit(0);
+        app.wait_for_quit();
         assert!(app.quit_resolved, "the saved 'keep' should have answered");
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
     }
@@ -8611,19 +8926,23 @@ mod quit_tests {
         let (mut once, _) = app(OnQuit::Ask);
         once.monitors[0].config_file = Some(file.clone());
         once.begin_quit(0);
+        once.wait_for_quit();
         once.answer_quit(false);
+        once.wait_for_quit();
         assert!(once.quit_resolved);
         assert!(!file.exists(), "an answer without the tick was saved");
 
         let (mut remembered, asked) = app(OnQuit::Ask);
         remembered.monitors[0].config_file = Some(file.clone());
         remembered.begin_quit(0);
+        remembered.wait_for_quit();
         remembered
             .quit_question
             .as_mut()
             .expect("question")
             .remember = true;
         remembered.answer_quit(false);
+        remembered.wait_for_quit();
         assert!(remembered.quit_resolved);
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Status]);
         assert_eq!(crate::config::saved_on_quit(&file), Some(OnQuit::Keep));
@@ -8631,6 +8950,7 @@ mod quit_tests {
         let (mut next, asked) = app(OnQuit::Ask);
         next.monitors[0].config_file = Some(file);
         next.begin_quit(0);
+        next.wait_for_quit();
         assert!(next.quit_resolved, "the remembered answer did not count");
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
     }
@@ -8647,15 +8967,18 @@ mod quit_tests {
 
         window.daemon_idle = "30".to_string();
         window.apply_daemon_idle(true);
+        window.wait_for_jobs();
         assert_eq!(*asked.lock().unwrap(), Vec::<DaemonRequest>::new());
         assert!(!file.exists(), "a period without a unit was saved");
 
         window.daemon_idle = "30m".to_string();
         window.apply_daemon_idle(false);
+        window.wait_for_jobs();
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::SetIdle(1800)]);
         assert!(!file.exists(), "applying alone must not save");
 
         window.apply_daemon_idle(true);
+        window.wait_for_jobs();
         assert_eq!(
             *asked.lock().unwrap(),
             vec![DaemonRequest::SetIdle(1800), DaemonRequest::SetIdle(1800)]
@@ -8713,6 +9036,8 @@ mod quit_tests {
         app.monitors.push(second);
 
         assert!(!app.quit_from_menu(), "asking must not close yet");
+        assert!(!app.quit_from_menu(), "a second Cmd+Q while asking");
+        app.wait_for_quit();
         assert!(!app.quit_from_menu(), "a second Cmd+Q must not ask again");
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Status]);
         assert!(app.monitors.iter().all(|m| m.is_open));
@@ -8721,11 +9046,15 @@ mod quit_tests {
         assert!(app.monitors.iter().all(|m| !m.is_open));
     }
 
-    /// With the setting decided, Cmd+Q closes at once.
+    /// With the setting decided, Cmd+Q asks nothing and closes once the
+    /// daemon has stopped.
     #[test]
     fn quitting_from_the_menu_without_asking_closes_at_once() {
         let (mut app, asked) = app(OnQuit::Stop);
-        assert!(app.quit_from_menu());
+        app.quit_from_menu();
+        assert!(app.quit_question.is_none());
+        app.wait_for_quit();
+        assert!(app.quit_resolved);
         assert!(!app.monitors[0].is_open);
         assert_eq!(*asked.lock().unwrap(), vec![DaemonRequest::Stop]);
     }
@@ -8923,6 +9252,7 @@ mod clear_capture_tests {
     fn the_question_reads_the_capture_and_proposes_a_copy() {
         let (mut monitor, asked) = window(42, false);
         monitor.open_clear_capture();
+        monitor.wait_for_jobs();
         let question = monitor.clear_capture.as_ref().expect("a question");
         assert!(matches!(question.summary, Ok((42, _))));
         assert!(
@@ -8943,9 +9273,10 @@ mod clear_capture_tests {
         for archive in [true, false] {
             let (mut monitor, asked) = window(42, false);
             monitor.open_clear_capture();
+            monitor.wait_for_jobs();
             monitor.clear_capture.as_mut().unwrap().archive = archive;
             monitor.confirm_clear_capture();
-            monitor.wait_for_capture_job();
+            monitor.wait_for_jobs();
             assert_eq!(
                 *asked.lock().unwrap(),
                 vec![CaptureRequest::Summary, CaptureRequest::Clear { archive }]
@@ -8968,8 +9299,9 @@ mod clear_capture_tests {
     fn a_refusal_is_reported_and_the_display_stays() {
         let (mut monitor, _) = window(42, true);
         monitor.open_clear_capture();
+        monitor.wait_for_jobs();
         monitor.confirm_clear_capture();
-        monitor.wait_for_capture_job();
+        monitor.wait_for_jobs();
         let status = monitor.settings_status.clone().expect("a status");
         assert!(status.1 && status.0.contains("failed"), "{status:?}");
         assert_eq!(
@@ -8985,6 +9317,7 @@ mod clear_capture_tests {
         let (mut monitor, asked) = window(42, false);
         monitor.capture = None;
         monitor.open_clear_capture();
+        monitor.wait_for_jobs();
         assert!(monitor.clear_capture.is_none());
         assert!(monitor.settings_status.as_ref().is_some_and(|s| s.1));
         assert!(asked.lock().unwrap().is_empty());
@@ -9127,6 +9460,7 @@ mod delete_lines_tests {
     fn the_question_counts_first_and_proposes_a_copy() {
         let (mut monitor, asked) = window(false);
         monitor.open_delete_lines(LineSide::Above(4), "12:00:00.000 line 4".to_string());
+        monitor.wait_for_jobs();
         let question = monitor.delete_lines.as_ref().expect("a question");
         assert!(matches!(question.count, Ok(5)), "{:?}", question.count);
         assert!(
@@ -9153,6 +9487,7 @@ mod delete_lines_tests {
     fn below_a_line_ends_at_the_last_line_seen() {
         let (mut monitor, asked) = window(false);
         monitor.open_delete_lines(LineSide::Below(2), "x".to_string());
+        monitor.wait_for_jobs();
         assert_eq!(
             asked.lock().unwrap()[0],
             CaptureRequest::Delete {
@@ -9172,7 +9507,7 @@ mod delete_lines_tests {
             id: Some(7),
         });
         monitor.confirm_delete_lines();
-        monitor.wait_for_capture_job();
+        monitor.wait_for_jobs();
         assert_eq!(ids(&monitor), vec![Some(1), Some(2), Some(7)]);
     }
 
@@ -9189,9 +9524,10 @@ mod delete_lines_tests {
                 id: None,
             });
             monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
+            monitor.wait_for_jobs();
             monitor.delete_lines.as_mut().unwrap().archive = archive;
             monitor.confirm_delete_lines();
-            monitor.wait_for_capture_job();
+            monitor.wait_for_jobs();
             assert_eq!(
                 asked.lock().unwrap().last().copied(),
                 Some(CaptureRequest::Delete {
@@ -9216,8 +9552,9 @@ mod delete_lines_tests {
     fn a_refusal_is_reported_and_the_display_stays() {
         let (mut monitor, _) = window(true);
         monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
+        monitor.wait_for_jobs();
         monitor.confirm_delete_lines();
-        monitor.wait_for_capture_job();
+        monitor.wait_for_jobs();
         let status = monitor.settings_status.clone().expect("a status");
         assert!(status.1 && status.0.contains("failed"), "{status:?}");
         assert_eq!(
@@ -9232,6 +9569,7 @@ mod delete_lines_tests {
         let (mut monitor, asked) = window(false);
         monitor.capture = None;
         monitor.open_delete_lines(LineSide::Above(4), "x".to_string());
+        monitor.wait_for_jobs();
         assert!(monitor.delete_lines.is_none());
         assert!(monitor.settings_status.as_ref().is_some_and(|s| s.1));
         assert!(asked.lock().unwrap().is_empty());
