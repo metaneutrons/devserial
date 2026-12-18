@@ -9,7 +9,9 @@
 // is attached at once. It also tells the Rust side how far the on-screen
 // keyboard covers the window, which winit does not report, and gives the
 // window's view controller the key commands that iPadOS lists while Cmd is
-// held on a hardware keyboard.
+// held on a hardware keyboard. Last, it hands the Return key of the on-screen
+// keyboard, and of a hardware one, to the Rust side, which would otherwise
+// never see it.
 
 #import <UIKit/UIKit.h>
 #import <objc/runtime.h>
@@ -29,6 +31,17 @@ static BOOL take(BOOL *flag) {
     BOOL was = *flag;
     *flag = NO;
     return was;
+}
+
+// Return presses of the on-screen keyboard not yet taken by the Rust side.
+static unsigned int pendingReturns = 0;
+static IMP originalInsertText;
+static char insertTextWrapped;
+
+unsigned int devserial_ios_take_returns(void) {
+    unsigned int count = pendingReturns;
+    pendingReturns = 0;
+    return count;
 }
 
 BOOL devserial_ios_take_focus_filter(void) { return take(&focusFilterRequested); }
@@ -76,6 +89,48 @@ static void installKeyCommands(UIWindow *window) {
                                                     propertyList:nil]];
     }
 }
+// The on-screen keyboard sends Return as the text "\n". winit passes it on
+// as a typed character, and egui drops it as a control character, so a
+// single-line field never sees Enter and Send by Return does nothing. This
+// takes every line break out of the text, passes the rest on to winit and
+// counts the breaks for the Rust side, which turns them into Enter presses
+// (`platform.rs`). winit 0.30 reads no key presses on iOS, so the Return of
+// a hardware keyboard on an iPad arrives the same way and is handled too.
+static void devserialInsertText(id self, SEL _cmd, NSString *text) {
+    NSArray<NSString *> *parts =
+        [text componentsSeparatedByCharactersInSet:[NSCharacterSet newlineCharacterSet]];
+    void (*insert)(id, SEL, NSString *) = (void (*)(id, SEL, NSString *))originalInsertText;
+    for (NSUInteger i = 0; i < parts.count; i++) {
+        if (parts[i].length > 0) {
+            insert(self, _cmd, parts[i]);
+        }
+        if (i + 1 < parts.count) {
+            pendingReturns += 1;
+        }
+    }
+    if (parts.count > 1) {
+        // Nothing reached winit for the break, so ask for a frame in which
+        // the Rust side takes it.
+        [(UIView *)self setNeedsDisplay];
+    }
+}
+
+// Wrap insertText: of winit's view class, once. The class is only known once
+// winit has made its view.
+static void wrapInsertText(UIWindow *window) {
+    UIView *view = window.rootViewController.view;
+    if (view == nil || insertTextWrapped) {
+        return;
+    }
+    SEL selector = @selector(insertText:);
+    Method method = class_getInstanceMethod([view class], selector);
+    if (method == NULL) {
+        return;
+    }
+    insertTextWrapped = 1;
+    originalInsertText = method_setImplementation(method, (IMP)devserialInsertText);
+}
+
 static NSHashTable<UIWindow *> *pendingWindows;
 
 @interface DevserialSceneDelegate : UIResponder <UIWindowSceneDelegate>
@@ -126,6 +181,7 @@ static NSHashTable<UIWindow *> *pendingWindows;
                      queue:[NSOperationQueue mainQueue]
                 usingBlock:^(NSNotification *note) {
                     installKeyCommands((UIWindow *)note.object);
+                    wrapInsertText((UIWindow *)note.object);
                 }];
     for (UIWindow *window in pendingWindows.allObjects) {
         window.windowScene = connectedScene;

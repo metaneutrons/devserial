@@ -27,6 +27,24 @@ pub fn is_demo(port: &str) -> bool {
     port == DEMO_PORT
 }
 
+/// What the interface calls the demo port. Its name, `demo`, reads like one
+/// more device in a list of ports, which hid the demo from the people it is
+/// for.
+pub const DEMO_TITLE: &str = "Demo board";
+
+/// The line above the first login prompt. Any name and password are accepted.
+const LOGIN_HINT: &str = "Any name and password work.";
+
+/// One line on what the demo is, for the places that offer it.
+pub const DEMO_SUMMARY: &str = "A simulated Linux board inside devserial: it boots, \
+     takes any login and answers a small shell. No device and no computer needed.";
+
+/// The name the interface shows for `port`.
+#[must_use]
+pub fn shown_name(port: &str) -> &str {
+    if is_demo(port) { DEMO_TITLE } else { port }
+}
+
 /// The ports a list of serial hardware offers, with the demo port at its end.
 #[must_use]
 pub fn with_demo(mut ports: Vec<String>) -> Vec<String> {
@@ -185,6 +203,10 @@ where
         self.send_line("").await?;
         self.send_line("Demo Linux 1.0 devserial-demo ttyAMA0")
             .await?;
+        self.send_line("").await?;
+        // A real board prints /etc/issue here. This one says what nobody
+        // could guess: there is no account to know.
+        self.send_line(LOGIN_HINT).await?;
         self.send_line("").await?;
         self.send("devserial-demo login: ").await
     }
@@ -531,7 +553,11 @@ mod tests {
         let (board_out, mut out) = tokio::io::duplex(64 * 1024);
         let (mut input, board_in) = tokio::io::duplex(1024);
         spawn(board_out, board_in);
-        until(&mut out, "login: ").await;
+        let boot = until(&mut out, "login: ").await;
+        assert!(
+            boot.contains(LOGIN_HINT),
+            "the boot does not say how to log in: {boot:?}"
+        );
         input.write_all(b"demo\r").await.unwrap();
         until(&mut out, "Password: ").await;
         input.write_all(b"secret\r").await.unwrap();
