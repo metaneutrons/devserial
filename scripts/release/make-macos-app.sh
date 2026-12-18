@@ -127,7 +127,7 @@ else
   variant_keys='	<key>LSApplicationCategoryType</key>
 	<string>public.app-category.developer-tools</string>
 	<key>ITSAppUsesNonExemptEncryption</key>
-	<false/>
+	<true/>
 '
 fi
 
