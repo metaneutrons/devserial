@@ -4,6 +4,37 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.24](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.23...devserial-v0.2.24) (2026-12-18)
+
+
+### Features
+
+* **demo:** say on the board that any login works ([72fb8b0](https://github.com/metaneutrons/devserial/commit/72fb8b0ddad6f5e3769a97c4572aad22fa403380))
+* **gui:** fit the monitor to an iPhone and open it to screen readers ([72fb8b0](https://github.com/metaneutrons/devserial/commit/72fb8b0ddad6f5e3769a97c4572aad22fa403380))
+* **gui:** make the demo board easy to find and open ([72fb8b0](https://github.com/metaneutrons/devserial/commit/72fb8b0ddad6f5e3769a97c4572aad22fa403380))
+* **gui:** native file panels, and a transfer dialog that reaches the daemon ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* read raw bytes over the CLI, HTTP and MCP ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+
+
+### Bug Fixes
+
+* address the findings of the December audit ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* bound connections per address over SSH and in total over HTTPS ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* bound plain HTTP connections on loopback ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* **gui:** ask the daemon off the frame thread everywhere ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* hold file paths of HTTP requests on a network bind to the files directory ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* **ios:** send with the Return key of the keyboard ([72fb8b0](https://github.com/metaneutrons/devserial/commit/72fb8b0ddad6f5e3769a97c4572aad22fa403380))
+* keep finished transfers and flash reads, resolve MCP paths ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* keep long work off the frame threads of the GUI and the TUI ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* keep parent steps when making a path absolute on Windows ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* keep the line and byte totals in triggers instead of scanning the capture ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* keep the MCP change notifier from starting a stopped daemon ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* **macos:** drop the private window server calls App Review rejects ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* **modem:** check block order, offsets and sizes on receive ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* refuse a second exclusive operation on a port instead of taking it away ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* **release:** skip a package App Store Connect already has on a rerun ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+* wait for ports missing at start and follow a device that moved after an ESP operation ([02a689c](https://github.com/metaneutrons/devserial/commit/02a689c3adce82b4470479cacf90fd6af847ac95))
+
 ## [0.2.23](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.22...devserial-v0.2.23) (2026-12-17)
 
 
