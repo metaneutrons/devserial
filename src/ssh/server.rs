@@ -46,6 +46,14 @@ pub const PAIR_USER_PREFIX: &str = "pair-";
 /// Connections served at once. More wait for a free place.
 const MAX_CONNECTIONS: usize = 16;
 
+/// Connections one address may have open before they have logged in.
+///
+/// The limit above is shared, so one address that opened sixteen connections
+/// and sat on them until the login deadline locked everyone else out, again
+/// and again. Logged-in connections do not count: a monitor and a few
+/// commands from one machine are the normal case.
+const MAX_PENDING_PER_PEER: usize = 4;
+
 /// Channels one connection may have open at once.
 const MAX_CHANNELS: usize = 32;
 
@@ -102,6 +110,7 @@ pub async fn serve(
     let host: Arc<str> = keys::fingerprint(host_key.public_key()).into();
     let config = Arc::new(config(host_key));
     let places = Arc::new(Semaphore::new(MAX_CONNECTIONS));
+    let pending = Pending::default();
     tokio::pin!(shutdown);
     loop {
         let permit = tokio::select! {
@@ -125,13 +134,17 @@ pub async fn serve(
                 }
             },
         };
+        let Some(slot) = pending.take(peer.ip()) else {
+            tracing::info!(%peer, "refused a connection: too many from this address are logging in");
+            continue;
+        };
         let _ = stream.set_nodelay(true);
         let config = Arc::clone(&config);
         let shared = Arc::clone(&shared);
         let host = Arc::clone(&host);
         tokio::spawn(async move {
             let _permit = permit;
-            connection(config, stream, peer, shared, host).await;
+            connection(config, stream, peer, shared, host, slot).await;
         });
     }
 }
@@ -143,11 +156,13 @@ async fn connection(
     peer: SocketAddr,
     shared: Arc<Shared>,
     host: Arc<str>,
+    slot: PendingSlot,
 ) {
     let logged_in = Arc::new(AtomicBool::new(false));
     let handler = Connection {
         shared,
         host,
+        pending: Some(slot),
         pairing: CodePairing::Idle,
         peer,
         logged_in: Arc::clone(&logged_in),
@@ -192,9 +207,59 @@ async fn connection(
     }
 }
 
+/// How many connections from each address have not logged in yet.
+#[derive(Clone, Default)]
+struct Pending(Arc<std::sync::Mutex<HashMap<std::net::IpAddr, usize>>>);
+
+impl Pending {
+    /// A place for one more connection from `ip`, unless it has its share.
+    fn take(&self, ip: std::net::IpAddr) -> Option<PendingSlot> {
+        let mut counts = self
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let count = counts.entry(ip).or_insert(0);
+        if *count >= MAX_PENDING_PER_PEER {
+            return None;
+        }
+        *count += 1;
+        drop(counts);
+        Some(PendingSlot {
+            pending: self.clone(),
+            ip,
+        })
+    }
+}
+
+/// One connection that has not logged in. Dropping it frees the place:
+/// at the login, or when the connection ends.
+struct PendingSlot {
+    pending: Pending,
+    ip: std::net::IpAddr,
+}
+
+impl Drop for PendingSlot {
+    fn drop(&mut self) {
+        let mut counts = self
+            .pending
+            .0
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if let Some(count) = counts.get_mut(&self.ip) {
+            *count -= 1;
+            if *count == 0 {
+                counts.remove(&self.ip);
+            }
+        }
+    }
+}
+
 /// The server's side of one connection.
 struct Connection {
     shared: Arc<Shared>,
+    /// Its place among the connections of its address that have not logged
+    /// in; given up at the login.
+    pending: Option<PendingSlot>,
     /// This server's host key fingerprint, one of the identities of a
     /// pairing by code.
     host: Arc<str>,
@@ -274,6 +339,7 @@ impl Connection {
             }
             (CodePairing::Paired, Some(_)) => {
                 self.logged_in.store(true, Ordering::Release);
+                self.pending = None;
                 Auth::Accept
             }
             (CodePairing::Proving(daemon), None) => {
@@ -410,6 +476,7 @@ impl russh::server::Handler for Connection {
     ) -> Result<Auth, Self::Error> {
         if self.admit(user, key.public_key) {
             self.logged_in.store(true, Ordering::Release);
+            self.pending = None;
             tracing::debug!(peer = %self.peer, key = %keys::fingerprint(key.public_key), "logged in");
             Ok(Auth::Accept)
         } else {
@@ -730,6 +797,22 @@ async fn daemon_gone(client: IpcClient) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn one_address_cannot_take_every_place_before_logging_in() {
+        let pending = Pending::default();
+        let attacker: std::net::IpAddr = "192.0.2.7".parse().unwrap();
+        let other: std::net::IpAddr = "192.0.2.8".parse().unwrap();
+        let held: Vec<_> = (0..MAX_PENDING_PER_PEER)
+            .map(|_| pending.take(attacker).expect("within the share"))
+            .collect();
+        assert!(pending.take(attacker).is_none(), "the share is used up");
+        // Another address is not affected.
+        let _other = pending.take(other).expect("another address");
+        // A login or a closed connection gives the place back.
+        drop(held);
+        assert!(pending.take(attacker).is_some());
+    }
 
     #[test]
     fn only_the_bridge_runs() {
