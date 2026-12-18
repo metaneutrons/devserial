@@ -49,6 +49,31 @@ jobs:
       # Cargo.lock together, verified against the 0.1.3 and 0.1.4 release
       # commits, so no separate lockfile synchronisation step is needed here.
 
+      # The iOS library depends on devserial by path, so ios/rust/Cargo.lock
+      # records devserial's version too, and release-please does not write it
+      # (a toml extra-file with a jsonpath filter did nothing for 0.2.25). A
+      # stale entry stopped the 0.2.24 pipeline at `cargo about --locked`, so
+      # the entry is bumped here on the release branch, with the app token so
+      # the CI runs on the new commit.
+      - name: Bump devserial in the iOS lock file
+        if: steps.release.outputs.pr != ''
+        env:
+          BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+          TOKEN: ${{ steps.app-token.outputs.token }}
+        run: |
+          set -euo pipefail
+          git clone --quiet --depth 1 --branch "$BRANCH" \
+            "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" release-branch
+          cd release-branch
+          cargo update -p devserial --manifest-path ios/rust/Cargo.toml
+          if git diff --quiet; then
+            echo "iOS lock file already in step"; exit 0
+          fi
+          git config user.name "metaneutrons-release-please[bot]"
+          git config user.email "300178445+metaneutrons-release-please[bot]@users.noreply.github.com"
+          git commit --quiet -am "chore: sync the iOS lock file with the release version"
+          git push --quiet origin "HEAD:$BRANCH"
+
   start-pipeline:
     name: Start the release pipeline
     needs: release-please

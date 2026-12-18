@@ -10,11 +10,6 @@
         {
           "type": "generic",
           "path": "ios/project.yml"
-        },
-        {
-          "type": "toml",
-          "path": "ios/rust/Cargo.lock",
-          "jsonpath": "$.package[?(@.name=='devserial')].version"
         }
       ]
     }
