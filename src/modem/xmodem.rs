@@ -134,8 +134,8 @@ enum Block {
 /// Receive data using XMODEM.
 ///
 /// With `use_crc` the receiver asks for CRC mode with `C` first. If the sender
-/// does not answer after [`MAX_RETRIES`] attempts it falls back to `NAK`
-/// (8-bit checksum) for another [`MAX_RETRIES`] attempts, as old XMODEM senders
+/// does not answer after `MAX_RETRIES` attempts it falls back to `NAK`
+/// (8-bit checksum) for another `MAX_RETRIES` attempts, as old XMODEM senders
 /// know nothing of CRC. A CRC-capable sender that is merely slow to start can
 /// therefore end up in checksum mode, which is weaker but still correct.
 ///

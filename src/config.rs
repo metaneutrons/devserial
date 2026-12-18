@@ -75,7 +75,7 @@ impl Config {
 
 /// Global server settings.
 ///
-/// Read through [`RawGlobalConfig`], which resolves a missing `archive_dir`
+/// Read through `RawGlobalConfig`, which resolves a missing `archive_dir`
 /// against the configured `data_dir` and rejects an interval of zero.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(try_from = "RawGlobalConfig")]
