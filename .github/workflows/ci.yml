@@ -52,7 +52,7 @@ jobs:
           chmod +x "$RUNNER_TEMP/lefthook"
           "$RUNNER_TEMP/lefthook" validate
 
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # cargo-about is pinned to the version about.toml was written and
           # tested with, as in release.yml.
@@ -115,7 +115,7 @@ jobs:
 
       # cargo-llvm-cov only on the cell that measures coverage, so the others
       # do not pay for a tool they never call.
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           tool: cargo-nextest${{ matrix.coverage && ',cargo-llvm-cov' || '' }}
 
