@@ -153,7 +153,7 @@ jobs:
           persist-credentials: false
       # cargo-about runs `cargo metadata`, which needs the pinned toolchain.
       - run: rustup show
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@501bf3595e5fdb7b77ce4ef5d2296dfecfe6602c # v2.91.3
         with:
           # Pinned to the version the configuration was written and tested
           # with, so a new release of the tool cannot change the output of a
@@ -1528,7 +1528,7 @@ jobs:
         with:
           name: candidate
           path: candidate
-      - uses: Homebrew/actions/setup-homebrew@9938643fc0d849caeb9950072e7d54294e160eb2 # 2026.12.14.1
+      - uses: Homebrew/actions/setup-homebrew@0b16b605ebbe8881267b416ec353d8c56db035f2 # 2026.12.16.1
         with:
           core: false
           cask: false
