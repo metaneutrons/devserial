@@ -419,14 +419,12 @@ async fn open_session(
         seen,
         refusal: Arc::clone(&refusal),
     };
-    let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(Duration::from_mins(5)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        nodelay: true,
-        ..russh::client::Config::default()
-    });
-    let connecting = russh::client::connect(config, (host.as_str(), port), check);
+    let mut config = russh::client::Config::default();
+    config.inactivity_timeout = Some(Duration::from_mins(5));
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 3;
+    config.nodelay = true;
+    let connecting = russh::client::connect(Arc::new(config), (host.as_str(), port), check);
     let handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {

@@ -14,16 +14,6 @@ yanked = "deny"
 # aus dem Baum verschwunden.
 ignore = [
     { id = "RUSTSEC-2026-0543", reason = "chrono is marked unmaintained, with no vulnerability reported by this advisory. Latest rmcp (3.11.0) still requires chrono. Remove when rmcp supports a maintained alternative and devserial has migrated its direct use." },
-    # ruzstd 0.8.3 (Decompression Bomb, nur Denial of Service), gezogen ueber
-    # espflash 4.6.0 -> object 0.39.1 (Standard-Feature "compression"). Die
-    # Korrektur steht erst in ruzstd 0.9.1, und object 0.39 verlangt ruzstd 0.8,
-    # also hilft ein Update im Baum nicht. Erreichbarkeit: espflash liest die
-    # Firmware-ELF nur mit `data()` und ruft weder `compressed_data` noch
-    # `uncompressed_data` auf (Quelltext von espflash 4.6.0 durchsucht), der
-    # Dekoder wird also nicht ausgefuehrt. Die Eingabe ist ausserdem die
-    # Datei, die der Nutzer selbst zum Flashen angibt. Entfernen, sobald
-    # espflash oder object ruzstd >= 0.9.1 verlangt (#139).
-    { id = "RUSTSEC-2026-0344", reason = "ruzstd 0.8.3 only through espflash -> object; the decoder is not called on the firmware ELF; fixed upstream only in 0.9.1 which object 0.39 does not accept (#139)" },
     # curve25519-dalek 4.1.3 (falsche Ergebnisse der Skalarmultiplikation im
     # AVX-512-Backend), gezogen ueber spake2 0.4.0, das curve25519-dalek ^4
     # verlangt; die Korrektur steht erst in 5.x, spake2 gibt es dafuer nur als
@@ -45,6 +35,13 @@ ignore = [
     { id = "RUSTSEC-2026-0370", reason = "zvariant only in the lock file through accesskit_unix, which devserial never builds (accesskit is enabled for macOS, iOS and Windows only)" },
     { id = "RUSTSEC-2026-0371", reason = "zbus_names only in the lock file through accesskit_unix, which devserial never builds (accesskit is enabled for macOS, iOS and Windows only)" },
     { id = "RUSTSEC-2026-0372", reason = "zvariant_derive only in the lock file through accesskit_unix, which devserial never builds (accesskit is enabled for macOS, iOS and Windows only)" },
+    # zbus 5.19.0 (ein lokaler Nutzer kann ein Programm mit einer Nachricht vom
+    # D-Bus trennen, nur Denial of Service). Dieselbe Lage wie bei den drei
+    # Eintraegen darueber: nur im Lockfile ueber accesskit_unix, nirgends
+    # gebaut. Die Korrektur steht erst in zbus 6.9.0, und accesskit_unix 0.24.2
+    # verlangt zbus 5, also hilft ein Update im Baum nicht. Entfernen, sobald
+    # accesskit_unix zbus >= 6.9.0 verlangt.
+    { id = "RUSTSEC-2026-0724", reason = "zbus only in the lock file through accesskit_unix, which devserial never builds (accesskit is enabled for macOS, iOS and Windows only); fixed upstream only in 6.9.0 which accesskit_unix 0.24 does not accept" },
 ]
 
 [licenses]

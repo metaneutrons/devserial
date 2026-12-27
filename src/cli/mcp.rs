@@ -46,13 +46,11 @@ pub fn run_mcp(
         ));
         let notice = client.build_warning().await;
         let engine = CommandEngine::new(port_manager, state_db, config).with_remote(client);
-        let service = DevSerialServer::new(engine)
+        DevSerialServer::new(engine)
             .with_notice(notice)
             .serve(stdio())
             .await
-            .map_err(|e| CliError::msg(format!("MCP transport error: {e}")))?;
-
-        service
+            .map_err(|e| CliError::msg(format!("MCP transport error: {e}")))?
             .waiting()
             .await
             .map_err(|e| CliError::msg(format!("MCP session error: {e}")))?;

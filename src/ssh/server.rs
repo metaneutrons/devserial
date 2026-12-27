@@ -79,22 +79,21 @@ pub struct Shared {
 
 /// The library's configuration for this server.
 fn config(host_key: russh::keys::PrivateKey) -> russh::server::Config {
-    russh::server::Config {
-        // Keyboard-interactive carries nothing but pairing by code (see
-        // `pake`); a password is never asked for.
-        methods: MethodSet::from(&[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..]),
-        auth_rejection_time: Duration::from_secs(1),
-        // OpenSSH asks with "none" first to learn the methods; answering that
-        // at once costs nothing and tells nobody anything.
-        auth_rejection_time_initial: Some(Duration::ZERO),
-        keys: vec![host_key],
-        max_auth_attempts: 6,
-        inactivity_timeout: Some(IDLE),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        nodelay: true,
-        ..russh::server::Config::default()
-    }
+    let mut config = russh::server::Config::default();
+    // Keyboard-interactive carries nothing but pairing by code (see
+    // `pake`); a password is never asked for.
+    config.methods = MethodSet::from(&[MethodKind::PublicKey, MethodKind::KeyboardInteractive][..]);
+    config.auth_rejection_time = Duration::from_secs(1);
+    // OpenSSH asks with "none" first to learn the methods; answering that
+    // at once costs nothing and tells nobody anything.
+    config.auth_rejection_time_initial = Some(Duration::ZERO);
+    config.keys = vec![host_key];
+    config.max_auth_attempts = 6;
+    config.inactivity_timeout = Some(IDLE);
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 3;
+    config.nodelay = true;
+    config
 }
 
 /// Serve connections from `listener` until `shutdown` resolves.
