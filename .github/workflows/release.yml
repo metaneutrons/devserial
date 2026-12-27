@@ -153,7 +153,7 @@ jobs:
           persist-credentials: false
       # cargo-about runs `cargo metadata`, which needs the pinned toolchain.
       - run: rustup show
-      - uses: taiki-e/install-action@062d82859d20a0f57c83c675991076a8024f2d02 # v2.91.1
+      - uses: taiki-e/install-action@fa9a24974447b01f323a039fb99616ba813a2037 # v2.91.10
         with:
           # Pinned to the version the configuration was written and tested
           # with, so a new release of the tool cannot change the output of a
@@ -1380,7 +1380,7 @@ jobs:
       # signing key and R2 credentials remain in the archive repository.
       - name: Mint a token from the archive dispatch App
         id: archive-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
@@ -1528,7 +1528,7 @@ jobs:
         with:
           name: candidate
           path: candidate
-      - uses: Homebrew/actions/setup-homebrew@9938643fc0d849caeb9950072e7d54294e160eb2 # 2026.12.14.1
+      - uses: Homebrew/actions/setup-homebrew@adc387859055a3361ce97cd8b835d79563269a3f # 2026.12.21.1
         with:
           core: false
           cask: false
@@ -2192,7 +2192,7 @@ jobs:
 
       - name: Mint a token from the archive dispatch App
         id: archive-token
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}

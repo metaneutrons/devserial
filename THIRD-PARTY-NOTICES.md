@@ -23,7 +23,7 @@ crate below, whose licence asks for a statement of where its source is.
 
 The GUI (`--features monitor`) embeds five typefaces in six font files. One
 typeface is vendored in this repository, the other four come from the
-`epaint_default_fonts` crate (0.38.0) and are compiled in through
+`epaint_default_fonts` crate (0.38.1) and are compiled in through
 `egui::FontDefinitions::default()`. The crate also ships `egui-icons.ttf`, a
 subset of emoji-icon-font that holds only the five glyphs behind
 `egui::special_emojis` (the Android, Windows and GitHub logos, the word `git`
@@ -55,7 +55,7 @@ OFL-1.1 and UFL-1.0 both carry a reserved-font-name clause. A modified copy of
 one of these faces may not be distributed under its original name.
 
 The four texts under `licenses/` that come from `epaint_default_fonts` are
-byte for byte identical to the copies that crate 0.38.0 ships, and the font
+byte for byte identical to the copies that crate 0.38.1 ships, and the font
 versions in the table are those read from the font files of that release.
 
 ## Platform faces loaded at run time
