@@ -1660,7 +1660,7 @@ jobs:
           import boto3, os
           from botocore.config import Config
           client = boto3.client(
-              's3', endpoint_url='https://9122b44fa4c05b23985d6a0b779caa01.r2.cloudflarestorage.com',
+              's3', endpoint_url='https://75c542b89c574c484445811558435ba7.r2.cloudflarestorage.com',
               region_name='auto', aws_access_key_id=os.environ['R2_ACCESS_KEY_ID'],
               aws_secret_access_key=os.environ['R2_SECRET_ACCESS_KEY'],
               config=Config(signature_version='s3v4'))

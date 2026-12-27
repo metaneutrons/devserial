@@ -25,7 +25,7 @@ import zipfile
 PRODUCT = "devserial"
 BUCKET = "devserial-updates"
 HOST = "devserial.metaneutrons.cc"
-ACCOUNT = "9122b44fa4c05b23985d6a0b779caa01"
+ACCOUNT = "75c542b89c574c484445811558435ba7"
 APP = "devserial.app"
 MIN_SYSTEM = "12.0.0"
 SPARKLE = "http://www.andymatuschak.org/xml-namespaces/sparkle"
