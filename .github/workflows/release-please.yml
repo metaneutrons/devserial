@@ -58,10 +58,14 @@ jobs:
       - name: Bump devserial in the iOS lock file
         if: steps.release.outputs.pr != ''
         env:
-          BRANCH: ${{ fromJSON(steps.release.outputs.pr).headBranchName }}
+          # Parsed in the script, not with fromJSON here: GitHub evaluates the
+          # environment even when the `if` above skips the step, and an empty
+          # `pr`, as after merging a release, then failed the whole job.
+          PR_JSON: ${{ steps.release.outputs.pr }}
           TOKEN: ${{ steps.app-token.outputs.token }}
         run: |
           set -euo pipefail
+          BRANCH=$(jq -er .headBranchName <<<"$PR_JSON")
           git clone --quiet --depth 1 --branch "$BRANCH" \
             "https://x-access-token:${TOKEN}@github.com/${GITHUB_REPOSITORY}.git" release-branch
           cd release-branch
