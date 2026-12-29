@@ -1375,7 +1375,7 @@ jobs:
           fi
           echo "the AUR accepts the key"
 
-      # The App installation is restricted to metaneutrons/apt-archive. The
+      # The App installation is restricted to metaneutrons/release-hub. The
       # token needs Actions write only to dispatch its publish workflow; the
       # signing key and R2 credentials remain in the archive repository.
       - name: Mint a token from the archive dispatch App
@@ -1385,7 +1385,7 @@ jobs:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
           owner: metaneutrons
-          repositories: apt-archive
+          repositories: release-hub
           permission-actions: write
 
       - name: The archive workflow is dispatchable
@@ -1393,7 +1393,7 @@ jobs:
           GH_TOKEN: ${{ steps.archive-token.outputs.token }}
         run: |
           set -euo pipefail
-          state=$(gh api repos/metaneutrons/apt-archive/actions/workflows/publish.yml --jq .state)
+          state=$(gh api repos/metaneutrons/release-hub/actions/workflows/publish.yml --jq .state)
           if [[ "$state" != active ]]; then
             echo "::error::preflight-apt: the archive publish workflow is $state, not active"
             exit 1
@@ -2197,7 +2197,7 @@ jobs:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
           owner: metaneutrons
-          repositories: apt-archive
+          repositories: release-hub
           permission-actions: write
 
       - name: Ask the archive to import this release
@@ -2206,7 +2206,7 @@ jobs:
         run: |
           set -euo pipefail
           jq -n '{ref:"main",inputs:{domain:"metaneutrons.cc",project:"devserial"}}' \
-            | gh api repos/metaneutrons/apt-archive/actions/workflows/publish.yml/dispatches --input -
+            | gh api repos/metaneutrons/release-hub/actions/workflows/publish.yml/dispatches --input -
           echo "::notice::dispatched the devserial APT import"
 
       - name: Verify both public package indexes and payloads
