@@ -15,14 +15,14 @@ same release archive. It differs in what the store takes over:
   record; the notarized build keeps `com.metaneutrons.devserial`, so existing
   installations keep their settings and privacy grants;
 - `LSApplicationCategoryType` is `public.app-category.developer-tools`;
-- `ITSAppUsesNonExemptEncryption` is `true`: devserial brings its own SSH
-  implementation with standard algorithms instead of the encryption of iOS and
-  macOS. Apple's export compliance table asks such an app to upload a French
-  encryption declaration in App Store Connect when it is sold in France. Once
-  Apple has approved that documentation it issues a key, which goes into
-  `ITSEncryptionExportComplianceCode` (iOS: `ios/project.yml`, macOS:
-  `scripts/release/make-macos-app.sh`) so builds stop asking the export
-  question;
+- both Apple store builds set `ITSAppUsesNonExemptEncryption` to `false`,
+  matching the export compliance result recorded by App Store Connect for
+  devserial 0.3.0 on both platforms. This covers the current standard
+  SSH and TLS implementations with the French storefront disabled.
+  Reassess the declaration before enabling France or changing encryption.
+  If Apple requires a code, set `ITSAppUsesNonExemptEncryption` to `true`
+  and include the approved `ITSEncryptionExportComplianceCode` for the
+  applicable platform in the same build.
 - it is signed with `resources/app-store.entitlements`, because the store
   requires the App Sandbox.
 

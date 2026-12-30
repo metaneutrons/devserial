@@ -74,7 +74,7 @@ targets:
           - UIInterfaceOrientationPortraitUpsideDown
           - UIInterfaceOrientationLandscapeLeft
           - UIInterfaceOrientationLandscapeRight
-        ITSAppUsesNonExemptEncryption: true
+        ITSAppUsesNonExemptEncryption: false
         NSLocalNetworkUsageDescription: devserial finds devserial daemons on your network and reaches the serial ports they hold.
         NSBonjourServices:
           - _devserial._tcp
