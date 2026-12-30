@@ -4,6 +4,13 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.28](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.27...devserial-v0.2.28) (2026-12-30)
+
+
+### Bug Fixes
+
+* **release:** install declared runtime dependencies before both AUR builds ([#244](https://github.com/metaneutrons/devserial/issues/244)) ([d92da41](https://github.com/metaneutrons/devserial/commit/d92da41bddb6499de27bc352b1f8c9ee908e84c7))
+
 ## [0.2.27](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.26...devserial-v0.2.27) (2026-12-30)
 
 
