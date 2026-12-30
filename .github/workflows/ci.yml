@@ -94,14 +94,17 @@ jobs:
           - { os: ubuntu-latest, name: esp-tui, features: "--no-default-features --features esp,tui" }
           - { os: ubuntu-latest, name: full, features: "--no-default-features --features full" }
           - { os: ubuntu-latest, name: tui, features: "--no-default-features --features tui" }
-          - { os: macos-latest, name: all-features, features: "--all-features" }
-          - { os: macos-latest, name: default, features: "" }
+          - { os: xcode-27, name: all-features, features: "--all-features" }
+          - { os: xcode-27, name: default, features: "" }
           - { os: windows-latest, name: all-features, features: "--all-features" }
           - { os: windows-latest, name: default, features: "" }
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
         with:
           persist-credentials: false
+      - name: Select stable Xcode and verify the iOS SDK
+        if: runner.os == 'macOS'
+        run: bash scripts/release/select-xcode.sh
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
