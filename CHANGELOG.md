@@ -4,6 +4,13 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.29](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.28...devserial-v0.2.29) (2026-12-30)
+
+
+### Bug Fixes
+
+* **appstore:** automate the export compliance answer for iOS and macOS ([#246](https://github.com/metaneutrons/devserial/issues/246)) ([c090330](https://github.com/metaneutrons/devserial/commit/c09033085318f56585f45eb11176f22c2bcf874d))
+
 ## [0.2.28](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.27...devserial-v0.2.28) (2026-12-30)
 
 
