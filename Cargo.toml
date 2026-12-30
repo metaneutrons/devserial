@@ -1,6 +1,6 @@
 [package]
 name = "devserial"
-version = "0.2.22"
+version = "0.2.26"
 edition = "2024"
 authors = ["Fabian Schmieder"]
 description = "Serial terminal with SQLite-buffered output and CLI, TUI, GUI, REST and MCP"
@@ -37,19 +37,22 @@ assets = [
 ]
 
 [lints.rust]
-# The standard's normal case is "forbid". Lowered to "deny" because two
-# platform integrations need real unsafe, and neither has a safe std API:
+# The standard's normal case is "forbid". Lowered to "deny" because three
+# platform integrations need real unsafe, and none has a safe std API:
 #
 #   platform.rs  the macOS application menu, the clipboard and the edit state,
 #                over Objective-C FFI
 #   ipc.rs       SetHandleInformation on Windows, so the daemon does not
 #                inherit this process's pipe handles and keep them open for
 #                its whole life
+#   monitor.rs   `ios_system_font`, the CoreText lookup of the iOS interface
+#                font, through the bindings of `objc2-core-text`
 #
-# Both declare their FFI locally rather than through a dependency, mark every
-# call site with its own #[allow(unsafe_code)] and carry a SAFETY comment. A
-# third place needs the same justification or it is a defect: unsafe here is
-# for platform APIs the standard library does not expose, nothing else.
+# The first two declare their FFI locally. The third goes through the bindings
+# of a dependency, whose functions are declared unsafe. Each call site carries
+# its own #[allow(unsafe_code)] and a SAFETY comment. A fourth place needs the
+# same justification or it is a defect: unsafe here is for platform APIs the
+# standard library does not expose, nothing else.
 unsafe_code = "deny"
 
 [lints.clippy]
@@ -72,7 +75,7 @@ hyper-util = { version = "0.1", optional = true, default-features = false, featu
 agent-skill-installer = "0.2.1"
 clap = { version = "4", features = ["derive"] }
 crossterm = { version = "0.29", optional = true }
-espflash = { version = "4.6", optional = true, default-features = false, features = ["serialport"] }
+espflash = { version = "4.7", optional = true, default-features = false, features = ["serialport"] }
 # The renderer is chosen per platform below: OpenGL through glow on the
 # desktops, Metal through wgpu on iOS, which has no OpenGL context for glutin.
 eframe = { version = "0.38", optional = true, default-features = false, features = ["default_fonts"] }
@@ -85,7 +88,7 @@ image = { version = "0.25", optional = true, default-features = false, features 
 # Avahi needed at build or run time, and no async runtime of its own: it runs
 # a thread, which suits a daemon that announces once and a search that listens
 # for three seconds.
-mdns-sd = { version = "0.22", default-features = false }
+mdns-sd = { version = "0.23", default-features = false }
 ratatui = { version = "0.30", optional = true }
 regex = "1"
 # The daemon's own SSH server and the client that reaches it, for machines
@@ -93,7 +96,7 @@ regex = "1"
 # backend, as for TLS, so no C/CMake toolchain joins the build; RSA is left
 # out because the `rsa` crate carries an unpatched timing advisory, so keys are
 # Ed25519 or ECDSA.
-russh = { version = "0.66.1", optional = true, default-features = false, features = ["ring", "key-ecdsa"] }
+russh = { version = "0.67.1", optional = true, default-features = false, features = ["ring", "key-ecdsa"] }
 keyring-core = { version = "1", optional = true }
 # Key generation for the SSH host and client keys (the generator russh's key
 # types take), and SHA-256 plus the system generator for pairing tokens.
@@ -101,12 +104,12 @@ rand = { version = "0.10", optional = true, default-features = false, features =
 ring = { version = "0.17", optional = true }
 # Pairing by a typed code (`devserial remote code`): SPAKE2, RFC 9382.
 spake2 = { version = "0.4", optional = true }
-rmcp = { version = "3.1", features = ["server", "macros", "transport-io", "transport-async-rw"] }
+rmcp = { version = "3.17", features = ["server", "macros", "transport-io", "transport-async-rw"] }
 # TLS for the HTTP interface. `ring` rather than the default aws-lc-rs, which
 # needs cmake and NASM and would complicate the release builds on all three
 # platforms.
 rustls = { version = "0.23", optional = true, default-features = false, features = ["ring", "std", "tls12"] }
-rustls-pki-types = { version = "1.12", optional = true, features = ["std"] }
+rustls-pki-types = { version = "1.16", optional = true, features = ["std"] }
 rusqlite = { version = "0.44", features = ["bundled"] }
 schemars = "1"
 serde = { version = "1", features = ["derive"] }
@@ -115,18 +118,14 @@ serial2 = "0.2"
 serialport = { version = "4.10", optional = true, default-features = false }
 serial2-tokio = "0.1"
 thiserror = "2"
-tower-http = { version = "0.7", optional = true, default-features = false, features = ["trace"] }
 tokio = { version = "1", features = ["full"] }
 tokio-rustls = { version = "0.26", optional = true, default-features = false, features = ["ring", "tls12"] }
-toml = "1.1"
+toml = "1.2"
 toml_edit = "0.25"
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter", "fmt"] }
 vt100 = "0.18"
 
-# The operating system's credential store for this machine's devserial client
-# key: the login keychain on macOS, the Credential Manager on Windows. Linux
-# keeps the key in an owner-only file, as OpenSSH does.
 [target.'cfg(not(target_os = "ios"))'.dependencies]
 eframe = { version = "0.38", optional = true, default-features = false, features = ["glow", "x11", "wayland"] }
 
@@ -137,6 +136,16 @@ eframe = { version = "0.38", optional = true, default-features = false, features
 objc2-core-text = { version = "0.3", optional = true, default-features = false, features = ["std", "CTFont", "CTFontDescriptor"] }
 objc2-core-foundation = { version = "0.3", optional = true, default-features = false, features = ["std", "CFURL", "CFString"] }
 
+# accesskit hands the interface to the screen reader, VoiceOver on macOS and
+# iOS and Narrator on Windows; without it a blind user finds an empty window.
+# Linux stays without: its adapter talks AT-SPI over zbus, whose crates the
+# RustSec database lists as unmaintained.
+[target.'cfg(any(target_os = "macos", target_os = "ios", windows))'.dependencies]
+eframe = { version = "0.38", optional = true, default-features = false, features = ["accesskit"] }
+
+# The operating system's credential store for this machine's devserial client
+# key: the login keychain on macOS, the Credential Manager on Windows. Linux
+# keeps the key in an owner-only file, as OpenSSH does.
 [target.'cfg(any(target_os = "macos", target_os = "ios"))'.dependencies]
 apple-native-keyring-store = { version = "1", optional = true, features = ["keychain", "protected"] }
 
@@ -156,7 +165,6 @@ rest = [
     "rustls",
     "rustls-pki-types",
     "tokio-rustls",
-    "tower-http",
 ]
 tui = ["ratatui", "crossterm"]
 ssh = ["dep:russh", "dep:keyring-core", "dep:rand", "dep:ring", "dep:spake2", "dep:apple-native-keyring-store", "dep:windows-native-keyring-store"]
@@ -187,7 +195,8 @@ predicates = "3"
 rcgen = "0.14"
 devserial = { path = ".", features = ["testutil"] }
 tempfile = "3"
-tokio-test = "0.4"
+# Tests that run on paused time need the clock tokio only offers for testing.
+tokio = { version = "1", features = ["test-util"] }
 
 # The build script compiles the Objective-C part for a macOS target, and it
 # decides that by the target, so a cross build from another host needs it too.
@@ -196,3 +205,8 @@ cc = "1"
 
 [target.'cfg(windows)'.build-dependencies]
 winres = "0.1"
+
+# winit without the private CoreGraphics calls App Review rejects; see
+# vendor/README.md.
+[patch.crates-io]
+winit = { path = "vendor/winit" }

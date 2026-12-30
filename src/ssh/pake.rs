@@ -101,13 +101,26 @@ pub fn create(dir: &Path, valid: Duration) -> Result<String, String> {
     let pairing = pairing_dir(dir);
     crate::paths::create_private_dir(&pairing)
         .map_err(|e| format!("cannot create {}: {e}", pairing.display()))?;
+    // A try that holds the old code must not bring it back over this one.
+    let _ = std::fs::remove_file(taken_path(dir));
     store(dir, &pending).map_err(|e| format!("cannot store the code: {e}"))?;
     Ok(code)
 }
 
-/// Withdraw the pending code, if there is one.
+/// Withdraw the pending code, if there is one, also when a try holds it at
+/// this moment: the marker goes too, so that try cannot put the code back.
 pub fn withdraw(dir: &Path) {
     let _ = std::fs::remove_file(code_path(dir));
+    let _ = std::fs::remove_file(taken_path(dir));
+}
+
+/// The marker a try leaves while it holds the code. A code is only put back
+/// while its marker is there, so a code that was withdrawn or replaced during
+/// the try stays withdrawn or replaced.
+fn taken_path(dir: &Path) -> std::path::PathBuf {
+    let mut path = code_path(dir).into_os_string();
+    path.push(".taken");
+    path.into()
 }
 
 /// Take the pending code for one try. Nobody else can try while it is out.
@@ -116,19 +129,25 @@ pub fn withdraw(dir: &Path) {
 pub fn take(dir: &Path) -> Option<Pending> {
     let path = code_path(dir);
     let text = std::fs::read_to_string(&path).ok()?;
-    // Whoever removes the file holds the code; a second try loses here.
-    std::fs::remove_file(&path).ok()?;
+    // Whoever moves the file away holds the code; a second try loses here.
+    std::fs::rename(&path, taken_path(dir)).ok()?;
     let pending = parse(&text)?;
     (pending.expires > now_secs()).then_some(pending)
 }
 
 /// Put a code back after a try that neither used it nor got it wrong.
 pub fn give_back(dir: &Path, pending: &Pending) {
-    if pending.expires > now_secs()
+    let taken = taken_path(dir);
+    // No marker: the code was withdrawn or replaced while this try held it.
+    // A code in place: a new one was made. Either way this one is over.
+    let still_ours = taken.exists() && !code_path(dir).exists();
+    if still_ours
+        && pending.expires > now_secs()
         && let Err(e) = store(dir, pending)
     {
         tracing::warn!(error = %e, "could not restore the pairing code");
     }
+    let _ = std::fs::remove_file(taken);
 }
 
 /// Count a wrong try. Returns the tries left; at none, the code is gone.

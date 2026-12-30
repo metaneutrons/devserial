@@ -45,6 +45,9 @@ const WAIT_FOR_LINES: Duration = Duration::from_millis(1500);
 /// tight loop.
 const RETRY_AFTER: Duration = Duration::from_secs(2);
 
+/// Pause between two looks at a remote capture that is still empty.
+const EMPTY_POLL: Duration = Duration::from_millis(500);
+
 /// The local copy of one remote port's capture.
 pub struct CaptureMirror {
     port: String,
@@ -163,9 +166,19 @@ pub fn spawn(
     let mirror = Arc::clone(mirror);
     runtime.spawn(async move {
         loop {
-            if let Err(error) = mirror.pull(WAIT_FOR_LINES).await {
-                tracing::debug!(%error, port = %mirror.port, "the remote capture could not be read");
-                tokio::time::sleep(RETRY_AFTER).await;
+            match mirror.pull(WAIT_FOR_LINES).await {
+                Err(error) => {
+                    tracing::debug!(%error, port = %mirror.port, "the remote capture could not be read");
+                    tokio::time::sleep(RETRY_AFTER).await;
+                }
+                // An empty remote capture is asked for without a wait, as
+                // the first window always is, and answers at once. Without
+                // a pause here the loop would ask again and again until the
+                // first line arrives.
+                Ok(()) if *mirror.after.lock().await == 0 => {
+                    tokio::time::sleep(EMPTY_POLL).await;
+                }
+                Ok(()) => {}
             }
         }
     })

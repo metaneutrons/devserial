@@ -419,14 +419,12 @@ async fn open_session(
         seen,
         refusal: Arc::clone(&refusal),
     };
-    let config = Arc::new(russh::client::Config {
-        inactivity_timeout: Some(Duration::from_mins(5)),
-        keepalive_interval: Some(Duration::from_secs(30)),
-        keepalive_max: 3,
-        nodelay: true,
-        ..russh::client::Config::default()
-    });
-    let connecting = russh::client::connect(config, (host.as_str(), port), check);
+    let mut config = russh::client::Config::default();
+    config.inactivity_timeout = Some(Duration::from_mins(5));
+    config.keepalive_interval = Some(Duration::from_secs(30));
+    config.keepalive_max = 3;
+    config.nodelay = true;
+    let connecting = russh::client::connect(Arc::new(config), (host.as_str(), port), check);
     let handle = match tokio::time::timeout(CONNECT_TIMEOUT, connecting).await {
         Ok(Ok(handle)) => handle,
         Ok(Err(e)) => {
@@ -710,7 +708,16 @@ impl HostCheck {
                 }
                 true
             }
-            Ok(true) => true,
+            // A link names the key it was made for. A host that is already
+            // known still has to present that key: the link carries a token
+            // that is sent as soon as this check passes.
+            Ok(true) => match &self.expected {
+                Some(expected) if *expected != fingerprint => self.refuse(format!(
+                    "{at} is known with the host key {fingerprint}, but the link names \
+                     {expected}. Nothing was sent; check that the link is for this machine."
+                )),
+                _ => true,
+            },
             Err(russh::keys::Error::KeyChanged { line }) => self.refuse(format!(
                 "the host key of {at} is not the one recorded (line {line} of {}): it is now \
                  {fingerprint}. If that machine was set up again, remove the line and pair anew; \

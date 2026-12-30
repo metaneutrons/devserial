@@ -12,6 +12,7 @@ use std::collections::HashMap;
 use std::pin::Pin;
 use std::sync::Arc;
 use std::task::{Context, Poll};
+use std::time::Duration;
 
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, ReadBuf};
 use tokio::sync::{OwnedMutexGuard, mpsc, oneshot};
@@ -39,18 +40,52 @@ enum PortWriter {
     Stream(Arc<tokio::sync::Mutex<BoxedWriter>>),
 }
 
+/// How long a write waits for a port that something else holds: a file
+/// transfer, a break, a reconfiguration.
+const PORT_BUSY_WAIT: Duration = Duration::from_secs(5);
+
+/// How long the device may take to accept what is written. A line held by
+/// flow control, or a device that stopped reading, would otherwise keep the
+/// writer waiting for ever.
+const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
+
 impl PortWriter {
-    async fn write_all(&self, data: &[u8]) -> Result<(), PortManagerError> {
+    /// Write `data` to `name`, giving up when the port stays busy or the
+    /// device does not take the bytes.
+    ///
+    /// A write that waits behind a transfer is refused instead of queued:
+    /// sent minutes later, the bytes would reach a device in another state
+    /// than the one they were meant for.
+    async fn write_all(&self, name: &str, data: &[u8]) -> Result<(), PortManagerError> {
+        let busy = || PortManagerError::Busy(name.to_string());
+        let stalled = || {
+            PortManagerError::Serial(format!(
+                "the device did not accept the data within {} seconds",
+                WRITE_TIMEOUT.as_secs()
+            ))
+        };
         let result = match self {
-            Self::Serial(port) => port.lock().await.write_all(data).await,
+            Self::Serial(port) => {
+                let guard = tokio::time::timeout(PORT_BUSY_WAIT, port.lock())
+                    .await
+                    .map_err(|_| busy())?;
+                tokio::time::timeout(WRITE_TIMEOUT, guard.write_all(data))
+                    .await
+                    .map_err(|_| stalled())?
+            }
             Self::Stream(stream) => {
-                let mut guard = stream.lock().await;
-                let written = match guard.write_all(data).await {
-                    Ok(()) => guard.flush().await,
-                    Err(e) => Err(e),
-                };
+                let mut guard = tokio::time::timeout(PORT_BUSY_WAIT, stream.lock())
+                    .await
+                    .map_err(|_| busy())?;
+                let written = tokio::time::timeout(WRITE_TIMEOUT, async {
+                    match guard.write_all(data).await {
+                        Ok(()) => guard.flush().await,
+                        Err(e) => Err(e),
+                    }
+                })
+                .await;
                 drop(guard);
-                written
+                written.map_err(|_| stalled())?
             }
         };
         result.map_err(|e| PortManagerError::Serial(e.to_string()))
@@ -69,6 +104,9 @@ struct ManagedPort {
     writer: Option<PortWriter>,
     terminal: Arc<Terminal>,
     config: PortConfig,
+    /// The settings a reconnect reopens the device with, shared with the
+    /// reconnect factory so that a reconfiguration reaches it.
+    reconnect_config: Option<Arc<std::sync::Mutex<PortConfig>>>,
 }
 
 /// Info about a managed port returned by `list`.
@@ -130,10 +168,9 @@ enum PortCommand {
         name: String,
         reply: oneshot::Sender<Result<SerialPortHandle, PortManagerError>>,
     },
-    Write {
+    GetWriter {
         name: String,
-        data: Vec<u8>,
-        reply: oneshot::Sender<Result<(), PortManagerError>>,
+        reply: oneshot::Sender<Result<PortWriter, PortManagerError>>,
     },
     Reconfigure {
         name: String,
@@ -158,6 +195,11 @@ pub enum PortManagerError {
          DTR, RTS, BREAK, reset sequences and flashing do nothing there"
     )]
     Demo(String),
+    #[error(
+        "port '{0}' is busy with a file transfer, a break or a reconfiguration; \
+         nothing was sent. Try again when that has finished"
+    )]
+    Busy(String),
     #[error("port manager is not running")]
     Unavailable,
     #[error("storage error: {0}")]
@@ -386,12 +428,16 @@ impl PortManagerHandle {
     /// # Errors
     /// Returns error if the port is not open or write fails.
     pub async fn write(&self, name: &str, data: Vec<u8>) -> Result<(), PortManagerError> {
-        self.request_flat(|reply| PortCommand::Write {
-            name: name.to_string(),
-            data,
-            reply,
-        })
-        .await
+        // The actor only hands out the writer. Writing inside it would park
+        // the one task that serves every port behind a port that is busy or
+        // a device that does not read.
+        let writer = self
+            .request_flat(|reply| PortCommand::GetWriter {
+                name: name.to_string(),
+                reply,
+            })
+            .await?;
+        writer.write_all(name, &data).await
     }
 
     /// Reconfigure an open serial port with new baud rate and framing settings.
@@ -517,7 +563,7 @@ impl AsyncRead for SharedSerialPort {
 /// seconds, none of which could have worked.
 pub struct SerialReconnectFactory {
     path: String,
-    config: PortConfig,
+    config: Arc<std::sync::Mutex<PortConfig>>,
     port_handle: SerialPortHandle,
 }
 
@@ -527,16 +573,29 @@ impl SerialReconnectFactory {
     pub fn new(path: &str, config: &PortConfig, port_handle: SerialPortHandle) -> Self {
         Self {
             path: path.to_string(),
-            config: config.clone(),
+            config: Arc::new(std::sync::Mutex::new(config.clone())),
             port_handle,
         }
+    }
+
+    /// The settings the next reconnect uses. Whoever reconfigures the port
+    /// writes the new settings here, or a replugged device comes back at the
+    /// baud rate of the first open while everything else reports the new one.
+    #[must_use]
+    pub fn shared_config(&self) -> Arc<std::sync::Mutex<PortConfig>> {
+        Arc::clone(&self.config)
     }
 }
 
 impl ReaderFactory for SerialReconnectFactory {
     fn try_connect(&self) -> crate::reader::ReconnectFuture<'_> {
         Box::pin(async {
-            match open_serial_port_raw(&self.path, &self.config) {
+            let config = self
+                .config
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .clone();
+            match open_serial_port_raw(&self.path, &config) {
                 Ok(new_port) => {
                     let mut guard = self.port_handle.lock().await;
                     *guard = new_port;
@@ -737,6 +796,7 @@ async fn handle_command(
                             writer,
                             terminal,
                             config,
+                            reconnect_config: None,
                         });
                         Ok(())
                     }
@@ -825,16 +885,12 @@ async fn handle_command(
                 };
                 reply.send(result).ok();
             }
-            PortCommand::Write { name, data, reply } => {
+            PortCommand::GetWriter { name, reply } => {
                 let writer = match ports.get(&name) {
                     Some(port) => port.writer.clone().ok_or_else(|| no_hardware(name)),
                     None => Err(PortManagerError::NotOpen(name)),
                 };
-                let result = match writer {
-                    Ok(writer) => writer.write_all(&data).await,
-                    Err(e) => Err(e),
-                };
-                reply.send(result).ok();
+                reply.send(writer).ok();
             }
             PortCommand::Reconfigure {
                 name,
@@ -871,6 +927,7 @@ fn open_real_port(
     let port_handle = shared.handle();
 
     let factory = SerialReconnectFactory::new(name, &config, Arc::clone(&port_handle));
+    let reconnect_config = factory.shared_config();
 
     let writer = PortWriter::Serial(Arc::clone(&port_handle));
     let (terminal, sink) = port_terminal(&storage, &config, Some(writer.clone()));
@@ -886,6 +943,7 @@ fn open_real_port(
             writer: Some(writer),
             terminal,
             config,
+            reconnect_config: Some(reconnect_config),
         },
     );
     Ok(())
@@ -942,6 +1000,7 @@ fn open_demo_port(
             writer: Some(writer),
             terminal,
             config,
+            reconnect_config: None,
         },
     );
     Ok(())
@@ -979,7 +1038,7 @@ fn port_terminal(
     tokio::spawn(async move {
         while let Some(reply) = pending.recv().await {
             let Some(writer) = &writer else { continue };
-            if let Err(e) = writer.write_all(&reply).await {
+            if let Err(e) = writer.write_all("the port", &reply).await {
                 tracing::debug!(error = %e, "could not answer the device");
             }
         }
@@ -1010,12 +1069,21 @@ async fn reconfigure_managed(
         Err(e) => return Err(e),
     };
 
-    let mut guard = handle.lock().await;
+    // This runs inside the actor, so it must not wait out a transfer that
+    // holds the port: every other port would wait with it.
+    let Ok(mut guard) = tokio::time::timeout(PORT_BUSY_WAIT, handle.lock()).await else {
+        return Err(PortManagerError::Busy(name.to_string()));
+    };
     let result = reconfigure_serial_port(&mut guard, &config)
         .map_err(|e| PortManagerError::Serial(e.to_string()));
     drop(guard);
 
     if result.is_ok() {
+        if let Some(shared) = &port.reconnect_config {
+            *shared
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner) = config.clone();
+        }
         port.config = config;
     }
     result

@@ -1,0 +1,2 @@
+boto3==1.45.8
+cryptography==51.0.1

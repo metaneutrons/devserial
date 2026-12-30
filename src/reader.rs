@@ -91,6 +91,9 @@ impl Batch {
 /// ever sending a delimiter still reaches the raw log in good time.
 const RAW_BATCH_BYTES: usize = 64 * 1024;
 
+/// Longest line the reader keeps open before it closes it by itself.
+const MAX_LINE_BYTES: usize = 64 * 1024;
+
 /// Where the reader sends the bytes for the terminal of its port.
 pub struct TerminalSink {
     /// The terminal fed with every chunk.
@@ -129,12 +132,22 @@ pub struct PortReaderHandle {
     /// The text received since the last delimiter, if any.
     pub open_rx: watch::Receiver<Option<OpenLine>>,
     shutdown_tx: mpsc::Sender<()>,
+    /// Turns true once everything the reader handed over is in storage.
+    stored_rx: watch::Receiver<bool>,
 }
 
+/// How long a shutdown waits for the last lines to reach storage.
+const SHUTDOWN_FLUSH_WAIT: Duration = Duration::from_secs(2);
+
 impl PortReaderHandle {
-    /// Signal the reader to shut down gracefully.
+    /// Stop the reader and wait until what it had received is stored.
+    ///
+    /// The wait is bounded: a storage that is busy for longer does not hold
+    /// up whoever closes the port.
     pub async fn shutdown(&self) {
         self.shutdown_tx.send(()).await.ok();
+        let mut stored = self.stored_rx.clone();
+        let _ = tokio::time::timeout(SHUTDOWN_FLUSH_WAIT, stored.wait_for(|done| *done)).await;
     }
 
     /// Get current connection state.
@@ -203,6 +216,7 @@ where
 
     // Writer task: receives batches and writes to storage
     let writer_storage = Arc::clone(storage);
+    let (stored_tx, stored_rx) = watch::channel(false);
     tokio::spawn(async move {
         let mut batches_since_trim: u32 = 0;
         while let Some(batch) = line_rx.recv().await {
@@ -245,6 +259,8 @@ where
             .await
             .ok();
         }
+        // The channel closed: the reader has ended and its last batch is in.
+        stored_tx.send_replace(true);
     });
 
     // Reader task with reconnect loop
@@ -276,6 +292,7 @@ where
         state_rx,
         open_rx,
         shutdown_tx,
+        stored_rx,
     }
 }
 
@@ -379,7 +396,12 @@ async fn reader_loop(
     let mut open_since: i64 = 0;
     let mut batch = Batch::default();
     let mut raw_pending: usize = 0;
-    let flush_interval = flush.interval;
+    // One timer for the whole loop, restarted only when a batch is handed
+    // over. A timer made anew in every pass never fires while chunks arrive
+    // faster than the interval, and a device that prints steadily would then
+    // be stored only once a thousand lines had gathered.
+    let flush_timer = tokio::time::sleep(flush.interval);
+    tokio::pin!(flush_timer);
 
     loop {
         tokio::select! {
@@ -445,6 +467,9 @@ async fn reader_loop(
                             if line_tx.send(std::mem::take(&mut batch)).await.is_err() {
                                 return false;
                             }
+                            flush_timer
+                                .as_mut()
+                                .reset(tokio::time::Instant::now() + flush.interval);
                         }
                         publish_open(open_tx, &partial, open_since);
                     }
@@ -460,7 +485,10 @@ async fn reader_loop(
                     }
                 }
             }
-            () = tokio::time::sleep(flush_interval) => {
+            () = &mut flush_timer => {
+                flush_timer
+                    .as_mut()
+                    .reset(tokio::time::Instant::now() + flush.interval);
                 raw_pending = 0;
                 if !batch.is_empty()
                     && line_tx.send(std::mem::take(&mut batch)).await.is_err()
@@ -505,6 +533,18 @@ fn process_bytes(
             partial.clear();
         } else {
             partial.push(byte);
+            // A stream that never sends the delimiter would otherwise grow
+            // one line without end, in memory and in every answer that
+            // carries the open line. The line is closed here instead; a
+            // character cut in two shows as a replacement character.
+            if partial.len() >= MAX_LINE_BYTES {
+                let payload = String::from_utf8_lossy(partial).into_owned();
+                batch.push(IngestedLine {
+                    timestamp_ns,
+                    payload,
+                });
+                partial.clear();
+            }
         }
     }
 }
@@ -585,6 +625,37 @@ mod tests {
         let payloads: Vec<&str> = lines.iter().map(|l| l.payload.as_str()).collect();
         assert_eq!(payloads, ["booted", "Login: admin"]);
         handle.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn steady_output_is_stored_within_the_flush_interval() {
+        let (mock, ctrl) = mock_serial(100);
+        let storage = test_storage();
+        let handle = spawn_reader(mock, &storage, &test_config());
+
+        // Whole lines, each sooner after the last than the flush interval:
+        // the case in which a timer restarted by every chunk never fires.
+        for n in 0..12 {
+            ctrl.feed_data(format!("line {n}\n").as_bytes()).await;
+            tokio::time::sleep(Duration::from_millis(40)).await;
+        }
+        let stored = storage.lock().unwrap().read_lines(1, 100).unwrap().len();
+        assert!(
+            stored >= 6,
+            "only {stored} of 12 lines stored while it prints"
+        );
+        handle.shutdown().await;
+    }
+
+    #[test]
+    fn a_line_without_end_is_closed_at_the_limit() {
+        let mut partial = Vec::new();
+        let mut lines = Vec::new();
+        let data = vec![b'x'; MAX_LINE_BYTES + 10];
+        process_bytes(&data, b'\n', 1, &mut partial, &mut lines);
+        assert_eq!(lines.len(), 1);
+        assert_eq!(lines[0].payload.len(), MAX_LINE_BYTES);
+        assert_eq!(partial.len(), 10);
     }
 
     #[tokio::test]

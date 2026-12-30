@@ -112,6 +112,9 @@ pub(super) fn covers(leaf: &CertificateDer<'_>, name: &str) -> bool {
         .is_ok_and(|parsed| rustls::client::verify_server_name(&parsed, &name).is_ok())
 }
 
+/// HTTPS connections served at once.
+const MAX_CONNECTIONS: usize = 64;
+
 /// Accept connections until told to stop, serving each over TLS.
 ///
 /// The accept loop does nothing but accept. The handshake runs in a task per
@@ -134,7 +137,18 @@ pub(super) async fn serve(
         tokio::select! {
             () = &mut shutdown => break,
             accepted = listener.accept() => match accepted {
-                Ok((stream, _peer)) => {
+                Ok((stream, peer)) => {
+                    // Every connection holds a task and a TLS session. With no
+                    // bound, a peer that opens connections and never sends a
+                    // request grows both until the process runs out of file
+                    // descriptors, and then nobody gets in. One over the limit
+                    // is closed at once; the token holders this listener is
+                    // for need a handful.
+                    if connections.len() >= MAX_CONNECTIONS {
+                        tracing::info!(%peer, "refused an HTTPS connection: {MAX_CONNECTIONS} are open");
+                        drop(stream);
+                        continue;
+                    }
                     connections.spawn(connection(
                         stream,
                         acceptor.clone(),

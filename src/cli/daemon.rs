@@ -47,7 +47,13 @@ pub fn run_daemon(
     }
 
     startup.runtime.block_on(async move {
+        // The endpoint comes first. A second daemon started at the same
+        // moment fails here, before it has opened the ports of the first and
+        // taken bytes from their devices.
+        let listener = crate::transport::Listener::bind(&endpoint).await?;
+
         let port_manager = bootstrap::port_manager(&config);
+        let ports = port_manager.clone();
         let state_db = Arc::new(Mutex::new(
             StateDb::open(&config.global.data_dir).map_err(|e| CliError::msg(e.to_string()))?,
         ));
@@ -93,15 +99,48 @@ pub fn run_daemon(
 
         let on_signal = shutdown_tx.clone();
         tokio::spawn(async move {
-            if tokio::signal::ctrl_c().await.is_ok() {
-                let _ = on_signal.send(());
-            }
+            stop_signal().await;
+            let _ = on_signal.send(());
         });
         tokio::spawn(watch_idle(watched, IDLE_CHECK, shutdown_tx));
 
-        server.run(shutdown_rx).await?;
+        server.run_on(listener, shutdown_rx).await?;
+
+        // Closing a port stores what its reader still holds: the lines not
+        // yet flushed and the line still open, such as a prompt. Ending the
+        // runtime with the ports open would drop them.
+        for port in ports.list().await {
+            let _ = ports.close(&port.name).await;
+        }
         Ok(())
     })
+}
+
+/// Wait for a request to stop from the system: Ctrl+C, and on Unix also the
+/// signals a service manager, a logout or `kill` send. Without a handler
+/// those end the process at once, with unflushed lines lost and the endpoint
+/// left behind.
+async fn stop_signal() {
+    #[cfg(unix)]
+    {
+        use tokio::signal::unix::{SignalKind, signal};
+        let (Ok(mut term), Ok(mut hangup)) = (
+            signal(SignalKind::terminate()),
+            signal(SignalKind::hangup()),
+        ) else {
+            let _ = tokio::signal::ctrl_c().await;
+            return;
+        };
+        tokio::select! {
+            _ = tokio::signal::ctrl_c() => {}
+            _ = term.recv() => {}
+            _ = hangup.recv() => {}
+        }
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = tokio::signal::ctrl_c().await;
+    }
 }
 
 /// Keep the daemon's SSH server running: start it, and start it again when it

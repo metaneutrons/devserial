@@ -64,6 +64,11 @@ pub fn fingerprint(key: &PublicKey) -> String {
 }
 
 /// Whether devserial accepts a key of this algorithm.
+/// Whether a key is of a kind that can log in afterwards.
+pub(crate) fn can_log_in(key: &PublicKey) -> bool {
+    supported(&key.algorithm())
+}
+
 const fn supported(algorithm: &Algorithm) -> bool {
     matches!(algorithm, Algorithm::Ed25519 | Algorithm::Ecdsa { .. })
 }

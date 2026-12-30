@@ -280,6 +280,8 @@ static void forward_edit_action(id target, unsigned short keyCode, NSString *cha
 - (void)showPortSettings:(id)sender;
 - (void)toggleConnect:(id)sender;
 - (void)focusFilter:(id)sender;
+- (void)focusInput:(id)sender;
+- (void)showSendHistory:(id)sender;
 - (void)zoomIn:(id)sender;
 - (void)zoomOut:(id)sender;
 - (void)zoomReset:(id)sender;
@@ -293,6 +295,8 @@ static BOOL g_openPortRequested = NO;
 static BOOL g_portSettingsRequested = NO;
 static BOOL g_toggleConnectRequested = NO;
 static BOOL g_focusFilterRequested = NO;
+static BOOL g_focusInputRequested = NO;
+static BOOL g_sendHistoryRequested = NO;
 static BOOL g_zoomInRequested = NO;
 static BOOL g_zoomOutRequested = NO;
 static BOOL g_zoomResetRequested = NO;
@@ -349,6 +353,16 @@ static BOOL g_colorLocked = NO;
 - (void)focusFilter:(id)sender {
     (void)sender;
     g_focusFilterRequested = YES;
+}
+
+- (void)focusInput:(id)sender {
+    (void)sender;
+    g_focusInputRequested = YES;
+}
+
+- (void)showSendHistory:(id)sender {
+    (void)sender;
+    g_sendHistoryRequested = YES;
 }
 
 - (void)zoomIn:(id)sender {
@@ -437,6 +451,22 @@ BOOL devserial_check_focus_filter_requested(void) {
     return NO;
 }
 
+BOOL devserial_check_focus_input_requested(void) {
+    if (g_focusInputRequested) {
+        g_focusInputRequested = NO;
+        return YES;
+    }
+    return NO;
+}
+
+BOOL devserial_check_send_history_requested(void) {
+    if (g_sendHistoryRequested) {
+        g_sendHistoryRequested = NO;
+        return YES;
+    }
+    return NO;
+}
+
 BOOL devserial_check_zoom_in_requested(void) {
     if (g_zoomInRequested) {
         g_zoomInRequested = NO;
@@ -490,7 +520,10 @@ const char *devserial_get_clipboard_text(void) {
         NSPasteboard *pb = [NSPasteboard generalPasteboard];
         NSString *str = [pb stringForType:NSPasteboardTypeString];
         if (!str) return NULL;
-        return strdup([str UTF8String]);
+        // UTF8String is NULL when the text cannot be converted; strdup(NULL)
+        // would crash.
+        const char *utf8 = [str UTF8String];
+        return utf8 ? strdup(utf8) : NULL;
     }
 }
 
@@ -500,10 +533,75 @@ void devserial_free_clipboard_text(const char *ptr) {
     }
 }
 
+// Frees what `devserial_choose_path` returned. NULL is fine.
+void devserial_free_path(char *ptr) {
+    if (ptr) {
+        free(ptr);
+    }
+}
+
+// Shows a modal open, directory or save panel and returns the chosen path as
+// a malloc'd UTF-8 string, or NULL when the user cancelled or the call cannot
+// be served. The caller releases the string with `devserial_free_path`.
+//
+// kind: 0 = open one file, 1 = choose one directory, 2 = save.
+//
+// In the App Sandbox the panel runs out of process, and the access it grants
+// to the chosen item belongs to this process. AppKit panels belong on the main
+// thread, so any other thread gets NULL instead of a crash.
+char *devserial_choose_path(int kind, const char *title, const char *suggested_name) {
+    if (![NSThread isMainThread] || kind < 0 || kind > 2) {
+        return NULL;
+    }
+    @autoreleasepool {
+        NSSavePanel *panel = nil;
+        if (kind == 2) {
+            panel = [NSSavePanel savePanel];
+        } else {
+            NSOpenPanel *open = [NSOpenPanel openPanel];
+            [open setAllowsMultipleSelection:NO];
+            if (kind == 1) {
+                [open setCanChooseFiles:NO];
+                [open setCanChooseDirectories:YES];
+                [open setCanCreateDirectories:YES];
+            } else {
+                [open setCanChooseFiles:YES];
+                [open setCanChooseDirectories:NO];
+            }
+            panel = open;
+        }
+        if (title && title[0] != '\0') {
+            NSString *message = [NSString stringWithUTF8String:title];
+            if (message) {
+                [panel setMessage:message];
+            }
+        }
+        if (kind == 2 && suggested_name && suggested_name[0] != '\0') {
+            NSString *name = [NSString stringWithUTF8String:suggested_name];
+            if (name) {
+                [panel setNameFieldStringValue:name];
+            }
+        }
+        if ([panel runModal] != NSModalResponseOK) {
+            return NULL;
+        }
+        // fileSystemRepresentation is NULL for a URL that is not a file URL.
+        const char *path = [[panel URL] fileSystemRepresentation];
+        return path ? strdup(path) : NULL;
+    }
+}
+
 void devserial_init_macos_app(const char *version_cstr, const uint8_t *icon_png_data, size_t icon_png_len) {
     @autoreleasepool {
         if (version_cstr && strlen(version_cstr) > 0) {
-            g_version = [NSString stringWithUTF8String:version_cstr];
+            // Built without ARC, so an autoreleased string would be gone after
+            // this pool drains. Own the new one and give up the old one (the
+            // initial literal ignores the release).
+            NSString *version = [[NSString alloc] initWithUTF8String:version_cstr];
+            if (version) {
+                [g_version release];
+                g_version = version;
+            }
         }
 
         [[NSProcessInfo processInfo] setProcessName:@"devserial"];
@@ -730,6 +828,22 @@ void devserial_init_macos_app(const char *version_cstr, const uint8_t *icon_png_
                                                      keyEquivalent:@"f"];
         [filterItem setTarget:g_aboutHandler];
         [editMenu addItem:filterItem];
+
+        // Send Field (Cmd+L): puts the cursor in the send field, as Cmd+L
+        // does with the address field of a browser.
+        NSMenuItem *inputItem = [[NSMenuItem alloc] initWithTitle:@"Send Field"
+                                                           action:@selector(focusInput:)
+                                                    keyEquivalent:@"l"];
+        [inputItem setTarget:g_aboutHandler];
+        [editMenu addItem:inputItem];
+
+        // Send History (Cmd+Y): the searchable list of what was sent, under
+        // the key of Safari's history.
+        NSMenuItem *historyItem = [[NSMenuItem alloc] initWithTitle:@"Send History…"
+                                                             action:@selector(showSendHistory:)
+                                                      keyEquivalent:@"y"];
+        [historyItem setTarget:g_aboutHandler];
+        [editMenu addItem:historyItem];
 
         // ==========================================
         // 4. View Menu (Darstellung)

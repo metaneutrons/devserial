@@ -30,7 +30,14 @@ is not running.
 3. Read what the device said: `devserial read PORT --tail 50`, or search the
    whole history with `devserial search PORT "pattern"` (`--mode regex` for a
    regular expression). Add `--json` when you parse the output.
-4. Send: `devserial write PORT "text" --newline`, or `--hex` for bytes. Control
+   For a binary protocol read the bytes, not the lines:
+   `devserial read PORT --bytes --tail 256` (`serial_read_bytes`) gives the
+   bytes exactly as they arrived, where lines replace what is not UTF-8 and
+   cut a frame at every line ending. Continue with `--after` and the
+   `next_after_id` of the last answer; chunk ids are not line ids.
+4. Send: `devserial write PORT "text" --newline`, or `--hex` for bytes. Text
+   that begins with `0x` is taken as hex unless `--text` (`text: true`) says it
+   is text. Control
    lines with `devserial signal PORT --dtr false`, a reset with
    `devserial macro PORT reset`.
 5. After sending, wait for the answer instead of sleeping:

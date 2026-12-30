@@ -48,6 +48,10 @@ pub enum MenuRequest {
     ZoomReset,
     /// Put the cursor in the filter field.
     FocusFilter,
+    /// Put the cursor in the send field.
+    FocusInput,
+    /// Open the searchable send history.
+    SendHistory,
     /// Toggle semantic colours in the monitor display.
     ToggleColor,
     /// Quit the application, as closing every window would (#114).
@@ -65,6 +69,8 @@ impl MenuRequest {
         Self::ZoomOut,
         Self::ZoomReset,
         Self::FocusFilter,
+        Self::FocusInput,
+        Self::SendHistory,
         Self::ToggleColor,
         Self::Quit,
     ];
@@ -86,6 +92,12 @@ mod macos {
         fn devserial_init_macos_app(version: *const std::ffi::c_char, data: *const u8, len: usize);
         fn devserial_get_clipboard_text() -> *const std::ffi::c_char;
         fn devserial_free_clipboard_text(ptr: *const std::ffi::c_char);
+        fn devserial_choose_path(
+            kind: std::ffi::c_int,
+            title: *const std::ffi::c_char,
+            suggested_name: *const std::ffi::c_char,
+        ) -> *mut std::ffi::c_char;
+        fn devserial_free_path(ptr: *mut std::ffi::c_char);
         fn devserial_check_export_requested() -> bool;
         fn devserial_check_open_port_requested() -> bool;
         fn devserial_check_port_settings_requested() -> bool;
@@ -94,6 +106,8 @@ mod macos {
         fn devserial_check_zoom_out_requested() -> bool;
         fn devserial_check_zoom_reset_requested() -> bool;
         fn devserial_check_focus_filter_requested() -> bool;
+        fn devserial_check_focus_input_requested() -> bool;
+        fn devserial_check_send_history_requested() -> bool;
         fn devserial_check_toggle_color_requested() -> bool;
         fn devserial_check_quit_requested() -> bool;
         fn devserial_update_color_state(color_enabled: bool, locked: bool);
@@ -135,6 +149,32 @@ mod macos {
         }
     }
 
+    /// Show a native panel. `kind` is 0 for an open panel, 1 for a directory
+    /// panel and 2 for a save panel, as `devserial_choose_path` reads it.
+    pub fn choose_path(kind: i32, title: &str, suggested_name: &str) -> Option<std::path::PathBuf> {
+        use std::os::unix::ffi::OsStrExt;
+        // A string with an interior NUL cannot cross as a C string. Neither
+        // is ever one that matters, so that is a refusal, not a truncation.
+        let title = std::ffi::CString::new(title).ok()?;
+        let suggested = std::ffi::CString::new(suggested_name).ok()?;
+        // SAFETY: see the block contract. Both strings outlive the call. The
+        // helper returns NULL off the main thread and on cancel; otherwise it
+        // hands out a NUL-terminated allocation that is copied and freed here
+        // and never escapes as a pointer.
+        #[allow(unsafe_code)]
+        unsafe {
+            let ptr = devserial_choose_path(kind, title.as_ptr(), suggested.as_ptr());
+            if ptr.is_null() {
+                return None;
+            }
+            let path = std::path::PathBuf::from(std::ffi::OsStr::from_bytes(
+                std::ffi::CStr::from_ptr(ptr).to_bytes(),
+            ));
+            devserial_free_path(ptr);
+            Some(path)
+        }
+    }
+
     pub fn take_menu_request(request: MenuRequest) -> bool {
         // SAFETY: see the block contract. These are argument-free predicates
         // that clear a flag inside the helper.
@@ -149,10 +189,17 @@ mod macos {
                 MenuRequest::ZoomOut => devserial_check_zoom_out_requested(),
                 MenuRequest::ZoomReset => devserial_check_zoom_reset_requested(),
                 MenuRequest::FocusFilter => devserial_check_focus_filter_requested(),
+                MenuRequest::FocusInput => devserial_check_focus_input_requested(),
+                MenuRequest::SendHistory => devserial_check_send_history_requested(),
                 MenuRequest::ToggleColor => devserial_check_toggle_color_requested(),
                 MenuRequest::Quit => devserial_check_quit_requested(),
             }
         }
+    }
+
+    /// The Mac has no on-screen keyboard whose Return goes missing.
+    pub const fn take_soft_returns() -> u32 {
+        0
     }
 
     pub fn update_color_state(color_enabled: bool, locked: bool) {
@@ -180,7 +227,67 @@ mod macos {
     }
 }
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+mod ios {
+    use super::{EditState, MenuRequest};
+
+    // SAFETY CONTRACT for the block: these symbols are implemented in
+    // `ios/App/SceneBridge.m`, which the app target compiles and links with
+    // this library. They take no arguments and clear a flag that a key
+    // command of the app's view controller set.
+    #[allow(unsafe_code)]
+    unsafe extern "C" {
+        fn devserial_ios_take_focus_filter() -> bool;
+        fn devserial_ios_take_focus_input() -> bool;
+        fn devserial_ios_take_send_history() -> bool;
+        fn devserial_ios_take_returns() -> u32;
+    }
+
+    pub const fn init_app(_icon_png: &'static [u8], _version: &str) {}
+
+    pub const fn clipboard_text() -> Option<String> {
+        None
+    }
+
+    pub const fn choose_path(
+        _kind: i32,
+        _title: &str,
+        _suggested_name: &str,
+    ) -> Option<std::path::PathBuf> {
+        None
+    }
+
+    /// The key commands iPadOS lists while Cmd is held. They take their keys
+    /// before the window sees them, so they arrive here as requests.
+    pub fn take_menu_request(request: MenuRequest) -> bool {
+        // SAFETY: see the block contract.
+        #[allow(unsafe_code)]
+        unsafe {
+            match request {
+                MenuRequest::FocusFilter => devserial_ios_take_focus_filter(),
+                MenuRequest::FocusInput => devserial_ios_take_focus_input(),
+                MenuRequest::SendHistory => devserial_ios_take_send_history(),
+                _ => false,
+            }
+        }
+    }
+
+    /// Return presses of the on-screen keyboard, which the scene bridge
+    /// takes out of the typed text because egui would drop them.
+    pub fn take_soft_returns() -> u32 {
+        // SAFETY: see the block contract.
+        #[allow(unsafe_code)]
+        unsafe {
+            devserial_ios_take_returns()
+        }
+    }
+
+    pub const fn update_color_state(_color_enabled: bool, _locked: bool) {}
+
+    pub const fn update_edit_state(_state: EditState) {}
+}
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 mod fallback {
     use super::{EditState, MenuRequest};
 
@@ -190,8 +297,20 @@ mod fallback {
         None
     }
 
+    pub const fn choose_path(
+        _kind: i32,
+        _title: &str,
+        _suggested_name: &str,
+    ) -> Option<std::path::PathBuf> {
+        None
+    }
+
     pub const fn take_menu_request(_request: MenuRequest) -> bool {
         false
+    }
+
+    pub const fn take_soft_returns() -> u32 {
+        0
     }
 
     pub const fn update_color_state(_color_enabled: bool, _locked: bool) {}
@@ -202,7 +321,10 @@ mod fallback {
 #[cfg(target_os = "macos")]
 use macos as imp;
 
-#[cfg(not(target_os = "macos"))]
+#[cfg(target_os = "ios")]
+use ios as imp;
+
+#[cfg(not(any(target_os = "macos", target_os = "ios")))]
 use fallback as imp;
 
 // The wrappers below cannot be const: on macOS `imp` is the Objective-C
@@ -231,6 +353,51 @@ pub fn clipboard_text() -> Option<String> {
     imp::clipboard_text()
 }
 
+/// What a native path panel asks the user for.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PathChoice {
+    /// One existing file to read.
+    OpenFile,
+    /// One existing folder, which the panel can also create.
+    Directory,
+    /// One file to write, named by the user, with a suggested name.
+    Save,
+}
+
+impl PathChoice {
+    /// The number the native helper takes for this kind of panel.
+    const fn code(self) -> i32 {
+        match self {
+            Self::OpenFile => 0,
+            Self::Directory => 1,
+            Self::Save => 2,
+        }
+    }
+}
+
+/// Show the system's open, folder or save panel and wait for the answer.
+///
+/// Returns `None` when the user cancels, when the platform has no such panel
+/// (see [`has_path_dialog`]) and when the call does not come from the main
+/// thread, which `AppKit` requires. `suggested_name` only matters for
+/// [`PathChoice::Save`]. In the App Sandbox the chosen item is the only thing
+/// outside the container this process may then read or write.
+#[must_use]
+#[allow(clippy::missing_const_for_fn)]
+pub fn choose_path(
+    kind: PathChoice,
+    title: &str,
+    suggested_name: &str,
+) -> Option<std::path::PathBuf> {
+    imp::choose_path(kind.code(), title, suggested_name)
+}
+
+/// Whether [`choose_path`] can show a panel on this build.
+#[must_use]
+pub const fn has_path_dialog() -> bool {
+    cfg!(target_os = "macos")
+}
+
 /// Consume a pending native menu request.
 ///
 /// Returns `true` exactly once per menu activation.
@@ -238,6 +405,16 @@ pub fn clipboard_text() -> Option<String> {
 #[allow(clippy::missing_const_for_fn)]
 pub fn take_menu_request(request: MenuRequest) -> bool {
     imp::take_menu_request(request)
+}
+
+/// Consume the Return presses of an on-screen keyboard that the window
+/// toolkit did not deliver as key presses.
+///
+/// Only iOS and iPadOS have such presses; elsewhere this is always zero.
+#[must_use]
+#[allow(clippy::missing_const_for_fn)]
+pub fn take_soft_returns() -> u32 {
+    imp::take_soft_returns()
 }
 
 /// Publish the monitor colour setting and whether the native control is locked.
@@ -289,6 +466,10 @@ mod tests {
             MenuRequest::ZoomOut => ("devserial_check_zoom_out_requested", "zoomOut:"),
             MenuRequest::ZoomReset => ("devserial_check_zoom_reset_requested", "zoomReset:"),
             MenuRequest::FocusFilter => ("devserial_check_focus_filter_requested", "focusFilter:"),
+            MenuRequest::FocusInput => ("devserial_check_focus_input_requested", "focusInput:"),
+            MenuRequest::SendHistory => {
+                ("devserial_check_send_history_requested", "showSendHistory:")
+            }
             MenuRequest::ToggleColor => ("devserial_check_toggle_color_requested", "toggleColor:"),
             MenuRequest::Quit => ("devserial_check_quit_requested", "quitApp:"),
         }

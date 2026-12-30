@@ -192,10 +192,10 @@ pub enum Command {
         /// Serial port path
         port: String,
         /// Number of recent lines to read (from the end)
-        #[arg(short, long)]
+        #[arg(short, long, conflicts_with_all = ["from", "after"])]
         tail: Option<u32>,
         /// Starting line ID (1-based, negative counts from the end)
-        #[arg(long, allow_hyphen_values = true)]
+        #[arg(long, allow_hyphen_values = true, conflicts_with = "after")]
         from: Option<i64>,
         /// Read lines after this ID (exclusive)
         #[arg(long)]
@@ -203,9 +203,10 @@ pub enum Command {
         /// Only lines newer than this RFC 3339 timestamp
         #[arg(long, value_name = "RFC3339")]
         since: Option<String>,
-        /// Maximum number of lines to read
-        #[arg(short, long, default_value_t = crate::protocol::DEFAULT_READ_LIMIT)]
-        limit: u32,
+        /// Maximum number of lines to read [default: 100, or the --tail
+        /// value when that is given]
+        #[arg(short, long)]
+        limit: Option<u32>,
         /// Wait up to this many milliseconds for new data
         #[arg(long, default_value_t = 0)]
         wait_ms: u64,
@@ -221,6 +222,18 @@ pub enum Command {
         /// Show terminal control codes as received instead of interpreting them
         #[arg(long)]
         raw: bool,
+        /// Read the bytes as they arrived instead of lines, as a dump, as hex
+        /// or as the bytes themselves. --tail and --limit then count bytes,
+        /// and --after takes the id of a chunk (shown by --json)
+        #[arg(
+            long,
+            value_enum,
+            value_name = "FORMAT",
+            num_args = 0..=1,
+            default_missing_value = "dump",
+            conflicts_with_all = ["from", "raw"]
+        )]
+        bytes: Option<output::BytesFormat>,
     },
 
     /// Write data to a serial port (reads from stdin if data is omitted or '-')
@@ -232,6 +245,10 @@ pub enum Command {
         /// Treat data as hex-encoded bytes (e.g. "0x0D0A" or "414243")
         #[arg(long)]
         hex: bool,
+        /// Send data as the text it is, even when it starts with "0x"
+        /// (without this, such data is decoded as hex)
+        #[arg(long, conflicts_with = "hex")]
+        text: bool,
         /// Append a newline (\r\n) to the data
         #[arg(short, long)]
         newline: bool,

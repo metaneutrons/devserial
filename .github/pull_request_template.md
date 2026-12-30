@@ -37,3 +37,13 @@ expected reason, otherwise the check has only ever seen good input.
 - [ ] No AI attribution trailer in any commit, in the title or in this body
 - [ ] Documentation matches the new behaviour, README included where it makes a claim
 - [ ] A new embedded asset carries its licence in `THIRD-PARTY-NOTICES.md`, `licenses/` and every packaging channel
+
+## Contribution licence
+
+External pull request authors, commit authors, and named co-authors post the
+following as an unedited comment from their own GitHub account:
+
+`I accept CONTRIBUTION-LICENSE v1 and license my contribution to this pull request under Apache-2.0.`
+
+See [CONTRIBUTING.md](https://github.com/metaneutrons/devserial/blob/main/CONTRIBUTING.md) for commit sign-offs and
+disclosure of third-party or AI-assisted material.

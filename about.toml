@@ -1,0 +1,92 @@
+# cargo-about. Builds THIRD-PARTY-LICENSES.txt, the licence texts of the Rust
+# crates that are linked into a release binary. The texts have to accompany the
+# binary (MIT, BSD, ISC, Apache-2.0, MPL-2.0, Unicode-3.0 and others require it),
+# and cargo-about reads them from the crate sources, so the file cannot drift
+# from Cargo.lock. The release workflow generates it; CI runs the same command
+# with --fail so a dependency with an unaccepted or undetectable licence stops
+# the pull request that adds it.
+#
+# Generate it with the feature set a release builds:
+#
+#   cargo about generate --locked --fail --no-default-features --features full \
+#     --output-file licenses/THIRD-PARTY-LICENSES.txt about.hbs
+#
+# The iOS library has its own lock file and dependency set:
+#
+#   cargo about generate --locked --fail --manifest-path ios/rust/Cargo.toml \
+#     --output-file licenses/THIRD-PARTY-LICENSES.txt about.hbs
+
+# Has to stay in step with [licenses] allow in deny.toml. cargo-deny judges the
+# policy, cargo-about only supplies the texts, and a licence that only one of
+# the two accepts would be a gap in one of them.
+accepted = [
+    "GPL-3.0-or-later",
+    "LGPL-3.0-or-later",
+    "MIT",
+    "Apache-2.0",
+    "Apache-2.0 WITH LLVM-exception",
+    "BSD-2-Clause",
+    "BSD-3-Clause",
+    "ISC",
+    "MPL-2.0",
+    "Unicode-3.0",
+    "Zlib",
+    "BSL-1.0",
+    "OFL-1.1",
+    "Ubuntu-font-1.0",
+]
+
+# The platforms the release workflow builds (the `targets` list in
+# .github/workflows/release.yml). Without this, cargo-about would list crates
+# that are only pulled in for platforms no release is built for, such as
+# accesskit_unix (see deny.toml).
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "x86_64-unknown-linux-musl",
+    "aarch64-unknown-linux-gnu",
+    "aarch64-unknown-linux-musl",
+    "x86_64-apple-darwin",
+    "aarch64-apple-darwin",
+    "x86_64-pc-windows-msvc",
+    "aarch64-pc-windows-msvc",
+    # The iOS app, built from ios/rust.
+    "aarch64-apple-ios",
+]
+
+# Neither test code nor build scripts end up in the shipped binary.
+ignore-dev-dependencies = true
+ignore-build-dependencies = true
+
+# Crate-specific tables have to come last.
+#
+# ring: without this, cargo-about scans the source files and lists ring under
+# about twenty copies of per-file header comments. The crate's own files say
+# what applies (read from ring 0.17.14: Cargo.toml has `Apache-2.0 AND ISC`,
+# LICENSE points to LICENSE-BoringSSL for the Apache-2.0 code and to
+# LICENSE-other-bits for the ISC code, and to the two files under
+# src/polyfill/once_cell for the code taken from once_cell). The checksums pin
+# the clarification to these files: when ring changes them, cargo-about
+# ignores this table, falls back to the scan and the output is noisier but
+# still complete.
+[ring.clarify]
+license = "Apache-2.0 AND ISC AND MIT"
+
+[[ring.clarify.files]]
+path = "LICENSE-BoringSSL"
+license = "Apache-2.0"
+checksum = "005fc765ddc5115da796cca915baa9557abae13ff35e0a47c47affc56f6c414d"
+
+[[ring.clarify.files]]
+path = "LICENSE-other-bits"
+license = "ISC"
+checksum = "f025ccfb7dfb6bdfedc75ca0f67acc69e6fb4998143d834f7c2f38a29989680f"
+
+[[ring.clarify.files]]
+path = "src/polyfill/once_cell/LICENSE-MIT"
+license = "MIT"
+checksum = "6ee2ed6c77710de911761acd5fc1ad1da00f476beb1a7ef27e78c2d1858deafc"
+
+[[ring.clarify.files]]
+path = "src/polyfill/once_cell/LICENSE-APACHE"
+license = "Apache-2.0"
+checksum = "a60eea817514531668d7e00765731449fe14d059d3249e0bc93b36de45f759f2"

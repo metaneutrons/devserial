@@ -99,12 +99,24 @@ impl IpcServer {
     ///
     /// # Errors
     /// Returns an error if the endpoint cannot be bound.
-    pub async fn run(
+    pub async fn run(&self, shutdown_rx: broadcast::Receiver<()>) -> Result<(), std::io::Error> {
+        let listener = transport::Listener::bind(&self.endpoint).await?;
+        self.run_on(listener, shutdown_rx).await
+    }
+
+    /// Run the accept loop on an endpoint that is already bound.
+    ///
+    /// The daemon binds before it opens any port. Of two daemons started at
+    /// the same moment only one gets the endpoint, and the other must learn
+    /// that before it reads from the devices the first one holds.
+    ///
+    /// # Errors
+    /// Returns an error if serving fails.
+    pub async fn run_on(
         &self,
+        mut listener: transport::Listener,
         mut shutdown_rx: broadcast::Receiver<()>,
     ) -> Result<(), std::io::Error> {
-        let mut listener = transport::Listener::bind(&self.endpoint).await?;
-
         if let Some(parent) = self.pid_path.parent()
             && !parent.as_os_str().is_empty()
         {
@@ -384,7 +396,8 @@ impl Drop for LeaseKeeper {
 pub struct IpcClient {
     endpoint: PathBuf,
     next_id: Arc<AtomicU64>,
-    timeout: Duration,
+    /// `None` waits as long as the request can take; see [`Self::send`].
+    timeout: Option<Duration>,
     config_path: Option<PathBuf>,
     remote: Option<Arc<crate::remote::RemoteTarget>>,
 }
@@ -396,7 +409,7 @@ impl IpcClient {
         Self {
             endpoint,
             next_id: Arc::new(AtomicU64::new(1)),
-            timeout: DEFAULT_REQUEST_TIMEOUT,
+            timeout: None,
             config_path: None,
             remote: None,
         }
@@ -425,10 +438,10 @@ impl IpcClient {
         )
     }
 
-    /// Set the response timeout.
+    /// Set one response timeout for every request, whatever it is.
     #[must_use]
     pub const fn with_timeout(mut self, timeout: Duration) -> Self {
-        self.timeout = timeout;
+        self.timeout = Some(timeout);
         self
     }
 
@@ -459,9 +472,16 @@ impl IpcClient {
     /// Returns an error if the daemon is unreachable, times out, or reports a
     /// failure.
     pub async fn send(&self, payload: RequestPayload) -> Result<ResponsePayload, IpcError> {
-        tokio::time::timeout(self.timeout, self.exchange(payload))
+        // Without a timeout of its own the client waits as long as the
+        // request can take. A flash or a file transfer runs for minutes; a
+        // client that gave up after the default would report a failure while
+        // the daemon went on writing to the device.
+        let timeout = self
+            .timeout
+            .unwrap_or_else(|| crate::engine::remote_timeout(&payload));
+        tokio::time::timeout(timeout, self.exchange(payload))
             .await
-            .unwrap_or(Err(IpcError::Timeout(self.timeout)))
+            .unwrap_or(Err(IpcError::Timeout(timeout)))
     }
 
     async fn exchange(&self, payload: RequestPayload) -> Result<ResponsePayload, IpcError> {
@@ -649,6 +669,15 @@ impl IpcClient {
             .stderr(std::process::Stdio::null());
         if let Some(config) = &self.config_path {
             cmd.env(paths::ENV_CONFIG, config);
+        }
+
+        // The daemon outlives the command that starts it. In the process
+        // group of that command it would get the Ctrl+C meant for the
+        // command, and the capture would end with it.
+        #[cfg(unix)]
+        {
+            use std::os::unix::process::CommandExt;
+            cmd.process_group(0);
         }
 
         // Windows needs two things Stdio::null() does not provide.

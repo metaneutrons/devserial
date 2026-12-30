@@ -64,6 +64,27 @@ pub(crate) fn check_receive_growth(
 /// Read a single byte with a timeout.
 ///
 /// Shared by all three protocols so their timeout behaviour cannot drift.
+/// How long a peer may take to deliver a block it has begun. Generous enough
+/// for a 1 KiB block at 300 baud, and short against the alternative: a peer
+/// that goes silent in the middle of a block would otherwise hold the
+/// transfer, and with it the port, for ever.
+pub(crate) const BLOCK_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Fill `buf` from the stream, or give up after [`BLOCK_TIMEOUT`].
+pub(crate) async fn read_block<S>(stream: &mut S, buf: &mut [u8]) -> Result<(), String>
+where
+    S: AsyncRead + Unpin,
+{
+    match tokio::time::timeout(BLOCK_TIMEOUT, stream.read_exact(buf)).await {
+        Ok(Ok(_)) => Ok(()),
+        Ok(Err(e)) => Err(format!("I/O error: {e}")),
+        Err(_) => Err(format!(
+            "the other side stopped sending in the middle of a block ({} seconds without data)",
+            BLOCK_TIMEOUT.as_secs()
+        )),
+    }
+}
+
 pub(crate) async fn read_byte_with_timeout<S>(
     stream: &mut S,
     timeout: Duration,
