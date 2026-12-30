@@ -4,6 +4,14 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.2.27](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.26...devserial-v0.2.27) (2026-12-30)
+
+
+### Bug Fixes
+
+* **appstore:** declare the bundled SSH encryption for export compliance ([#216](https://github.com/metaneutrons/devserial/issues/216)) ([6ea474a](https://github.com/metaneutrons/devserial/commit/6ea474a260c720443cf647788eb81a12befc7cf7))
+* **release:** serve Sparkle ZIPs from GitHub and preserve legacy feeds ([#242](https://github.com/metaneutrons/devserial/issues/242)) ([bb15be4](https://github.com/metaneutrons/devserial/commit/bb15be4c4442a7a224d7c5313bb43f12961eeab5))
+
 ## [0.2.26](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.25...devserial-v0.2.26) (2026-12-27)
 
 
