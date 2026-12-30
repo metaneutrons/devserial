@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Sign a notarized app ZIP and publish it to a guarded R2 Sparkle feed.
+"""Sign the GitHub release ZIP and publish only the Sparkle appcast to R2.
 
 The GitHub release must already be staged. The caller promotes it to Latest
 only after this publisher and the other package channels have succeeded.
@@ -24,7 +24,9 @@ import zipfile
 
 PRODUCT = "devserial"
 BUCKET = "devserial-updates"
-HOST = "devserial.metaneutrons.cc"
+BASE = "https://updates.metaneutrons.cc/devserial"
+LEGACY_BASE = "https://devserial.metaneutrons.cc"
+PUBLIC_BASES = (BASE, LEGACY_BASE)
 ACCOUNT = "75c542b89c574c484445811558435ba7"
 APP = "devserial.app"
 MIN_SYSTEM = "12.0.0"
@@ -98,12 +100,17 @@ def current_object(client, key, limit):
     return data, response["ETag"]
 
 
+def release_url(version, archive_name):
+    return (f"https://github.com/metaneutrons/devserial/releases/download/"
+            f"devserial-v{version}/{archive_name}")
+
+
 def feed_with_item(previous, version, archive_name, signature_text, length):
     if previous is None:
         root = ET.Element("rss", {"version": "2.0"})
         channel = ET.SubElement(root, "channel")
         ET.SubElement(channel, "title").text = f"{PRODUCT} updates"
-        ET.SubElement(channel, "link").text = f"https://{HOST}/appcast.xml"
+        ET.SubElement(channel, "link").text = f"{BASE}/appcast.xml"
         ET.SubElement(channel, "description").text = f"Signed {PRODUCT} macOS releases"
     else:
         require(len(previous) <= 1_000_000, "existing appcast is too large")
@@ -113,7 +120,7 @@ def feed_with_item(previous, version, archive_name, signature_text, length):
         channels = root.findall("channel")
         require(len(channels) == 1, "existing appcast has an invalid channel count")
         channel = channels[0]
-        require(channel.findtext("link") == f"https://{HOST}/appcast.xml",
+        require(channel.findtext("link") in {f"{base}/appcast.xml" for base in PUBLIC_BASES},
                 "existing appcast belongs to another host")
     existing = [item for item in channel.findall("item")
                 if item.findtext(f"{{{SPARKLE}}}version") == version]
@@ -121,7 +128,8 @@ def feed_with_item(previous, version, archive_name, signature_text, length):
         require(len(existing) == 1, "duplicate version in existing appcast")
         enclosure = existing[0].find("enclosure")
         require(enclosure is not None and
-                enclosure.get("url") == f"https://{HOST}/{archive_name}" and
+                enclosure.get("url") in ({f"{base}/{archive_name}" for base in PUBLIC_BASES}
+                                         | {release_url(version, archive_name)}) and
                 enclosure.get(f"{{{SPARKLE}}}edSignature") == signature_text and
                 enclosure.get("length") == str(length),
                 "published version conflicts with current release")
@@ -143,10 +151,12 @@ def feed_with_item(previous, version, archive_name, signature_text, length):
     ET.SubElement(item, "pubDate").text = datetime.now(timezone.utc).strftime(
         "%a, %d %b %Y %H:%M:%S +0000")
     ET.SubElement(item, "enclosure", {
-        "url": f"https://{HOST}/{archive_name}",
+        "url": release_url(version, archive_name),
         f"{{{SPARKLE}}}edSignature": signature_text,
         "length": str(length), "type": "application/octet-stream",
     })
+    # Preserve older enclosures, including legacy R2 URLs.
+    channel.find("link").text = f"{BASE}/appcast.xml"
     channel.insert(3, item)
     return ET.tostring(root, encoding="utf-8", xml_declaration=True), False
 
@@ -168,7 +178,26 @@ def public_digest(url, expected):
             pass
         if attempt < 11:
             time.sleep(5)
-    raise ValueError("public R2 bytes differ from the staged release")
+    raise ValueError("public bytes differ from the staged release")
+
+
+def publish(client, version, archive_name, signed, archive):
+    old = current_object(client, "appcast.xml", 1_000_000)
+    feed, unchanged = feed_with_item(
+        old[0] if old else None, version, archive_name, signed, len(archive))
+    # Follow the same public GitHub redirects as Sparkle, without a token.
+    public_digest(release_url(version, archive_name), archive)
+    if not unchanged:
+        condition = {"IfMatch": old[1]} if old else {"IfNoneMatch": "*"}
+        client.put_object(Bucket=BUCKET, Key="appcast.xml", Body=feed,
+                          ContentType="application/xml; charset=utf-8",
+                          CacheControl="no-cache", **condition)
+    stored = current_object(client, "appcast.xml", 1_000_000)
+    require(stored is not None and stored[0] == feed, "R2 appcast read-back failed")
+    for base in PUBLIC_BASES:
+        public_digest(f"{base}/appcast.xml", feed)
+    public_digest(release_url(version, archive_name), archive)
+    return feed, unchanged
 
 
 def main():
@@ -187,7 +216,7 @@ def main():
     require(info["CFBundleIdentifier"] == "com.metaneutrons.devserial", "wrong app identity")
     require(info["CFBundleVersion"] == args.version and
             info["CFBundleShortVersionString"] == args.version, "app version mismatch")
-    require(info["SUFeedURL"] == f"https://{HOST}/appcast.xml", "wrong feed URL")
+    require(info["SUFeedURL"] == f"{BASE}/appcast.xml", "wrong feed URL")
     private = os.environ["SPARKLE_ED_PRIVATE_KEY"].strip()
     signed, archive = signature(args.archive, args.signer, private, info["SUPublicEDKey"])
     client = boto3.client(
@@ -195,27 +224,7 @@ def main():
         region_name="auto", aws_access_key_id=os.environ["R2_ACCESS_KEY_ID"],
         aws_secret_access_key=os.environ["R2_SECRET_ACCESS_KEY"],
         config=Config(signature_version="s3v4"))
-    archive_name = args.archive.name
-    old = current_object(client, "appcast.xml", 1_000_000)
-    feed, unchanged = feed_with_item(
-        old[0] if old else None, args.version, archive_name, signed, len(archive))
-    remote_archive = current_object(client, archive_name, 512 * 1024 * 1024)
-    if remote_archive is None:
-        client.put_object(Bucket=BUCKET, Key=archive_name, Body=archive,
-                          ContentType="application/zip",
-                          CacheControl="public, max-age=31536000, immutable",
-                          IfNoneMatch="*")
-    else:
-        require(remote_archive[0] == archive, "R2 archive conflicts with staged bytes")
-    public_digest(f"https://{HOST}/{archive_name}", archive)
-    if not unchanged:
-        condition = {"IfMatch": old[1]} if old else {"IfNoneMatch": "*"}
-        client.put_object(Bucket=BUCKET, Key="appcast.xml", Body=feed,
-                          ContentType="application/xml; charset=utf-8",
-                          CacheControl="no-cache", **condition)
-    stored = current_object(client, "appcast.xml", 1_000_000)
-    require(stored is not None and stored[0] == feed, "R2 appcast read-back failed")
-    public_digest(f"https://{HOST}/appcast.xml", feed)
+    feed, unchanged = publish(client, args.version, args.archive.name, signed, archive)
     print(json.dumps({"product": PRODUCT, "version": args.version,
                       "archive_sha256": hashlib.sha256(archive).hexdigest(),
                       "feed_sha256": hashlib.sha256(feed).hexdigest(),

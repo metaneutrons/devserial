@@ -135,7 +135,7 @@ done
 # The only keys in which the variants differ.
 if [[ "$variant" == direct ]]; then
   variant_keys='	<key>SUFeedURL</key>
-	<string>https://devserial.metaneutrons.cc/appcast.xml</string>
+	<string>https://updates.metaneutrons.cc/devserial/appcast.xml</string>
 	<key>SUPublicEDKey</key>
 	<string>FrwLhvSMcMvuRFsyivyt5Vf59lVHekpT9NRaY8iRyAQ=</string>
 	<key>SUEnableAutomaticChecks</key>

@@ -1375,7 +1375,7 @@ jobs:
           fi
           echo "the AUR accepts the key"
 
-      # The App installation is restricted to metaneutrons/apt-archive. The
+      # The App installation is restricted to metaneutrons/release-hub. The
       # token needs Actions write only to dispatch its publish workflow; the
       # signing key and R2 credentials remain in the archive repository.
       - name: Mint a token from the archive dispatch App
@@ -1385,7 +1385,7 @@ jobs:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
           owner: metaneutrons
-          repositories: apt-archive
+          repositories: release-hub
           permission-actions: write
 
       - name: The archive workflow is dispatchable
@@ -1393,7 +1393,7 @@ jobs:
           GH_TOKEN: ${{ steps.archive-token.outputs.token }}
         run: |
           set -euo pipefail
-          state=$(gh api repos/metaneutrons/apt-archive/actions/workflows/publish.yml --jq .state)
+          state=$(gh api repos/metaneutrons/release-hub/actions/workflows/publish.yml --jq .state)
           if [[ "$state" != active ]]; then
             echo "::error::preflight-apt: the archive publish workflow is $state, not active"
             exit 1
@@ -1652,10 +1652,13 @@ jobs:
           for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
             [[ -n "${!name:-}" ]] || { echo "::error::missing Sparkle configuration: $name"; exit 1; }
           done
-          status=$(curl --silent --show-error --output /dev/null \
-            --write-out '%{http_code}' https://devserial.metaneutrons.cc/appcast.xml)
-          [[ "$status" == 200 || "$status" == 404 ]] || {
-            echo "::error::Sparkle host returned HTTP $status"; exit 1; }
+          for feed in https://devserial.metaneutrons.cc/appcast.xml \
+                      https://updates.metaneutrons.cc/devserial/appcast.xml; do
+            status=$(curl --silent --show-error --retry 3 --max-time 30 --output /dev/null \
+              --write-out '%{http_code}' "$feed")
+            [[ "$status" == 200 ]] || {
+              echo "::error::Sparkle feed $feed returned HTTP $status"; exit 1; }
+          done
           python3 - <<'PY'
           import boto3, os
           from botocore.config import Config
@@ -2197,7 +2200,7 @@ jobs:
           client-id: ${{ vars.ARCHIVE_DISPATCH_CLIENT_ID }}
           private-key: ${{ secrets.ARCHIVE_DISPATCH_PRIVATE_KEY }}
           owner: metaneutrons
-          repositories: apt-archive
+          repositories: release-hub
           permission-actions: write
 
       - name: Ask the archive to import this release
@@ -2206,7 +2209,7 @@ jobs:
         run: |
           set -euo pipefail
           jq -n '{ref:"main",inputs:{domain:"metaneutrons.cc",project:"devserial"}}' \
-            | gh api repos/metaneutrons/apt-archive/actions/workflows/publish.yml/dispatches --input -
+            | gh api repos/metaneutrons/release-hub/actions/workflows/publish.yml/dispatches --input -
           echo "::notice::dispatched the devserial APT import"
 
       - name: Verify both public package indexes and payloads

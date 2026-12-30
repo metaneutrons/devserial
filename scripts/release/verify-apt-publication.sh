@@ -94,7 +94,7 @@ while :; do
     amd64=$(resolve_arch amd64) && arm64=$(resolve_arch arm64) && break
   fi
   if (( SECONDS >= deadline )); then
-    die "the archive did not serve devserial ${expected_version} on both architectures within ${timeout_seconds}s; inspect the apt-archive publish workflow"
+    die "the archive did not serve devserial ${expected_version} on both architectures within ${timeout_seconds}s; inspect the release-hub publish workflow"
   fi
   echo "archive has not converged to devserial ${expected_version} (attempt ${attempt}); retrying in ${delay}s"
   remaining=$((deadline - SECONDS))
