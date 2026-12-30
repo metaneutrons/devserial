@@ -1413,6 +1413,11 @@ jobs:
         with:
           name: candidate
           path: candidate
+      - name: Install runtime dependencies declared by devserial-bin
+        run: |
+          set -euo pipefail
+          # Do not assume the base-devel image includes gcc-libs.
+          pacman -Syu --noconfirm --needed glibc gcc-libs
       - name: makepkg, then install and run what it produced
         env:
           VERSION: ${{ needs.metadata.outputs.version }}
@@ -1474,7 +1479,7 @@ jobs:
         run: |
           set -euo pipefail
           pacman -Syu --noconfirm --needed \
-            base-devel git rust cargo-about namcap \
+            base-devel git rust cargo-about namcap glibc gcc-libs \
             libxcb libxkbcommon libx11 wayland libgl
       - name: makepkg from the tagged sources, then install and run the result
         run: |
