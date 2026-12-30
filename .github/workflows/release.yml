@@ -1652,10 +1652,13 @@ jobs:
           for name in R2_ACCESS_KEY_ID R2_SECRET_ACCESS_KEY; do
             [[ -n "${!name:-}" ]] || { echo "::error::missing Sparkle configuration: $name"; exit 1; }
           done
-          status=$(curl --silent --show-error --output /dev/null \
-            --write-out '%{http_code}' https://devserial.metaneutrons.cc/appcast.xml)
-          [[ "$status" == 200 || "$status" == 404 ]] || {
-            echo "::error::Sparkle host returned HTTP $status"; exit 1; }
+          for feed in https://devserial.metaneutrons.cc/appcast.xml \
+                      https://updates.metaneutrons.cc/devserial/appcast.xml; do
+            status=$(curl --silent --show-error --retry 3 --max-time 30 --output /dev/null \
+              --write-out '%{http_code}' "$feed")
+            [[ "$status" == 200 ]] || {
+              echo "::error::Sparkle feed $feed returned HTTP $status"; exit 1; }
+          done
           python3 - <<'PY'
           import boto3, os
           from botocore.config import Config
