@@ -81,12 +81,13 @@ by side, and the bundle carries the same program as the archives, fused into one
 universal binary.
 
 The app requires macOS 12 or newer. Its native app menu includes **Check for
-Updates…**; Sparkle checks the signed feed at
-[`devserial.metaneutrons.cc/appcast.xml`](https://devserial.metaneutrons.cc/appcast.xml)
-daily. The Homebrew cask acknowledges in-app updates; the CLI formula is
-updated separately through Homebrew. The feed becomes available with the first
-Sparkle-enabled release. The [update and signing procedure](docs/sparkle-updates.md) describes the
-release boundary.
+Updates…**. Sparkle checks the
+[macOS update feed](https://updates.metaneutrons.cc/devserial/appcast.xml)
+daily. The [original feed](https://devserial.metaneutrons.cc/appcast.xml)
+remains available for earlier builds. GitHub Releases hosts the signed ZIPs.
+The Homebrew cask supports in-app updates.
+Update the CLI formula separately through Homebrew.
+See the [update and signing procedure](docs/sparkle-updates.md).
 
 The bundle is notarized and the ticket is stapled, so Gatekeeper accepts it
 without a network. The plain archives below are **not** notarized; on macOS
