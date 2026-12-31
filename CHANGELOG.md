@@ -4,6 +4,13 @@ The entries up to 0.1.13 were written in German and translated afterwards. The
 commits and pull requests they link to still carry their original subjects,
 which is why a link may lead somewhere that reads differently.
 
+## [0.3.0](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.29...devserial-v0.3.0) (2026-12-31)
+
+
+### Features
+
+* **apple:** integrate native SwiftUI clients and verify release versions ([#249](https://github.com/metaneutrons/devserial/issues/249)) ([2b04843](https://github.com/metaneutrons/devserial/commit/2b04843754f8a3ee9266f6528e2c5621b43add3d))
+
 ## [0.2.29](https://github.com/metaneutrons/devserial/compare/devserial-v0.2.28...devserial-v0.2.29) (2026-12-30)
 
 
