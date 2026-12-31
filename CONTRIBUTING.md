@@ -190,6 +190,12 @@ An embedded asset with its own licence goes into
 `licenses/`, and both into every packaging channel. `deny.toml` needs the
 licence in its allow list as well.
 
+The macOS bundle icon is authored in `resources/devserial.icon`. The bundle
+script compiles it with Apple's `actool` for both the notarized and App Store
+variants, which supplies the asset catalog, the `.icns` fallback and the icon
+keys in `Info.plist`. Other platforms and standalone macOS development runs
+continue to use the embedded PNG at runtime.
+
 ## Licences of Rust dependencies
 
 The licence texts of the crates linked into a release are generated, not

@@ -217,6 +217,55 @@ The toolchain is pinned in `rust-toolchain.toml` and rustup installs that versio
 
 ## The GUI monitor
 
+### Apple platforms
+
+SwiftUI is the default on macOS 12 and later. iPhone and iPad use the
+same SwiftUI views with an iOS 18 deployment target. Linux and Windows
+use egui. The [Apple build guide](apple/README.md) covers Xcode,
+localization and the boundary between the native UI and Rust.
+
+An optional [USBDriverKit development build](docs/ipad-usb.md) adds direct
+USB serial on M-series iPads. It requires separate signing capabilities
+and physical qualification. The regular mobile build stays network-based.
+
+On macOS, choose a local port or enter a remote host. On iPhone and iPad,
+use a remote daemon or the built-in demo. Select **Find nearby hosts**,
+choose the daemon, then pair by code or use an existing pairing. The native
+console shows the current prompt, supports search and command history,
+and offers reconnect and device controls in the actions menu. Closing a
+viewer releases its session. Disconnect explicitly to close a port.
+
+Use the View menu to switch between the line monitor, terminal and raw
+bytes. On Mac, use the Device menu to adjust serial settings, control
+signals, transfer files or inspect ESP firmware options. File paths refer
+to the host running the daemon. Review the selected port and image before
+confirming any write. Command-F searches the console and Command-L moves
+focus to the command field. Clearing the display keeps captured data.
+Clearing a capture affects other viewers of the same port.
+
+
+### egui desktop controls
+
+The detailed desktop shortcuts and menus below describe the egui frontend.
+On macOS the compatibility UI remains available with `DEVSERIAL_EGUI=1 devserial gui`.
+
+Open a local port or choose **Try the demo board**. Expand **Connect to
+another computer** for SSH and discovery, or **Data bits, parity and flow
+control** to change the line format. In the monitor, **Device** groups
+hardware actions, **View** groups display options, and **Tools** holds file
+transfer, firmware and export. Hardware controls are hidden for the demo.
+
+The open dialog checks for local ports every two seconds. Select the new
+port explicitly. Unplugging a device never selects a different port.
+The monitor distinguishes a missing device from a missing status response.
+For a cable interruption, reconnect the same device to the same port.
+If the name changed, choose the new port. If the daemon stopped, **Connect**
+checks for a restored session before opening the original port. Check the
+timeline for gaps after recovery. An unsent draft needs a new send action.
+
+Desktop text uses the local SF and SF Mono faces on macOS. Linux and Windows
+include Inter and Inter Mono. The fonts require no separate installation.
+
 ```bash
 # Opens the port connection manager
 devserial          # from a terminal
@@ -229,7 +278,7 @@ devserial monitor /dev/cu.usbmodem1101 --baud 115200 --parity none --data-bits 8
 devserial gui --remote buildbox
 ```
 
-**Daemon.** The connection form starts on the daemon the command line names: the local one, or the one `--socket`, `--config` or `--remote` points at. Its *Daemon* field takes any SSH destination as `--remote` does, and *Find* lists the daemons that announce themselves on the network (see "Finding daemons on the network"). The port list then comes from that machine. A window on another machine's port says so in its status bar and title.
+**Daemon.** The connection form starts on the daemon the command line names: the local one, or the one `--socket`, `--config` or `--remote` points at. Its *SSH destination* field takes any SSH destination as `--remote` does, and *Find* lists the daemons that announce themselves on the network (see "Finding daemons on the network"). The port list then comes from that machine. A window on another machine's port says so in its status bar and title.
 
 Every device is offered once. On macOS a port exists twice in `/dev`, as a callout node (`cu.`) and a dial-in node (`tty.`); the callout node is the correct one for outgoing use, so it is the one you get.
 
@@ -237,7 +286,7 @@ Every device is offered once. On macOS a port exists twice in `/dev`, as a callo
 
 **Live controls.** Reset, Bootloader and USB Bootloader macros (the last is the native USB Serial/JTAG sequence of chips such as the ESP32-P4), a BREAK pulse, DTR and RTS buttons with an indicator beside each (a filled dot when the window asserted the line, a ring when it released it, a dash when it does not know, as after a macro or when the port was opened again; the level of an output line cannot be read back), timestamp, hex and color views, pause and auto-follow, clearing the view without touching the capture (Clear > Clear display), and emptying the stored capture (Clear > Clear capture…, also in the context menu of the buffer), which asks first, shows how many lines it would delete and offers a copy in the archive folder (on by default), deleting the lines above or below a line (right-click it: Delete Lines Above… and Delete Lines Below…, with the same question, the count and the copy; the line itself stays, and a deletion below a line stops at the last line the window had seen, so lines that arrived meanwhile are not taken), and a filter bar that takes a substring or, written as `/pattern/`, a regular expression.
 
-**Terminal view.** The `Terminal` checkbox in the toolbar swaps the lines for the screen the daemon keeps for the port (see "The terminal view"). Click the screen and every key goes to the device, `Ctrl` combinations, arrows and function keys included; click outside it to stop. The bar below names who holds the keyboard and has *Take keyboard* and *Let go*. Off macOS, `Ctrl+C`, `Ctrl+X`, `Ctrl+K` and `Ctrl+E` go to the device while the screen has the focus, and `Ctrl+V` pastes. Leaving the view lets go of the keyboard.
+**Terminal view.** The **View → Terminal** checkbox swaps the lines for the screen the daemon keeps for the port (see "The terminal view"). Click the screen and every key goes to the device, `Ctrl` combinations, arrows and function keys included; click outside it to stop. The bar below names who holds the keyboard and has *Take keyboard* and *Let go*. Off macOS, `Ctrl+C`, `Ctrl+X`, `Ctrl+K` and `Ctrl+E` go to the device while the screen has the focus, and `Ctrl+V` pastes. Leaving the view lets go of the keyboard.
 
 **Runtime reconfiguration.** Baud rate, framing and flow control can be changed while the session is open, without losing the buffer. The change is recorded as a marker line in the capture.
 
@@ -1413,7 +1462,7 @@ devserial daemon
 | Feature | Default | Contents |
 |---------|:-------:|----------|
 | `esp` | yes | Flashing, chip info and flash erase with the `espflash` library |
-| `monitor` | no | The desktop GUI (`egui` and `eframe`) |
+| `monitor` | no | The desktop GUI (SwiftUI on macOS, egui on Linux and Windows) |
 | `rest` | no | The HTTP interface (`axum` and `tower-http`) |
 | `ssh` | no | The daemon's own SSH server and the client for `devserial://` targets (`russh`) |
 | `tui` | no | The terminal monitor (`ratatui` and `crossterm`) |

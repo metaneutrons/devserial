@@ -66,10 +66,10 @@ impl PortWriter {
         };
         let result = match self {
             Self::Serial(port) => {
-                let guard = tokio::time::timeout(PORT_BUSY_WAIT, port.lock())
+                let mut guard = tokio::time::timeout(PORT_BUSY_WAIT, port.lock())
                     .await
                     .map_err(|_| busy())?;
-                tokio::time::timeout(WRITE_TIMEOUT, guard.write_all(data))
+                tokio::time::timeout(WRITE_TIMEOUT, AsyncWriteExt::write_all(&mut *guard, data))
                     .await
                     .map_err(|_| stalled())?
             }
@@ -92,8 +92,13 @@ impl PortWriter {
     }
 }
 
-/// Handle to the underlying serial port for write/signal operations.
-pub type SerialPortHandle = Arc<tokio::sync::Mutex<serial2_tokio::SerialPort>>;
+#[cfg(target_os = "ios")]
+use crate::usb_ipad::Port as ManagedSerialPort;
+#[cfg(not(target_os = "ios"))]
+use serial2_tokio::SerialPort as ManagedSerialPort;
+
+/// Shared serial transport for the active platform.
+pub type SerialPortHandle = Arc<tokio::sync::Mutex<ManagedSerialPort>>;
 
 /// Handle to a managed port's resources.
 struct ManagedPort {
@@ -471,15 +476,11 @@ impl Default for PortManagerHandle {
 /// example during a file transfer, the reader waits on the mutex instead of
 /// polling it, so a long transfer costs no CPU on the reader side.
 pub struct SharedSerialPort {
-    inner: Arc<tokio::sync::Mutex<serial2_tokio::SerialPort>>,
+    inner: SerialPortHandle,
     /// Pending lock acquisition, kept across polls so the waker is registered
     /// with the mutex rather than being woken immediately.
     pending_lock: Option<
-        Pin<
-            Box<
-                dyn std::future::Future<Output = OwnedMutexGuard<serial2_tokio::SerialPort>> + Send,
-            >,
-        >,
+        Pin<Box<dyn std::future::Future<Output = OwnedMutexGuard<ManagedSerialPort>> + Send>>,
     >,
 }
 
@@ -495,7 +496,7 @@ impl Clone for SharedSerialPort {
 impl SharedSerialPort {
     /// Create a new shared serial port from an open port.
     #[must_use]
-    pub fn new(port: serial2_tokio::SerialPort) -> Self {
+    pub fn new(port: ManagedSerialPort) -> Self {
         Self {
             inner: Arc::new(tokio::sync::Mutex::new(port)),
             pending_lock: None,
@@ -595,7 +596,7 @@ impl ReaderFactory for SerialReconnectFactory {
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
                 .clone();
-            match open_serial_port_raw(&self.path, &config) {
+            match open_managed_serial_port(&self.path, &config) {
                 Ok(new_port) => {
                     let mut guard = self.port_handle.lock().await;
                     *guard = new_port;
@@ -625,12 +626,23 @@ impl ReaderFactory for SerialReconnectFactory {
 /// the capture buffer across two databases.
 #[must_use]
 pub fn available_ports() -> Vec<String> {
-    let ports: Vec<String> = serial2_tokio::SerialPort::available_ports()
-        .unwrap_or_default()
-        .into_iter()
-        .map(|p| p.display().to_string())
-        .collect();
-    sort_ports(dedupe_device_nodes(&ports))
+    scan_ports().unwrap_or_default()
+}
+
+pub(crate) fn scan_ports() -> std::io::Result<Vec<String>> {
+    #[cfg(target_os = "ios")]
+    {
+        crate::usb_ipad::discover().map(sort_ports)
+    }
+
+    #[cfg(not(target_os = "ios"))]
+    {
+        let ports: Vec<String> = serial2_tokio::SerialPort::available_ports()?
+            .into_iter()
+            .map(|p| p.display().to_string())
+            .collect();
+        Ok(sort_ports(dedupe_device_nodes(&ports)))
+    }
 }
 
 /// Canonical name for a device node.
@@ -662,6 +674,7 @@ pub fn same_device(left: &str, right: &str) -> bool {
 ///
 /// A dial-in node without a twin is kept, so nothing is ever hidden that the
 /// user could not otherwise reach.
+#[cfg(not(target_os = "ios"))]
 fn dedupe_device_nodes(ports: &[String]) -> Vec<String> {
     let known: std::collections::HashSet<&str> = ports.iter().map(String::as_str).collect();
     ports
@@ -685,6 +698,10 @@ fn sort_ports(mut ports: Vec<String>) -> Vec<String> {
 }
 
 fn looks_like_usb(port: &str) -> bool {
+    #[cfg(target_os = "ios")]
+    if crate::usb_ipad::is_usb(port) {
+        return true;
+    }
     let lower = port.to_ascii_lowercase();
     lower.contains("usb") || lower.contains("acm")
 }
@@ -733,6 +750,14 @@ pub fn reconfigure_serial_port(
     let mut settings = port.get_configuration()?;
     apply_settings(&mut settings, config)?;
     port.set_configuration(&settings)
+}
+
+#[cfg(not(target_os = "ios"))]
+use open_serial_port_raw as open_managed_serial_port;
+
+#[cfg(target_os = "ios")]
+fn open_managed_serial_port(name: &str, config: &PortConfig) -> std::io::Result<ManagedSerialPort> {
+    ManagedSerialPort::open(name, config)
 }
 
 async fn port_manager_loop(mut rx: mpsc::Receiver<PortCommand>, flush: FlushSettings) {
@@ -915,8 +940,8 @@ fn open_real_port(
         return Err(PortManagerError::AlreadyManaged(name.to_string()));
     }
 
-    let port =
-        open_serial_port_raw(name, &config).map_err(|e| PortManagerError::Serial(e.to_string()))?;
+    let port = open_managed_serial_port(name, &config)
+        .map_err(|e| PortManagerError::Serial(e.to_string()))?;
 
     let db_path = paths::port_db_path(data_dir, name);
     let storage = SqliteStorage::open(&db_path)
@@ -1071,11 +1096,16 @@ async fn reconfigure_managed(
 
     // This runs inside the actor, so it must not wait out a transfer that
     // holds the port: every other port would wait with it.
-    let Ok(mut guard) = tokio::time::timeout(PORT_BUSY_WAIT, handle.lock()).await else {
+    let Ok(guard) = tokio::time::timeout(PORT_BUSY_WAIT, handle.lock()).await else {
         return Err(PortManagerError::Busy(name.to_string()));
     };
-    let result = reconfigure_serial_port(&mut guard, &config)
-        .map_err(|e| PortManagerError::Serial(e.to_string()));
+    #[cfg(target_os = "ios")]
+    let result = guard.reconfigure(&config);
+    #[cfg(not(target_os = "ios"))]
+    let mut guard = guard;
+    #[cfg(not(target_os = "ios"))]
+    let result = reconfigure_serial_port(&mut guard, &config);
+    let result = result.map_err(|e| PortManagerError::Serial(e.to_string()));
     drop(guard);
 
     if result.is_ok() {
@@ -1100,6 +1130,7 @@ mod tests {
         Arc::new(std::sync::Mutex::new(SqliteStorage::open_memory().unwrap()))
     }
 
+    #[cfg(not(target_os = "ios"))]
     #[test]
     fn dial_in_nodes_are_hidden_when_their_callout_twin_exists() {
         let ports = vec![

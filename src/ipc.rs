@@ -611,7 +611,7 @@ impl IpcClient {
         transport::check_endpoint(&self.endpoint).map_err(|e| IpcError::Spawn(e.to_string()))?;
 
         // An iOS app cannot start a process. Its daemon serves the built-in
-        // demo port only, and runs on a thread of the app.
+        // demo and local USB ports, and runs on a thread of the app.
         #[cfg(target_os = "ios")]
         self.start_in_app()?;
         #[cfg(not(target_os = "ios"))]

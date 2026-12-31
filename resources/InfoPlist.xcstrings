@@ -1,0 +1,41 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSLocalNetworkUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial finds other devserial daemons on your network and lets them reach the serial ports on this Mac."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial findet andere devserial-Daemons in Ihrem Netzwerk und ermöglicht ihnen den Zugriff auf die seriellen Anschlüsse dieses Macs."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial détecte les autres démons devserial présents sur votre réseau et leur permet d'accéder aux ports série de ce Mac."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial individua altri daemon devserial presenti sulla rete e consente loro di accedere alle porte seriali di questo Mac."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial detecta otros demonios devserial en tu red y les permite acceder a los puertos serie de este Mac."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

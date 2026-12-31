@@ -1,0 +1,25 @@
+<svg xmlns="http://www.w3.org/2000/svg" width="1024" height="1024" viewBox="50 50 412 412">
+  <defs>
+    <linearGradient id="pulse" gradientUnits="userSpaceOnUse" x1="100" y1="256" x2="412" y2="256">
+      <stop stop-color="#00d2ff"/>
+      <stop offset=".5" stop-color="#7b2ff7"/>
+      <stop offset="1" stop-color="#ff2d95"/>
+    </linearGradient>
+  </defs>
+  <path d="M 100 256
+   L 152 256
+   L 166 152
+   L 192 152
+   L 206 256
+   L 240 256
+   L 256 360
+   L 282 360
+   L 296 256
+   L 330 256
+   L 346 176
+   L 372 176
+   L 386 256
+   L 412 256"
+        fill="none" stroke="url(#pulse)" stroke-width="36"
+        stroke-linecap="round" stroke-linejoin="round" opacity="0.15"/>
+</svg>

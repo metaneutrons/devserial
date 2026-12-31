@@ -9,6 +9,8 @@
 pub const COPYRIGHT: &str = "\u{a9} 2026 Fabian Schmieder";
 
 pub mod agent_skill;
+#[cfg(all(feature = "monitor", target_vendor = "apple"))]
+pub mod apple;
 pub mod assets;
 pub mod cli;
 pub mod color;
@@ -58,3 +60,11 @@ pub mod tui;
 
 #[cfg(any(test, feature = "testutil"))]
 pub mod testutil;
+
+#[cfg(all(feature = "monitor", target_os = "macos"))]
+mod native;
+
+#[cfg(any(target_os = "ios", test))]
+mod usb_ipad;
+#[cfg(any(target_os = "ios", test))]
+mod usb_protocol;

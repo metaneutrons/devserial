@@ -1,0 +1,43 @@
+# SPDX-License-Identifier: GPL-3.0-or-later
+# Opt-in device build. The regular project requires no managed capabilities.
+include: [project.yml]
+name: devserialUSB
+targets:
+  devserial:
+    dependencies:
+      - target: devserialUSB
+        embed: true
+      - sdk: IOKit.framework
+    settings:
+      base:
+        CODE_SIGN_ENTITLEMENTS: USBHost.entitlements
+        GCC_PREPROCESSOR_DEFINITIONS: "$(inherited) DS_USB_DRIVER=1"
+        SWIFT_ACTIVE_COMPILATION_CONDITIONS: "$(inherited) DS_USB_DRIVER"
+  devserialUSB:
+    type: driver-extension
+    # XcodeGen 2.48 has no DriverKit platform enum. Override both settings.
+    platform: macOS
+    sources:
+      - path: Driver
+        excludes: [Info.plist, "*.entitlements", "*.md"]
+    settings:
+      base:
+        PRODUCT_BUNDLE_IDENTIFIER: cc.metaneutrons.devserial.usb
+        PRODUCT_NAME: devserialUSB
+        SDKROOT: driverkit
+        SUPPORTED_PLATFORMS: driverkit
+        DRIVERKIT_DEPLOYMENT_TARGET: "24.0"
+        ARCHS: arm64
+        SKIP_INSTALL: YES
+        GENERATE_INFOPLIST_FILE: NO
+        INFOPLIST_FILE: Driver/Info.plist
+        CODE_SIGN_ENTITLEMENTS: Driver/devserialUSB.entitlements
+        CLANG_CXX_LANGUAGE_STANDARD: "c++17"
+        OTHER_LDFLAGS: "$(inherited) -framework DriverKit -framework USBDriverKit"
+schemes:
+  devserialUSB:
+    build:
+      targets:
+        devserial: all
+    run:
+      config: Debug

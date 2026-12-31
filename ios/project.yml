@@ -4,6 +4,7 @@
 # The project file itself is not kept in the repository.
 name: devserial
 options:
+  developmentLanguage: en
   deploymentTarget:
     iOS: "18.0"
   createIntermediateGroups: true
@@ -11,7 +12,7 @@ settings:
   base:
     DEVELOPMENT_TEAM: 898G35U5LW
     CODE_SIGN_STYLE: Automatic
-    MARKETING_VERSION: "0.2.29" # x-release-please-version
+    MARKETING_VERSION: "0.3.0" # x-release-please-version
     CURRENT_PROJECT_VERSION: "1"
 targets:
   devserial:
@@ -20,6 +21,11 @@ targets:
     sources:
       # The privacy manifest is named in the resources phase on purpose, so
       # that it does not depend on how XcodeGen classifies the extension.
+      - path: ../resources/devserial.icon
+        type: file
+        buildPhase: resources
+      - path: ../apple
+        excludes: [compile.sh, ffi.rs, Monitor.h]
       - path: App
         excludes:
           - PrivacyInfo.xcprivacy
@@ -46,14 +52,17 @@ targets:
       - sdk: SystemConfiguration.framework
     settings:
       base:
+        "EXCLUDED_ARCHS[sdk=iphonesimulator*]": x86_64
         PRODUCT_BUNDLE_IDENTIFIER: cc.metaneutrons.devserial
+        SWIFT_VERSION: "5.0"
+        SWIFT_OBJC_BRIDGING_HEADER: ../apple/Monitor.h
         PRODUCT_NAME: devserial
         TARGETED_DEVICE_FAMILY: "1,2"
         LIBRARY_SEARCH_PATHS: "$(BUILT_PRODUCTS_DIR)"
         OTHER_LDFLAGS: "-ldevserial_ios"
         ENABLE_USER_SCRIPT_SANDBOXING: NO
         GENERATE_INFOPLIST_FILE: NO
-        ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
+        ASSETCATALOG_COMPILER_APPICON_NAME: devserial
     info:
       path: App/Info.plist
       properties:
@@ -80,10 +89,6 @@ targets:
           - _devserial._tcp
         UIApplicationSceneManifest:
           UIApplicationSupportsMultipleScenes: false
-          UISceneConfigurations:
-            UIWindowSceneSessionRoleApplication:
-              - UISceneConfigurationName: Default
-                UISceneDelegateClassName: DevserialSceneDelegate
         CFBundleURLTypes:
           - CFBundleURLName: cc.metaneutrons.devserial
             CFBundleURLSchemes:
