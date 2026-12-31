@@ -1,6 +1,6 @@
 [package]
 name = "devserial"
-version = "0.2.29"
+version = "0.3.0"
 edition = "2024"
 authors = ["Fabian Schmieder"]
 description = "Serial terminal with SQLite-buffered output and CLI, TUI, GUI, REST and MCP"
@@ -37,7 +37,7 @@ assets = [
 ]
 
 [lints.rust]
-# The standard's normal case is "forbid". Lowered to "deny" because three
+# The standard's normal case is "forbid". Lowered to "deny" because four
 # platform integrations need real unsafe, and none has a safe std API:
 #
 #   platform.rs  the macOS application menu, the clipboard and the edit state,
@@ -48,9 +48,11 @@ assets = [
 #   monitor.rs   `ios_system_font`, the CoreText lookup of the iOS interface
 #                font, through the bindings of `objc2-core-text`
 #
+#   usb_ipad.rs  the bounded DriverKit client ABI in ios/App/USBClient.c
+#
 # The first two declare their FFI locally. The third goes through the bindings
 # of a dependency, whose functions are declared unsafe. Each call site carries
-# its own #[allow(unsafe_code)] and a SAFETY comment. A fourth place needs the
+# its own #[allow(unsafe_code)] and a SAFETY comment. A fifth place needs the
 # same justification or it is a defect: unsafe here is for platform APIs the
 # standard library does not expose, nothing else.
 unsafe_code = "deny"

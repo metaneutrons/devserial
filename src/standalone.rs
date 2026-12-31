@@ -164,7 +164,7 @@ static GUI_DATA_DIR: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLo
 /// named, so its own state went to one directory while the daemon it started
 /// wrote captures to another.
 #[cfg(feature = "monitor")]
-fn set_gui_config(config_path: Option<&Path>) {
+pub(crate) fn set_gui_config(config_path: Option<&Path>) {
     let _ = GUI_DATA_DIR.set(resolve_data_dir(config_path));
 }
 
@@ -179,6 +179,7 @@ pub(crate) fn gui_data_dir() -> std::path::PathBuf {
 pub struct SessionKeepalive {
     runtime: Mutex<Option<tokio::runtime::Runtime>>,
     link: tokio::sync::watch::Receiver<ConnectionState>,
+    status_error: tokio::sync::watch::Receiver<Option<String>>,
     open_line: tokio::sync::watch::Receiver<Option<crate::reader::OpenLine>>,
     pollers: Mutex<Vec<tokio::task::JoinHandle<()>>>,
     /// The terminal view of the port, shared by whatever surface shows it.
@@ -198,8 +199,9 @@ pub struct SessionKeepalive {
 impl SessionKeepalive {
     fn new(
         runtime: tokio::runtime::Runtime,
-        (link, link_poller): (
+        (link, status_error, link_poller): (
             tokio::sync::watch::Receiver<ConnectionState>,
+            tokio::sync::watch::Receiver<Option<String>>,
             tokio::task::JoinHandle<()>,
         ),
         (open_line, open_poller): (
@@ -216,6 +218,7 @@ impl SessionKeepalive {
         Arc::new(Self {
             runtime: Mutex::new(Some(runtime)),
             link,
+            status_error,
             open_line,
             pollers: Mutex::new(vec![link_poller, open_poller]),
             terminal: Arc::new(terminal),
@@ -246,6 +249,11 @@ impl SessionKeepalive {
     /// unplugged leaves that flag untouched.
     pub fn connection_state(&self) -> Option<ConnectionState> {
         Some(self.link.borrow().clone())
+    }
+
+    /// Status requests fail independently of physical link loss.
+    pub fn status_error(&self) -> Option<String> {
+        self.status_error.borrow().clone()
     }
 
     /// Watch on the link state, for a surface that shows it.
@@ -936,6 +944,17 @@ fn daemon_toggle(
     let client = Arc::clone(client);
     Arc::new(move |connect: bool, config: &PortConfig| {
         let payload = if connect {
+            // A manual reconnect may follow a daemon restart. Attach to a
+            // restored port without reconfiguring another window's session.
+            runtime
+                .block_on(client.ensure_daemon())
+                .map_err(|e| e.to_string())?;
+            match runtime.block_on(client.send(RequestPayload::GetStatus { port: port.clone() })) {
+                Ok(ResponsePayload::Status { .. }) => return Ok(()),
+                Err(crate::ipc::IpcError::Remote(message)) if message.contains("is not open") => {}
+                Err(error) => return Err(error.to_string()),
+                Ok(_) => return Err("Unexpected port status".to_owned()),
+            }
             RequestPayload::OpenPort {
                 name: port.clone(),
                 settings: config_settings(config),
@@ -1059,10 +1078,9 @@ fn macro_names(target: &DaemonTarget) -> Vec<String> {
 ///
 /// A surface that shows the link state watches a channel. With the reader in
 /// the daemon there is nothing local to watch, so this task asks and publishes.
-/// A failed request is not a disconnected device: the daemon may be busy or
-/// gone, and reporting the last known state is closer to the truth than
-/// claiming the cable was pulled.
+/// Keep the reason for a failed status request separate from the last hardware state.
 #[cfg(any(feature = "monitor", feature = "tui"))]
+#[allow(clippy::type_complexity)]
 fn spawn_link_poller(
     port: &str,
     client: &Arc<IpcClient>,
@@ -1070,9 +1088,11 @@ fn spawn_link_poller(
     initial: ConnectionState,
 ) -> (
     tokio::sync::watch::Receiver<ConnectionState>,
+    tokio::sync::watch::Receiver<Option<String>>,
     tokio::task::JoinHandle<()>,
 ) {
     let (tx, rx) = tokio::sync::watch::channel(initial);
+    let (errors, status_error) = tokio::sync::watch::channel(None);
     let port = port.to_string();
     let client = Arc::clone(client);
     let poller = runtime.spawn(async move {
@@ -1081,22 +1101,36 @@ fn spawn_link_poller(
         loop {
             ticker.tick().await;
             let payload = RequestPayload::GetStatus { port: port.clone() };
-            if let Ok(ResponsePayload::Status { state, .. }) = client.send(payload).await {
-                tx.send_if_modified(|current| {
-                    if *current == state {
-                        false
-                    } else {
+            let result =
+                tokio::time::timeout(std::time::Duration::from_secs(5), client.send(payload)).await;
+            let failure = match result {
+                Ok(Ok(ResponsePayload::Status { state, .. })) => {
+                    tx.send_if_modified(|current| {
+                        if *current == state {
+                            return false;
+                        }
                         *current = state;
                         true
-                    }
-                });
-            }
+                    });
+                    None
+                }
+                Ok(Ok(_)) => Some("Unexpected status response".to_owned()),
+                Ok(Err(e)) => Some(e.to_string()),
+                Err(_) => Some("No status response within 5 seconds".to_owned()),
+            };
+            errors.send_if_modified(|previous| {
+                if *previous == failure {
+                    return false;
+                }
+                *previous = failure;
+                true
+            });
             if tx.is_closed() {
                 return;
             }
         }
     });
-    (rx, poller)
+    (rx, status_error, poller)
 }
 
 /// Keep a watch on the open line of a port the daemon holds.
@@ -1356,6 +1390,23 @@ pub fn run_monitor_standalone(
     config: &PortConfig,
     target: &DaemonTarget,
 ) -> Result<(), CliError> {
+    #[cfg(windows)]
+    if crate::platform::in_service_session() {
+        #[cfg(feature = "tui")]
+        if std::io::IsTerminal::is_terminal(&std::io::stdin())
+            && std::io::IsTerminal::is_terminal(&std::io::stdout())
+        {
+            return run_tui_standalone(port, config, target);
+        }
+        return Err(CliError::msg(
+            "No interactive Windows desktop. Open devserial in a desktop session or use the CLI.",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("DEVSERIAL_EGUI").is_none() {
+        crate::native::monitor(target, Some((port, config)));
+        return Ok(());
+    }
     let config_path = target.config_path.as_deref();
     let data_dir = resolve_data_dir(config_path);
 
@@ -1429,6 +1480,17 @@ pub fn run_monitor_standalone(
 /// Returns an error if the GUI cannot start.
 #[cfg(feature = "monitor")]
 pub fn run_monitor_gui_app(target: DaemonTarget) -> Result<(), CliError> {
+    #[cfg(windows)]
+    if crate::platform::in_service_session() {
+        return Err(CliError::msg(
+            "No interactive Windows desktop. Open devserial in a desktop session or use the CLI.",
+        ));
+    }
+    #[cfg(target_os = "macos")]
+    if std::env::var_os("DEVSERIAL_EGUI").is_none() {
+        crate::native::monitor(&target, None);
+        return Ok(());
+    }
     set_gui_config(target.config_path.as_deref());
     crate::monitor::run_monitor_gui(target).map_err(CliError::msg)
 }
@@ -1604,12 +1666,12 @@ mod tests {
 
             let (shutdown, shutdown_rx) = tokio::sync::broadcast::channel::<()>(1);
             let server = crate::ipc::IpcServer::new(engine, socket.clone(), pid);
+            let listener = runtime
+                .block_on(crate::transport::Listener::bind(&socket))
+                .unwrap();
             runtime.spawn(async move {
-                let _ = server.run(shutdown_rx).await;
+                let _ = server.run_on(listener, shutdown_rx).await;
             });
-            while !socket.exists() {
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
 
             Self {
                 _dir: dir,
@@ -1628,6 +1690,36 @@ mod tests {
                 .map(|p| p.name)
                 .collect()
         }
+    }
+
+    #[cfg(all(unix, feature = "testutil"))]
+    #[test]
+    fn a_missing_socket_is_reported_and_recovers_without_reopening_hardware() {
+        let daemon = FakeDaemon::start();
+        let parts = attach_session(
+            FakeDaemon::PORT,
+            &PortConfig::default(),
+            &daemon.data_dir,
+            &DaemonTarget::local(Some(daemon.socket.clone()), None),
+            LeaseKind::Gui,
+        )
+        .unwrap();
+        let wait = |missing: bool| {
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(8);
+            while parts.keepalive.status_error().is_some() != missing {
+                assert!(
+                    std::time::Instant::now() < deadline,
+                    "status error did not change"
+                );
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+        };
+        let hidden = daemon.socket.with_extension("hidden");
+        std::fs::rename(&daemon.socket, &hidden).unwrap();
+        wait(true);
+        std::fs::rename(hidden, &daemon.socket).unwrap();
+        wait(false);
+        assert_eq!(daemon.managed_ports(), vec![FakeDaemon::PORT.to_owned()]);
     }
 
     /// The session attaches to the port the daemon holds, its writes reach the

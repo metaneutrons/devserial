@@ -28,6 +28,8 @@ same release archive. It differs in what the store takes over:
 
 `scripts/release/make-macos-app.sh --variant app-store` assembles it and
 refuses a Sparkle framework for this variant.
+It compiles `resources/devserial.icon` into the bundle so the App Store build
+uses the same layered Finder and Dock icon as the notarized application.
 
 ## Entitlements
 
@@ -161,11 +163,11 @@ lives in the GitHub environment `app-store`:
    Mac Developer Installer identity.
 4. `altool` validates and uploads the package. The build then appears in
    TestFlight. Submitting it for review stays a manual step in App Store
-   Connect. A prerelease is signed and packaged but not uploaded, because it
-   would take the build number of the release after it.
+   Connect. Only stable releases are uploaded.
 
-The steps 1 to 3 and the validation passed locally with the 0.2.20 archives
-(13 December 2026). The upload itself first runs with the next release.
+Cargo, both lockfiles and the iOS project must agree on the marketing
+version. Store builds use 100 plus the release workflow run number on both
+platforms. The direct macOS download keeps its semantic Sparkle version.
 
 ## Not done yet
 

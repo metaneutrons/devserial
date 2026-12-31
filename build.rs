@@ -14,6 +14,18 @@ fn main() {
             .file("resources/macos.m")
             .compile("devserial_macos");
         println!("cargo:rustc-link-lib=framework=Cocoa");
+        if std::env::var_os("CARGO_FEATURE_MONITOR").is_some() {
+            println!("cargo:rerun-if-changed=apple");
+            let result = std::process::Command::new("bash")
+                .arg("apple/compile.sh")
+                .args(
+                    ["OUT_DIR", "CARGO_CFG_TARGET_ARCH", "PROFILE"]
+                        .map(|key| std::env::var_os(key).expect("Cargo environment")),
+                )
+                .status()
+                .expect("start Swift compiler");
+            assert!(result.success(), "SwiftUI build failed");
+        }
     }
 
     #[cfg(windows)]

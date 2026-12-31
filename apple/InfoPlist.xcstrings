@@ -1,0 +1,41 @@
+{
+  "sourceLanguage" : "en",
+  "strings" : {
+    "NSLocalNetworkUsageDescription" : {
+      "extractionState" : "manual",
+      "localizations" : {
+        "en" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial finds devserial daemons on your network and reaches the serial ports they hold."
+          }
+        },
+        "de" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "„devserial“ findet „devserial“-Daemons in Ihrem Netzwerk und stellt eine Verbindung zu den von ihnen verwalteten seriellen Schnittstellen her."
+          }
+        },
+        "fr" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial détecte les démons devserial sur votre réseau et accède aux ports série qu'ils gèrent."
+          }
+        },
+        "it" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial individua i daemon devserial presenti sulla rete e si collega alle porte seriali da essi gestite."
+          }
+        },
+        "es" : {
+          "stringUnit" : {
+            "state" : "translated",
+            "value" : "devserial localiza los demonios devserial de tu red y se conecta a los puertos serie que gestionan."
+          }
+        }
+      }
+    }
+  },
+  "version" : "1.0"
+}

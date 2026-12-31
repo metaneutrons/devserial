@@ -21,8 +21,9 @@ crate below, whose licence asks for a statement of where its source is.
 
 ## Font software
 
-The GUI (`--features monitor`) embeds five typefaces in six font files. One
-typeface is vendored in this repository, the other four come from the
+The GUI (`--features monitor`) includes JetBrains Mono and, on Linux and
+Windows, Inter and Inter Mono. The macOS UI loads SF and SF Mono locally.
+The fallback fonts come from the
 `epaint_default_fonts` crate (0.38.1) and are compiled in through
 `egui::FontDefinitions::default()`. The crate also ships `egui-icons.ttf`, a
 subset of emoji-icon-font that holds only the five glyphs behind
@@ -32,6 +33,8 @@ emoji-icon-font.
 
 | Typeface | Origin | Licence | Text |
 | --- | --- | --- | --- |
+| [Inter](https://github.com/google/fonts/tree/main/ofl/inter) | `resources/fonts/Inter.ttf` | OFL-1.1 | [licenses/Inter-OFL.txt](licenses/Inter-OFL.txt) |
+| [Inter Mono v1.0.0-beta.2](https://github.com/lujstn/inter-mono/releases/tag/v1.0.0-beta.2) | `resources/fonts/InterMono-Regular.ttf` | OFL-1.1 | [licenses/InterMono-OFL.txt](licenses/InterMono-OFL.txt) |
 | JetBrains Mono 2.305 | `resources/fonts/JetBrainsMono-Regular.ttf` | OFL-1.1 | [licenses/OFL-1.1.txt](licenses/OFL-1.1.txt) |
 | Noto Emoji 1.05 | `epaint_default_fonts` | OFL-1.1 | [licenses/OFL-1.1.txt](licenses/OFL-1.1.txt) |
 | Ubuntu Light 0.83 | `epaint_default_fonts` | UFL-1.0 | [licenses/UFL-1.0.txt](licenses/UFL-1.0.txt) |
@@ -89,3 +92,13 @@ files and not to the program they are part of.
   are incompatible with them (section 1.5). Whoever receives the binary may
   therefore use the crate under either licence.
 
+
+## USB serial protocol reference for iPadOS
+
+The USB UART controls in `src/usb_protocol.rs` use the MIT-licensed
+[usb-serial-for-android](https://github.com/mik3y/usb-serial-for-android/tree/18be5076eac9609e05fc6f8eb8364c4c97a34695)
+drivers as a reference. Copyright 2011–2013 Google Inc., 2013 Mike Wakerly,
+2014 Andreas Butti and 2020 Kai Morich. The [MIT licence](licenses/usb-serial-for-android-MIT.txt)
+accompanies this distribution. See [protocol sources and implementation
+notes](docs/usb-protocols.md) for individual file attribution. No Android
+runtime or vendor binary driver is bundled.

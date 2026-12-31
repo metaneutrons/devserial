@@ -62,23 +62,7 @@ impl Query {
 /// typed in answer is sent, but kept out of the history and not shown.
 #[must_use]
 pub fn asks_for_secret(line: &str) -> bool {
-    // Colour and cursor codes around a prompt do not change what it asks.
-    let mut plain = String::with_capacity(line.len());
-    let mut chars = line.chars();
-    while let Some(c) = chars.next() {
-        if c == '\u{1b}' {
-            if chars.next() == Some('[') {
-                for c in chars.by_ref() {
-                    if c.is_ascii_alphabetic() {
-                        break;
-                    }
-                }
-            }
-        } else if !c.is_control() {
-            plain.push(c);
-        }
-    }
-    let prompt = plain.trim_end().to_lowercase();
+    let prompt = strip_ansi(line).trim_end().to_lowercase();
     let Some(question) = prompt.strip_suffix(':') else {
         return false;
     };
@@ -94,6 +78,32 @@ pub fn asks_for_secret(line: &str) -> bool {
     .any(|word| question.contains(word))
         || question == "pin"
         || question.ends_with(" pin")
+}
+
+/// Remove ANSI CSI sequences and control characters from display text.
+///
+/// The capture stores received bytes as text, including terminal colour and
+/// cursor sequences. Native surfaces use this when showing a captured line as
+/// plain text, while [`asks_for_secret`] uses the same normalization before it
+/// examines a prompt.
+#[must_use]
+pub fn strip_ansi(line: &str) -> String {
+    let mut plain = String::with_capacity(line.len());
+    let mut chars = line.chars();
+    while let Some(c) = chars.next() {
+        if c == '\u{1b}' {
+            if chars.next() == Some('[') {
+                for c in chars.by_ref() {
+                    if c.is_ascii_alphabetic() {
+                        break;
+                    }
+                }
+            }
+        } else if !c.is_control() {
+            plain.push(c);
+        }
+    }
+    plain
 }
 
 /// The positions in `entries` of those that match `query`, in their order.
@@ -184,6 +194,11 @@ mod tests {
         ] {
             assert!(!asks_for_secret(line), "{line:?}");
         }
+    }
+
+    #[test]
+    fn strip_ansi_removes_colour_sequences() {
+        assert_eq!(strip_ansi("\u{1b}[32mgreen\u{1b}[0m text"), "green text");
     }
 
     #[test]

@@ -1,0 +1,75 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Copyright (C) 2026 Fabian Schmieder
+
+#ifndef DSUSBDriver_h
+#define DSUSBDriver_h
+
+#include <Availability.h>
+#include <DriverKit/IOService.iig>
+#include <DriverKit/IOUserClient.iig>
+#include <USBDriverKit/IOUSBHostInterface.iig>
+
+class DSUSBDriver : public IOService
+{
+public:
+    virtual bool init() override;
+    virtual void free() override;
+
+    virtual kern_return_t
+    Start(IOService *provider) override;
+
+    virtual kern_return_t
+    Stop(IOService *provider) override;
+
+    virtual kern_return_t
+    NewUserClient(uint32_t type, IOUserClient **userClient) override;
+
+    kern_return_t
+    GetMetadata(uint64_t values[5]) LOCALONLY;
+
+    kern_return_t
+    Control(uint8_t requestType,
+            uint8_t request,
+            uint16_t value,
+            uint16_t index,
+            const uint8_t *input,
+            uint16_t inputLength,
+            uint8_t *output,
+            uint16_t outputCapacity,
+            uint16_t *bytesTransferred) LOCALONLY;
+
+    kern_return_t
+    BulkRead(uint8_t *output,
+             uint32_t capacity,
+             uint32_t *bytesTransferred) LOCALONLY;
+
+    kern_return_t
+    BulkWrite(const uint8_t *input,
+              uint32_t length,
+              uint32_t *bytesTransferred) LOCALONLY;
+
+    kern_return_t
+    ClaimClient(IOUserClient *client) LOCALONLY;
+
+    void
+    ReleaseClient(IOUserClient *client) LOCALONLY;
+
+    uint16_t
+    VendorID() const LOCALONLY;
+
+    uint16_t
+    ProductID() const LOCALONLY;
+
+    uint8_t
+    ControlInterfaceNumber() const LOCALONLY;
+
+private:
+    void
+    ReleaseUSBResources() LOCALONLY;
+
+    kern_return_t
+    PublishSerialNumber(uint8_t descriptorIndex) LOCALONLY;
+
+};
+
+#endif /* DSUSBDriver_h */

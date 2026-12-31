@@ -28,11 +28,16 @@ jobs:
           persist-credentials: false
       # No dtolnay/rust-toolchain: the version lives in rust-toolchain.toml and
       # rustup installs it from there. Two sources would be one too many.
+      - run: python3 scripts/release/check-apple-version.py
       - run: rustup show
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
         with:
           key: quality
       - run: cargo fmt --all -- --check
+      - name: Check USB protocol compatibility with the driver
+        run: bash scripts/ios/test-usb.sh
+      - name: Verify iPad USB matching and requested entitlements
+        run: python3 -I scripts/ios/check-usb.py
       - name: Sparkle feed safety probes
         run: python3 -m unittest discover -s scripts/release -p 'test_publish_sparkle.py' -v
       - name: Contribution licence check tests
@@ -125,6 +130,20 @@ jobs:
       - name: Clippy
         run: cargo clippy --locked --all-targets ${{ matrix.features }} -- -D warnings
 
+      - name: Compile the layered macOS icon
+        if: runner.os == 'macOS' && matrix.name == 'all-features'
+        run: |
+          set -euo pipefail
+          output=$(mktemp -d "$RUNNER_TEMP/devserial-icon.XXXXXX")
+          partial=$(mktemp "$RUNNER_TEMP/devserial-icon-info.XXXXXX")
+          trap 'rm -rf -- "$output"; rm -f -- "$partial"' EXIT
+          xcrun actool resources/devserial.icon --compile "$output" \
+            --platform macosx --minimum-deployment-target 12.0 --app-icon devserial \
+            --output-partial-info-plist "$partial" --output-format human-readable-text
+          test -s "$output/Assets.car"
+          test -s "$output/devserial.icns"
+          test "$(plutil -extract CFBundleIconName raw "$partial")" = devserial
+
       # One process per test, so the integration tests no longer need
       # --test-threads=1 to keep their sandboxes apart. --no-fail-fast because
       # a platform-specific failure otherwise hides every later one, and each
@@ -148,6 +167,31 @@ jobs:
           set -euo pipefail
           rustup component add llvm-tools-preview
           cargo llvm-cov --locked --all-features --fail-under-lines 50
+
+  ios:
+    name: Archive native iOS without signing
+    runs-on: xcode-27
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7
+        with:
+          persist-credentials: false
+      - run: bash scripts/release/select-xcode.sh
+      - run: rustup target add aarch64-apple-ios
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: ios/rust
+      - name: Archive for physical devices
+        run: |
+          set -euo pipefail
+          brew install xcodegen
+          xcodegen generate --spec ios/project.yml
+          archive="$RUNNER_TEMP/devserial.xcarchive"
+          xcodebuild archive -project ios/devserial.xcodeproj -scheme devserial \
+            -configuration Release -destination 'generic/platform=iOS' -sdk iphoneos \
+            -archivePath "$archive" CODE_SIGNING_ALLOWED=NO
+          plist="$archive/Products/Applications/devserial.app/Info.plist"
+          [[ "$(plutil -extract DTSDKName raw -o - "$plist")" == "$IOS_SDK_NAME" ]]
+          [[ "$(plutil -extract ITSAppUsesNonExemptEncryption raw -o - "$plist")" == false ]]
 
   commit-hygiene:
     name: Commit hygiene
@@ -234,7 +278,7 @@ jobs:
   ci-success:
     name: CI Success
     if: always()
-    needs: [quality, check, secrets, commit-hygiene]
+    needs: [quality, check, secrets, commit-hygiene, ios]
     runs-on: ubuntu-latest
     steps:
       # "skipped" has to be acceptable, otherwise this job fails on a push to

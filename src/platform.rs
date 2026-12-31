@@ -8,6 +8,21 @@
 //! branches for native menus. Every platform provides the same surface; on
 //! platforms without native integration the wrappers are inert.
 
+/// Session zero hosts services, including remote shells without a desktop.
+/// Do not create a graphics surface there. Interactive RDP sessions are fine.
+#[cfg(all(windows, feature = "monitor"))]
+#[allow(unsafe_code)]
+pub(crate) fn in_service_session() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn ProcessIdToSessionId(process_id: u32, session_id: *mut u32) -> i32;
+    }
+    let mut session = 0;
+    // SAFETY: the output points to a live, writable DWORD for this synchronous call.
+    let ok = unsafe { ProcessIdToSessionId(std::process::id(), &raw mut session) };
+    ok != 0 && session == 0
+}
+
 /// State of the focused widget, mirrored into the native edit menu.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 // The shape mirrors the seven independent menu items of the native Edit menu.
@@ -227,67 +242,7 @@ mod macos {
     }
 }
 
-#[cfg(target_os = "ios")]
-mod ios {
-    use super::{EditState, MenuRequest};
-
-    // SAFETY CONTRACT for the block: these symbols are implemented in
-    // `ios/App/SceneBridge.m`, which the app target compiles and links with
-    // this library. They take no arguments and clear a flag that a key
-    // command of the app's view controller set.
-    #[allow(unsafe_code)]
-    unsafe extern "C" {
-        fn devserial_ios_take_focus_filter() -> bool;
-        fn devserial_ios_take_focus_input() -> bool;
-        fn devserial_ios_take_send_history() -> bool;
-        fn devserial_ios_take_returns() -> u32;
-    }
-
-    pub const fn init_app(_icon_png: &'static [u8], _version: &str) {}
-
-    pub const fn clipboard_text() -> Option<String> {
-        None
-    }
-
-    pub const fn choose_path(
-        _kind: i32,
-        _title: &str,
-        _suggested_name: &str,
-    ) -> Option<std::path::PathBuf> {
-        None
-    }
-
-    /// The key commands iPadOS lists while Cmd is held. They take their keys
-    /// before the window sees them, so they arrive here as requests.
-    pub fn take_menu_request(request: MenuRequest) -> bool {
-        // SAFETY: see the block contract.
-        #[allow(unsafe_code)]
-        unsafe {
-            match request {
-                MenuRequest::FocusFilter => devserial_ios_take_focus_filter(),
-                MenuRequest::FocusInput => devserial_ios_take_focus_input(),
-                MenuRequest::SendHistory => devserial_ios_take_send_history(),
-                _ => false,
-            }
-        }
-    }
-
-    /// Return presses of the on-screen keyboard, which the scene bridge
-    /// takes out of the typed text because egui would drop them.
-    pub fn take_soft_returns() -> u32 {
-        // SAFETY: see the block contract.
-        #[allow(unsafe_code)]
-        unsafe {
-            devserial_ios_take_returns()
-        }
-    }
-
-    pub const fn update_color_state(_color_enabled: bool, _locked: bool) {}
-
-    pub const fn update_edit_state(_state: EditState) {}
-}
-
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(target_os = "macos"))]
 mod fallback {
     use super::{EditState, MenuRequest};
 
@@ -321,10 +276,7 @@ mod fallback {
 #[cfg(target_os = "macos")]
 use macos as imp;
 
-#[cfg(target_os = "ios")]
-use ios as imp;
-
-#[cfg(not(any(target_os = "macos", target_os = "ios")))]
+#[cfg(not(target_os = "macos"))]
 use fallback as imp;
 
 // The wrappers below cannot be const: on macOS `imp` is the Objective-C

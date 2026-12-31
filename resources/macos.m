@@ -609,7 +609,13 @@ void devserial_init_macos_app(const char *version_cstr, const uint8_t *icon_png_
         NSApplication *app = [NSApplication sharedApplication];
         [app setActivationPolicy:NSApplicationActivationPolicyRegular];
 
-        if (icon_png_data && icon_png_len > 0) {
+        // A packaged app has a layered Icon Composer asset in its bundle.
+        // Calling setApplicationIconImage here would replace that artwork with
+        // the embedded raster fallback before the GUI is shown. Keep the
+        // fallback for direct development builds, which have no bundle icon.
+        NSString *bundle_extension = [[[NSBundle mainBundle] bundlePath] pathExtension];
+        BOOL has_bundle_icon = [bundle_extension isEqualToString:@"app"];
+        if (!has_bundle_icon && icon_png_data && icon_png_len > 0) {
             NSData *data = [NSData dataWithBytes:icon_png_data length:icon_png_len];
             g_icon = [[NSImage alloc] initWithData:data];
             if (g_icon) {
@@ -938,4 +944,14 @@ void devserial_init_macos_app(const char *version_cstr, const uint8_t *icon_png_
         [docItem setTarget:g_aboutHandler];
         [helpMenu addItem:docItem];
     }
+}
+
+// Called on the main thread by the SwiftUI application menu.
+bool monitor_updates(bool check) {
+    devserial_load_sparkle_updater();
+    id controller = g_sparkleUpdaterController;
+    if (check && controller) {
+        ((void (*)(id, SEL, id))objc_msgSend)(controller, NSSelectorFromString(@"checkForUpdates:"), nil);
+    }
+    return controller != nil;
 }

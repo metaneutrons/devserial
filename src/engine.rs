@@ -11,6 +11,8 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 
+use tokio::io::AsyncWriteExt;
+
 use crate::config::{Config, MacroStep, PortConfig};
 use crate::export::{self, ExportFormat};
 use crate::modem::FileTransferProtocol;
@@ -1162,14 +1164,25 @@ impl CommandEngine {
         let duration_ms = duration_ms.unwrap_or(DEFAULT_BREAK_MS).min(MAX_BREAK_MS);
         let handle = self.port_manager.get_serial_port(port).await?;
 
-        let guard = handle.lock().await;
-        guard
-            .set_break(true)
-            .map_err(|e| EngineError::Tool(format!("failed to set serial break: {e}")))?;
-        tokio::time::sleep(std::time::Duration::from_millis(duration_ms)).await;
-        let cleared = guard.set_break(false);
-        drop(guard);
-        cleared.map_err(|e| EngineError::Tool(format!("failed to clear serial break: {e}")))?;
+        // The break implementation is synchronous on the iPad USB transport.
+        // Move the owned lock into the blocking task so cancellation cannot
+        // release the port while the break is still asserted.
+        let guard = Arc::clone(&handle).lock_owned().await;
+        tokio::task::spawn_blocking(move || {
+            #[cfg(target_os = "ios")]
+            {
+                guard.send_break(duration_ms)
+            }
+            #[cfg(not(target_os = "ios"))]
+            {
+                guard.set_break(true)?;
+                std::thread::sleep(std::time::Duration::from_millis(duration_ms));
+                guard.set_break(false)
+            }
+        })
+        .await
+        .map_err(|e| EngineError::Tool(format!("break task failed: {e}")))?
+        .map_err(|e| EngineError::Tool(format!("failed to send serial break: {e}")))?;
 
         self.log_to_buffer(
             port,
@@ -1233,19 +1246,19 @@ impl CommandEngine {
         for step in steps {
             match step {
                 MacroStep::Dtr { value } => {
-                    handle
-                        .lock()
-                        .await
+                    let guard = handle.lock().await;
+                    guard
                         .set_dtr(value)
                         .map_err(|e| EngineError::Tool(format!("DTR error: {e}")))?;
+                    drop(guard);
                     executed.push(format!("DTR={}", level(value)));
                 }
                 MacroStep::Rts { value } => {
-                    handle
-                        .lock()
-                        .await
+                    let guard = handle.lock().await;
+                    guard
                         .set_rts(value)
                         .map_err(|e| EngineError::Tool(format!("RTS error: {e}")))?;
+                    drop(guard);
                     executed.push(format!("RTS={}", level(value)));
                 }
                 MacroStep::Delay { ms } => {
@@ -1260,12 +1273,11 @@ impl CommandEngine {
                     } else {
                         value.as_bytes().to_vec()
                     };
-                    handle
-                        .lock()
-                        .await
-                        .write_all(&bytes)
+                    let mut guard = handle.lock().await;
+                    AsyncWriteExt::write_all(&mut *guard, &bytes)
                         .await
                         .map_err(|e| EngineError::Tool(format!("write error: {e}")))?;
+                    drop(guard);
                     executed.push(format!("write {} bytes", bytes.len()));
                 }
             }

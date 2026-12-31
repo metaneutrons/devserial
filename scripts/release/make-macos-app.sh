@@ -79,12 +79,17 @@ esac
 # prerelease suffix has to come off. The full tag stays the release identity
 # everywhere else; here it would make the bundle unreadable to Launch Services.
 short_version=${version%%-*}
+build_number="$short_version"
+if [[ "$variant" == app-store ]]; then
+  build_number=${APP_STORE_BUILD_NUMBER:-$short_version}
+  [[ "$build_number" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] || die "Invalid App Store build number"
+fi
 [[ "$short_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] \
   || die "cannot derive CFBundleShortVersionString from '$version'"
 
 repo_root=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")/../.." && pwd -P)
-icon="$repo_root/resources/icon.icns"
-[[ -f "$icon" ]] || die "the bundle icon is missing: $icon"
+icon_source="$repo_root/resources/devserial.icon"
+[[ -f "$icon_source/icon.json" ]] || die "the Icon Composer source is missing: $icon_source"
 
 app="$output_dir/devserial.app"
 rm -rf -- "$app"
@@ -109,8 +114,20 @@ else
 fi
 chmod 0755 "$app/Contents/MacOS/devserial"
 
-cp "$icon" "$app/Contents/Resources/icon.icns"
-chmod 0644 "$app/Contents/Resources/icon.icns"
+# Compile the layered Icon Composer source for both distribution variants.
+# actool writes the native asset catalog, an .icns compatibility fallback and
+# the plist keys that name the icon in the bundle.
+for catalog in "$repo_root"/apple/Localizable.xcstrings "$repo_root"/resources/InfoPlist.xcstrings; do
+  xcrun xcstringstool compile "$catalog" --output-directory "$app/Contents/Resources"
+done
+icon_info=$(mktemp "${TMPDIR:-/tmp}/devserial-icon.XXXXXX")
+trap 'rm -f -- "$icon_info"' EXIT
+xcrun actool "$icon_source" --compile "$app/Contents/Resources" \
+  --platform macosx --minimum-deployment-target "$MIN_MACOS" \
+  --app-icon devserial --output-partial-info-plist "$icon_info" \
+  --output-format human-readable-text
+[[ -s "$app/Contents/Resources/Assets.car" ]] || die 'actool did not write Assets.car'
+[[ -s "$app/Contents/Resources/devserial.icns" ]] || die 'actool did not write devserial.icns'
 
 # The licence, the notices of the bundled third-party software and the full
 # licence texts they refer to travel with the app, as in the archives.
@@ -160,8 +177,6 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<string>en</string>
 	<key>CFBundleExecutable</key>
 	<string>devserial</string>
-	<key>CFBundleIconFile</key>
-	<string>icon</string>
 	<key>CFBundleIdentifier</key>
 	<string>${bundle_id}</string>
 	<key>CFBundleInfoDictionaryVersion</key>
@@ -173,7 +188,7 @@ cat > "$app/Contents/Info.plist" <<PLIST
 	<key>CFBundleShortVersionString</key>
 	<string>${short_version}</string>
 	<key>CFBundleVersion</key>
-	<string>${short_version}</string>
+	<string>${build_number}</string>
 	<key>LSMinimumSystemVersion</key>
 	<string>${MIN_MACOS}</string>
 	<key>NSHighResolutionCapable</key>
@@ -190,9 +205,12 @@ ${variant_keys}	<key>NSHumanReadableCopyright</key>
 </plist>
 PLIST
 chmod 0644 "$app/Contents/Info.plist"
+/usr/libexec/PlistBuddy -c "Merge '$icon_info'" "$app/Contents/Info.plist"
 
 # What is claimed above has to hold for the tree that was just written.
 plutil -lint "$app/Contents/Info.plist" >/dev/null
+icon_name=$(/usr/libexec/PlistBuddy -c 'Print :CFBundleIconName' "$app/Contents/Info.plist")
+[[ "$icon_name" == devserial ]] || die "the bundle names the wrong icon: $icon_name"
 if [[ "$variant" == app-store ]]; then
   [[ ! -e "$app/Contents/Frameworks" ]] || die "the app-store bundle must not carry frameworks"
   ! grep -q '<key>SU' "$app/Contents/Info.plist" \

@@ -47,6 +47,8 @@ jobs:
         with:
           fetch-depth: 0
           persist-credentials: false
+      - name: Verify native app versions
+        run: python3 scripts/release/check-apple-version.py
       - name: The tag, the commit and both manifests must agree
         id: identity
         env:
@@ -469,8 +471,8 @@ jobs:
           merge-multiple: true
           path: archives
 
-      # make-macos-app.sh copies licenses/*.txt into the bundle and refuses to
-      # run without the generated text.
+      # make-macos-app.sh compiles the layered icon and copies licenses/*.txt
+      # into the bundle, refusing to run without the generated text.
       - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
         with:
           name: third-party-licenses
@@ -499,6 +501,11 @@ jobs:
             test -f "dist/devserial.app/Contents/Resources/$f" \
               || { echo "::error::the bundle lacks $f"; exit 1; }
           done
+          for f in Assets.car devserial.icns; do
+            test -s "dist/devserial.app/Contents/Resources/$f" \
+              || { echo "::error::the bundle lacks its compiled icon $f"; exit 1; }
+          done
+          test "$(plutil -extract CFBundleIconName raw dist/devserial.app/Contents/Info.plist)" = devserial
 
       - name: Import the Developer ID certificate into a throwaway keychain
         env:
@@ -676,12 +683,22 @@ jobs:
           # Apple silicon only: the store offers an arm64 build to no Intel Mac.
           tar xzf "archives/devserial-${VERSION}-aarch64-apple-darwin.tar.gz" \
             -C bin devserial
-          ./scripts/release/make-macos-app.sh --version "$VERSION" --variant app-store \
+          APP_STORE_BUILD_NUMBER=$((100 + GITHUB_RUN_NUMBER)) \
+            ./scripts/release/make-macos-app.sh --version "$VERSION" --variant app-store \
             --arm64 bin/devserial --output-dir dist
+          plist=dist/devserial.app/Contents/Info.plist
+          [[ "$(plutil -extract CFBundleVersion raw -o - "$plist")" == "$((100 + GITHUB_RUN_NUMBER))" ]]
+          [[ "$(plutil -extract CFBundleShortVersionString raw -o - "$plist")" == "${VERSION%%-*}" ]]
+          [[ "$(plutil -extract ITSAppUsesNonExemptEncryption raw -o - "$plist")" == false ]]
           for f in LICENSE THIRD-PARTY-NOTICES.md licenses/OFL-1.1.txt licenses/THIRD-PARTY-LICENSES.txt; do
             test -f "dist/devserial.app/Contents/Resources/$f" \
               || { echo "::error::the bundle lacks $f"; exit 1; }
           done
+          for f in Assets.car devserial.icns; do
+            test -s "dist/devserial.app/Contents/Resources/$f" \
+              || { echo "::error::the store bundle lacks its compiled icon $f"; exit 1; }
+          done
+          test "$(plutil -extract CFBundleIconName raw dist/devserial.app/Contents/Info.plist)" = devserial
 
       - name: Run the bundle in the App Sandbox
         run: |
@@ -920,8 +937,7 @@ jobs:
           TEAM_ID: ${{ vars.APPLE_TEAM_ID }}
         run: |
           set -euo pipefail
-          # As for the Mac bundle: at most three numbers, no prerelease suffix,
-          # and the same string as the build number.
+          build=$((100 + GITHUB_RUN_NUMBER))
           short_version=${VERSION%%-*}
           [[ "$short_version" =~ ^[0-9]+(\.[0-9]+){0,2}$ ]] \
             || { echo "::error::cannot derive a store version from $VERSION"; exit 1; }
@@ -930,7 +946,7 @@ jobs:
             -project ios/devserial.xcodeproj -scheme devserial \
             -configuration Release -sdk iphoneos -destination 'generic/platform=iOS' \
             -archivePath "$archive" \
-            MARKETING_VERSION="$short_version" CURRENT_PROJECT_VERSION="$short_version" \
+            MARKETING_VERSION="$short_version" CURRENT_PROJECT_VERSION="$build" \
             DEVELOPMENT_TEAM="$TEAM_ID" CODE_SIGN_STYLE=Manual \
             CODE_SIGN_IDENTITY="$APP_IDENTITY" \
             PROVISIONING_PROFILE_SPECIFIER="$PROFILE_UUID" \
@@ -964,11 +980,9 @@ jobs:
           mv "$RUNNER_TEMP/export/devserial.ipa" "$ipa"
           # The version the store will read, from the package itself.
           unzip -p "$ipa" Payload/devserial.app/Info.plist > packaged.plist
-          for key in CFBundleShortVersionString CFBundleVersion; do
-            got=$(/usr/libexec/PlistBuddy -c "Print :$key" packaged.plist)
-            [[ "$got" == "$short_version" ]] \
-              || { echo "::error::$key is $got, not $short_version"; exit 1; }
-          done
+          [[ "$(plutil -extract CFBundleShortVersionString raw -o - packaged.plist)" == "$short_version" ]]
+          [[ "$(plutil -extract CFBundleVersion raw -o - packaged.plist)" == "$build" ]]
+          [[ "$(plutil -extract ITSAppUsesNonExemptEncryption raw -o - packaged.plist)" == false ]]
           # The folder reference in project.yml silently bundles nothing if
           # the file is missing, so look into the package itself.
           unzip -l "$ipa" | grep -q 'Payload/devserial.app/licenses/THIRD-PARTY-LICENSES.txt' \

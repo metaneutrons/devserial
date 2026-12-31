@@ -677,7 +677,7 @@ fn run_transfer(
 /// The frame characters come off, because they are decoration around the words
 /// rather than part of them.
 #[cfg(feature = "esp")]
-fn failure_summary(text: &str) -> String {
+pub(crate) fn failure_summary(text: &str) -> String {
     text.lines()
         .map(|line| {
             line.trim()
@@ -1088,11 +1088,7 @@ const NO_LOCAL_PORTS: &str = "An iPhone or iPad cannot drive USB serial adapters
      computer instead, through the devserial daemon running there: one found \
      on this network, or user@host over SSH.";
 
-/// Install fonts and spacing.
-///
-/// Shared by both entry points, which previously carried two copies of this
-/// hundred-line block.
-fn configure_style(ctx: &egui::Context) {
+fn install_fonts(ctx: &egui::Context) {
     let mut fonts = egui::FontDefinitions::default();
     fonts.font_data.insert(
         "jetbrains_mono".to_owned(),
@@ -1106,18 +1102,59 @@ fn configure_style(ctx: &egui::Context) {
         .or_default()
         .insert(0, "jetbrains_mono".to_owned());
 
-    // Prefer the native UI face (San Francisco) for proportional text where
-    // one exists. The serial data itself stays in the monospaced face.
-    #[cfg(any(target_os = "macos", target_os = "ios"))]
-    {
-        #[cfg(target_os = "macos")]
-        let candidates: &[&str] = &[
+    #[cfg(any(target_os = "linux", target_os = "windows"))]
+    for (name, family, bytes) in [
+        (
+            "inter",
+            egui::FontFamily::Proportional,
+            include_bytes!("../resources/fonts/Inter.ttf").as_slice(),
+        ),
+        (
+            "inter_mono",
+            egui::FontFamily::Monospace,
+            include_bytes!("../resources/fonts/InterMono-Regular.ttf").as_slice(),
+        ),
+    ] {
+        fonts
+            .font_data
+            .insert(name.into(), Arc::new(egui::FontData::from_static(bytes)));
+        fonts
+            .families
+            .entry(family)
+            .or_default()
+            .insert(0, name.into());
+    }
+    // Read Apple's faces locally. No system font is redistributed.
+    #[cfg(target_os = "macos")]
+    for (name, family, path) in [
+        (
+            "system_ui",
+            egui::FontFamily::Proportional,
             "/System/Library/Fonts/SFNS.ttf",
-            "/System/Library/Fonts/SFPro.ttf",
-            "/System/Library/Fonts/SF-Pro.ttf",
-            "/Library/Fonts/SF-Pro.ttf",
-        ];
-        #[cfg(target_os = "ios")]
+        ),
+        (
+            "system_mono",
+            egui::FontFamily::Monospace,
+            "/System/Library/Fonts/SFNSMono.ttf",
+        ),
+    ] {
+        if let Ok(bytes) = std::fs::read(path) {
+            let mut data = egui::FontData::from_owned(bytes);
+            // The variable SF Mono file defaults to Light on some macOS versions.
+            data.tweak.coords.push(b"wght", 400.0);
+            if family == egui::FontFamily::Proportional {
+                data.tweak.coords.push(b"opsz", 17.0);
+            }
+            fonts.font_data.insert(name.into(), Arc::new(data));
+            fonts
+                .families
+                .entry(family)
+                .or_default()
+                .insert(0, name.into());
+        }
+    }
+    #[cfg(target_os = "ios")]
+    {
         let system_font = ios_system_font();
         #[cfg(target_os = "ios")]
         let candidates: &[&str] = &system_font.as_deref().into_iter().collect::<Vec<_>>();
@@ -1144,10 +1181,265 @@ fn configure_style(ctx: &egui::Context) {
         .push("jetbrains_mono".to_owned());
 
     ctx.set_fonts(fonts);
+}
 
+// Reserve the button height before a wrapped row lays out its first item.
+// The dot is geometry so a fallback symbol font cannot shift the baseline.
+fn connection_indicator(ui: &mut egui::Ui, color: egui::Color32, text: &str) -> egui::Response {
+    let galley = egui::WidgetText::from(text).into_galley(
+        ui,
+        Some(egui::TextWrapMode::Extend),
+        f32::INFINITY,
+        egui::TextStyle::Button,
+    );
+    let size = galley.size();
+    let height = 2.0_f32
+        .mul_add(ui.spacing().button_padding.y, size.y)
+        .max(ui.spacing().interact_size.y);
+    let radius = size.y * 0.23;
+    let inset = radius.mul_add(2.0, ui.spacing().icon_spacing);
+    let (rect, response) =
+        ui.allocate_exact_size(egui::vec2(size.x + inset, height), egui::Sense::hover());
+    let center = rect.center().y;
+    ui.painter()
+        .circle_filled(egui::pos2(rect.left() + radius, center), radius, color);
+    ui.painter().galley(
+        egui::pos2(rect.left() + inset, center - size.y / 2.0),
+        galley,
+        color,
+    );
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Label, ui.is_enabled(), text));
+    response
+}
+
+#[derive(Clone, Copy)]
+enum ToolbarIcon {
+    Connection,
+    Settings,
+    Export,
+    Pause,
+    Resume,
+    Filter,
+    More,
+    Collapse,
+}
+
+/// A compact toolbar button whose icon is drawn from vector primitives, so
+/// its appearance does not depend on a platform symbol font.
+#[expect(
+    clippy::too_many_lines,
+    reason = "one vector drawing definition for compact toolbar controls"
+)]
+fn toolbar_icon_button(
+    ui: &mut egui::Ui,
+    icon: ToolbarIcon,
+    label: &str,
+    enabled: bool,
+) -> egui::Response {
+    let response = ui.add_enabled(
+        enabled,
+        egui::Button::new("").min_size(egui::vec2(34.0, 30.0)),
+    );
+    let color = ui
+        .visuals()
+        .widgets
+        .inactive
+        .fg_stroke
+        .color
+        .gamma_multiply(if enabled { 1.0 } else { 0.45 });
+    let stroke = egui::Stroke::new(1.7, color);
+    let rect = response.rect.shrink(8.0);
+    let center = rect.center();
+    let line = |from: egui::Pos2, to: egui::Pos2| {
+        ui.painter().line_segment([from, to], stroke);
+    };
+    match icon {
+        ToolbarIcon::Connection => {
+            ui.painter().circle_stroke(center, 6.0, stroke);
+            line(
+                egui::pos2(center.x, center.y - 9.0),
+                egui::pos2(center.x, center.y - 1.0),
+            );
+        }
+        ToolbarIcon::Settings => {
+            ui.painter().circle_stroke(center, 3.1, stroke);
+            for step in [0_u8, 1, 2, 3, 4, 5, 6, 7] {
+                let angle = std::f32::consts::TAU * f32::from(step) / 8.0;
+                let (sin, cos) = angle.sin_cos();
+                line(
+                    center + egui::vec2(cos * 4.5, sin * 4.5),
+                    center + egui::vec2(cos * 7.0, sin * 7.0),
+                );
+            }
+        }
+        ToolbarIcon::Export => {
+            line(
+                egui::pos2(center.x, center.y - 7.0),
+                egui::pos2(center.x, center.y + 2.0),
+            );
+            line(
+                egui::pos2(center.x - 3.5, center.y - 1.0),
+                egui::pos2(center.x, center.y + 2.5),
+            );
+            line(
+                egui::pos2(center.x + 3.5, center.y - 1.0),
+                egui::pos2(center.x, center.y + 2.5),
+            );
+            line(
+                egui::pos2(center.x - 7.0, center.y + 3.0),
+                egui::pos2(center.x - 7.0, center.y + 7.0),
+            );
+            line(
+                egui::pos2(center.x - 7.0, center.y + 7.0),
+                egui::pos2(center.x + 7.0, center.y + 7.0),
+            );
+            line(
+                egui::pos2(center.x + 7.0, center.y + 7.0),
+                egui::pos2(center.x + 7.0, center.y + 3.0),
+            );
+        }
+        ToolbarIcon::Pause => {
+            line(
+                egui::pos2(center.x - 3.0, center.y - 6.0),
+                egui::pos2(center.x - 3.0, center.y + 6.0),
+            );
+            line(
+                egui::pos2(center.x + 3.0, center.y - 6.0),
+                egui::pos2(center.x + 3.0, center.y + 6.0),
+            );
+        }
+        ToolbarIcon::Resume => {
+            ui.painter().add(egui::Shape::convex_polygon(
+                vec![
+                    egui::pos2(center.x - 4.0, center.y - 7.0),
+                    egui::pos2(center.x + 6.0, center.y),
+                    egui::pos2(center.x - 4.0, center.y + 7.0),
+                ],
+                color,
+                egui::Stroke::NONE,
+            ));
+        }
+        ToolbarIcon::Filter => {
+            line(
+                egui::pos2(center.x - 7.0, center.y - 6.0),
+                egui::pos2(center.x + 7.0, center.y - 6.0),
+            );
+            line(
+                egui::pos2(center.x - 7.0, center.y - 6.0),
+                egui::pos2(center.x - 2.0, center.y),
+            );
+            line(
+                egui::pos2(center.x + 7.0, center.y - 6.0),
+                egui::pos2(center.x + 2.0, center.y),
+            );
+            line(
+                egui::pos2(center.x - 2.0, center.y),
+                egui::pos2(center.x - 2.0, center.y + 6.0),
+            );
+            line(
+                egui::pos2(center.x + 2.0, center.y),
+                egui::pos2(center.x + 2.0, center.y + 6.0),
+            );
+            line(
+                egui::pos2(center.x - 2.0, center.y + 6.0),
+                egui::pos2(center.x + 2.0, center.y + 6.0),
+            );
+        }
+        ToolbarIcon::More => {
+            for offset in [-5.0, 0.0, 5.0] {
+                ui.painter()
+                    .circle_filled(egui::pos2(center.x + offset, center.y), 1.3, color);
+            }
+        }
+        ToolbarIcon::Collapse => {
+            line(
+                egui::pos2(center.x - 6.0, center.y + 2.0),
+                egui::pos2(center.x, center.y - 4.0),
+            );
+            line(
+                egui::pos2(center.x, center.y - 4.0),
+                egui::pos2(center.x + 6.0, center.y + 2.0),
+            );
+            line(
+                egui::pos2(center.x - 6.0, center.y + 6.0),
+                egui::pos2(center.x + 6.0, center.y + 6.0),
+            );
+        }
+    }
+    response.widget_info(|| egui::WidgetInfo::labeled(egui::Role::Button, enabled, label));
+    response.on_hover_text(label)
+}
+
+#[cfg(test)]
+#[test]
+fn connection_indicator_aligns_with_the_first_toolbar_button() {
+    for scale in [1.0, 1.25, 1.5, 2.0] {
+        let ctx = egui::Context::default();
+        ctx.set_pixels_per_point(scale);
+        let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+            ui.spacing_mut().button_padding.y = 5.0;
+            for state in ["Connected", "Disconnected", "Retrying", "Reconnecting"] {
+                ui.horizontal_wrapped(|ui| {
+                    let label = connection_indicator(ui, egui::Color32::GREEN, state);
+                    let button = ui.button("Disconnect");
+                    let delta = (label.rect.center().y - button.rect.center().y).abs();
+                    assert!(delta <= 0.5 / scale, "{state} at {scale}x: {delta} pt");
+                });
+            }
+        });
+        output.textures_delta.clear();
+    }
+}
+
+#[cfg(test)]
+#[test]
+fn compact_toolbar_icons_wrap_inside_a_narrow_row() {
+    let ctx = egui::Context::default();
+    let mut edges = Vec::new();
+    let mut output = ctx.run_ui(egui::RawInput::default(), |ui| {
+        ui.set_width(82.0);
+        let right = ui.max_rect().right();
+        ui.horizontal_wrapped(|ui| {
+            for (icon, label) in [
+                (ToolbarIcon::Connection, "Reconnect"),
+                (ToolbarIcon::Settings, "Serial settings"),
+                (ToolbarIcon::Export, "Export lines"),
+                (ToolbarIcon::Pause, "Pause display"),
+                (ToolbarIcon::Resume, "Resume display"),
+                (ToolbarIcon::Filter, "Focus filter"),
+                (ToolbarIcon::More, "Show toolbar"),
+                (ToolbarIcon::Collapse, "Hide toolbar"),
+            ] {
+                edges.push(toolbar_icon_button(ui, icon, label, true).rect.right());
+            }
+        });
+        assert!(edges.iter().all(|edge| *edge <= right + 0.5));
+    });
+    output.textures_delta.clear();
+}
+
+/// Shared by the standalone monitor and connection manager.
+fn configure_style(ctx: &egui::Context) {
+    install_fonts(ctx);
     let mut style = (*ctx.global_style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 4.0);
-    style.spacing.button_padding = egui::vec2(8.0, 4.0);
+    // Keep the glyph atlas at native display scale. On Retina screens the
+    // unhinted outline preserves SF's curves; 1x screens benefit from hinting.
+    style.visuals.text_options.font_hinting = ctx.pixels_per_point() < 1.5;
+    style.visuals.text_options.subpixel_binning = true;
+    for (role, size) in [
+        (egui::TextStyle::Small, 12.0),
+        (egui::TextStyle::Body, 14.0),
+        (egui::TextStyle::Button, 14.0),
+        (egui::TextStyle::Heading, 21.0),
+        (egui::TextStyle::Monospace, 13.0),
+    ] {
+        if let Some(font) = style.text_styles.get_mut(&role) {
+            font.size = size;
+        }
+    }
+    style.spacing.item_spacing = egui::vec2(8.0, 5.0);
+    style.spacing.button_padding = egui::vec2(9.0, 5.0);
+
     ctx.set_global_style(style);
 
     // The scale is part of how the interface is drawn, so it is restored with
@@ -1861,6 +2153,11 @@ type Pending<T> = Option<std::sync::mpsc::Receiver<Result<T, String>>>;
 )]
 pub struct PortConfigDialogState {
     pub available_ports: Vec<String>,
+    scan: Option<Background<std::io::Result<Vec<String>>>>,
+    scan_at: Option<std::time::Instant>,
+    scan_error: Option<String>,
+    arrivals: Vec<String>,
+    removed: Option<String>,
     pub selected_port: String,
     pub custom_port: String,
     pub use_custom_port: bool,
@@ -1918,6 +2215,11 @@ impl PortConfigDialogState {
             .map_or_else(String::new, crate::remote::RemoteTarget::spec);
         let mut state = Self {
             available_ports: Vec::new(),
+            scan: None,
+            scan_at: None,
+            scan_error: None,
+            arrivals: Vec::new(),
+            removed: None,
             selected_port: String::new(),
             custom_port: String::new(),
             use_custom_port: false,
@@ -1978,15 +2280,20 @@ impl PortConfigDialogState {
 
     /// Refresh the list of offered ports.
     ///
-    /// Ports already shown in a window are skipped when choosing what to
-    /// preselect. Landing on one of them opened the dialog in a state nobody
-    /// asked for: a warning, and a primary button that cannot be pressed.
+    /// Keep a still valid selection, but never choose a replacement automatically.
     ///
     /// The ports of another machine come from its daemon, over SSH, which can
     /// take a second or fail, so that question runs off the interface thread
     /// and its answer is taken up by [`Self::poll_jobs`].
     pub fn rescan(&mut self, active_ports: &[String]) {
         self.listed_label = self.remote_label();
+        if self.listed_label.is_some() || !self.remote_input.trim().is_empty() {
+            self.scan = None;
+            self.scan_at = None;
+            self.scan_error = None;
+            self.arrivals.clear();
+            self.removed = None;
+        }
         match self.target() {
             Ok(target) if target.remote.is_some() => {
                 self.available_ports.clear();
@@ -2008,30 +2315,106 @@ impl PortConfigDialogState {
         }
         // A device without serial ports of its own still has the demo, which
         // the daemon in the app itself serves.
-        self.available_ports = if has_local_ports() {
-            crate::demo::with_demo(crate::port_manager::available_ports())
+        if has_local_ports() {
+            if self.available_ports.is_empty() {
+                self.available_ports.push(crate::demo::DEMO_PORT.to_owned());
+            }
+            if self.scan.is_none() {
+                self.scan = Some(Background::spawn(crate::port_manager::scan_ports));
+            }
         } else {
-            vec![crate::demo::DEMO_PORT.to_string()]
-        };
-        self.preselect(active_ports);
+            self.available_ports = vec![crate::demo::DEMO_PORT.to_owned()];
+            self.retain_selection(active_ports);
+        }
     }
 
-    /// Keep the chosen port when it can still be opened, else offer the first
-    /// one that can.
-    fn preselect(&mut self, active_ports: &[String]) {
-        let selection_still_works = !self.selected_port.is_empty()
-            && self.available_ports.contains(&self.selected_port)
-            && !is_active(active_ports, &self.selected_port);
-        if selection_still_works {
+    fn poll_devices(&mut self, ui: &egui::Ui, active: &[String]) {
+        use std::time::{Duration, Instant};
+        if !has_local_ports() || !self.remote_input.trim().is_empty() || self.listed_label.is_some()
+        {
             return;
         }
+        if let Some(result) = self.scan.as_ref().and_then(Background::poll) {
+            self.scan = None;
+            match result.and_then(|ports| ports.map_err(|e| e.to_string())) {
+                Ok(ports) => {
+                    self.scan_error = None;
+                    self.update_devices(ports, active);
+                }
+                Err(reason) => self.scan_error = Some(reason),
+            }
+            self.scan_at = Some(Instant::now());
+        }
+        if self.scan.is_none()
+            && self
+                .scan_at
+                .is_none_or(|t| t.elapsed() >= Duration::from_secs(2))
+        {
+            self.rescan(active);
+        }
+        ui.ctx()
+            .request_repaint_after(Duration::from_millis(if self.scan.is_some() {
+                100
+            } else {
+                500
+            }));
+    }
 
-        self.selected_port = self
-            .available_ports
-            .iter()
-            .find(|port| !is_active(active_ports, port))
-            .cloned()
-            .unwrap_or_default();
+    fn update_devices(&mut self, ports: Vec<String>, active: &[String]) {
+        self.arrivals.retain(|p| ports.contains(p));
+        if self.scan_at.is_some() {
+            self.arrivals.extend(
+                ports
+                    .iter()
+                    .filter(|p| {
+                        !self.available_ports.contains(p)
+                            && !p.to_ascii_lowercase().contains("bluetooth")
+                    })
+                    .cloned(),
+            );
+        }
+        self.available_ports = crate::demo::with_demo(ports);
+        if !self.selected_port.is_empty() && !self.available_ports.contains(&self.selected_port) {
+            self.removed = Some(std::mem::take(&mut self.selected_port));
+        }
+        self.retain_selection(active);
+    }
+
+    // Never silently switch a hardware target. A system Bluetooth endpoint
+    // and the simulator are both valid choices only after an explicit click.
+    fn retain_selection(&mut self, active: &[String]) {
+        if !self.available_ports.contains(&self.selected_port)
+            || is_active(active, &self.selected_port)
+        {
+            self.selected_port.clear();
+        }
+    }
+
+    fn device_hint(&mut self, ui: &mut egui::Ui, active: &[String]) {
+        if !self.remote_input.trim().is_empty() || self.use_custom_port {
+            return;
+        }
+        if let Some(err) = &self.scan_error {
+            ui.label(format!(
+                "Cannot list ports. Check device permissions and refresh. {err}"
+            ));
+        } else if let Some(port) = &self.removed {
+            ui.label(format!("{port} was unplugged. Select a port to continue."));
+        } else if self.scan_at.is_none() {
+            ui.label("Looking for serial devices…");
+        } else if self.arrivals.is_empty() && self.selected_port.is_empty() {
+            ui.label("Plug in a board to see its port here.");
+        }
+        for port in &self.arrivals {
+            if self.selected_port != *port
+                && !is_active(active, port)
+                && ui.link(format!("Use new port · {port}")).clicked()
+            {
+                self.selected_port.clone_from(port);
+                self.error_message = None;
+                self.removed = None;
+            }
+        }
     }
 
     /// Start looking for daemons that announce themselves.
@@ -2081,7 +2464,7 @@ impl PortConfigDialogState {
                 Ok(Ok(ports)) => {
                     self.available_ports = ports;
                     let active = std::mem::take(&mut self.listing_active);
-                    self.preselect(&active);
+                    self.retain_selection(&active);
                     self.daemon_note = None;
                     self.listing = None;
                 }
@@ -2258,6 +2641,8 @@ impl PortConfigDialogState {
         self.discovered_destination = discovered.then(|| destination.clone());
         self.remote_input = destination;
         self.selected_port.clear();
+        self.custom_port.clear();
+        self.available_ports.clear();
         self.error_message = None;
         self.pair_offer = None;
         self.pair_error = None;
@@ -2275,7 +2660,7 @@ impl PortConfigDialogState {
 
         let heading = ui.label(
             egui::RichText::new(if has_local_ports() {
-                "Daemon:"
+                "SSH destination"
             } else {
                 "Or connect to a devserial daemon:"
             })
@@ -2306,7 +2691,9 @@ impl PortConfigDialogState {
             });
             // A destination typed by hand is taken up when the field is left,
             // and only if it names another daemon than the list shows.
-            if response.lost_focus() && self.remote_label() != self.listed_label {
+            if response.lost_focus()
+                && (self.remote_label() != self.listed_label || self.target().is_err())
+            {
                 let typed = self.remote_input.trim().to_string();
                 let discovered = self.discovered_destination.as_deref() == Some(typed.as_str());
                 self.choose_daemon(typed, discovered, active_ports);
@@ -2409,7 +2796,11 @@ impl PortConfigDialogState {
 
     #[must_use]
     pub fn effective_port(&self) -> String {
-        if self.use_custom_port || self.selected_port.is_empty() {
+        if self.use_custom_port
+            || (!self.remote_input.is_empty()
+                && self.available_ports.is_empty()
+                && self.daemon_note.is_none())
+        {
             self.custom_port.trim().to_string()
         } else {
             self.selected_port.clone()
@@ -2477,7 +2868,16 @@ impl PortConfigDialogState {
             ui.add_space(8.0);
         }
 
-        self.render_daemon_picker(ui, active_ports);
+        if has_local_ports() {
+            let active = !self.remote_input.is_empty()
+                || self.pair_offer.is_some()
+                || self.listing.is_some();
+            egui::CollapsingHeader::new("Connect to another computer")
+                .open(active.then_some(true))
+                .show(ui, |ui| self.render_daemon_picker(ui, active_ports));
+        } else {
+            self.render_daemon_picker(ui, active_ports);
+        }
         ui.add_space(8.0);
 
         // Without ports of its own and without a daemon chosen, there is
@@ -2504,23 +2904,29 @@ impl PortConfigDialogState {
         ui.separator();
         ui.add_space(8.0);
 
+        self.poll_devices(ui, active_ports);
         // Port selection
-        ui.label(egui::RichText::new("Serial Port / Device:").strong());
+        let port_label = ui.label(egui::RichText::new("Serial port").strong());
         {
             ui.horizontal(|ui| {
                 if self.listing.is_some() {
                     ui.add(egui::Spinner::new());
                     ui.label("Listing the ports of the other machine…");
-                } else if self.available_ports.is_empty() || self.use_custom_port {
+                } else if (self.available_ports.is_empty() && !self.remote_input.is_empty())
+                    || self.use_custom_port
+                {
                     let resp = ui.add(
                         egui::TextEdit::singleline(&mut self.custom_port)
-                            .desired_width(field_width(ui))
+                            .desired_width(
+                                field_width(ui).min((ui.available_width() - 90.0).max(80.0)),
+                            )
                             .hint_text(if has_local_ports() {
                                 "/dev/cu.usbmodem... or COM3"
                             } else {
                                 "/dev/ttyUSB0 or COM3 on the daemon's machine"
                             }),
                     );
+                    let resp = resp.labelled_by(port_label.id);
                     resp.context_menu(|ui| {
                         text_edit_context_menu(ui, &mut self.custom_port);
                     });
@@ -2536,7 +2942,7 @@ impl PortConfigDialogState {
 
                     egui::ComboBox::from_id_salt("port_selection_combo")
                         .selected_text(display_title)
-                        .width(field_width(ui))
+                        .width(field_width(ui).min((ui.available_width() - 90.0).max(80.0)))
                         .show_ui(ui, |ui| {
                             for (index, p) in self.available_ports.iter().enumerate() {
                                 let is_open = is_active(active_ports, p);
@@ -2559,22 +2965,38 @@ impl PortConfigDialogState {
                                         );
                                     });
                                 } else {
-                                    ui.selectable_value(&mut self.selected_port, p.clone(), label);
+                                    let label = if self.arrivals.contains(p) {
+                                        format!("New · {label}")
+                                    } else if p.to_ascii_lowercase().contains("bluetooth") {
+                                        format!("Bluetooth · {label}")
+                                    } else {
+                                        label
+                                    };
+                                    if ui
+                                        .selectable_value(&mut self.selected_port, p.clone(), label)
+                                        .clicked()
+                                    {
+                                        self.removed = None;
+                                        self.error_message = None;
+                                    }
                                 }
                             }
-                        });
+                        })
+                        .response
+                        .labelled_by(port_label.id);
                 }
 
                 if ui
-                    .button("🔄 Rescan")
+                    .button("Refresh")
                     .on_hover_text("Rescan available serial ports")
                     .clicked()
                 {
                     self.rescan(active_ports);
                 }
             });
-            ui.add_space(4.0);
-            ui.checkbox(&mut self.use_custom_port, "Enter the device path by hand")
+            ui.add_space(2.0);
+            self.device_hint(ui, active_ports);
+            ui.checkbox(&mut self.use_custom_port, "Enter a device path")
                 .on_hover_text("Type a path instead of picking a detected port");
         }
 
@@ -2588,7 +3010,7 @@ impl PortConfigDialogState {
             && self.available_ports.iter().any(|p| crate::demo::is_demo(p));
         if offers_demo {
             ui.add_space(2.0);
-            let text = "\u{25b6} No device at hand? Try the demo board";
+            let text = "\u{25b6} Try the demo board";
             let link = ui.link(text).on_hover_text(crate::demo::DEMO_SUMMARY);
             speak_plainly(&link, egui::Role::Link, text);
             if link.clicked() {
@@ -2622,7 +3044,7 @@ impl PortConfigDialogState {
             ui.separator();
             ui.add_space(8.0);
 
-            ui.label(egui::RichText::new("Baud Rate:").strong());
+            ui.label(egui::RichText::new("Baud rate").strong());
             baud_controls(
                 ui,
                 "connect_dialog",
@@ -2634,16 +3056,24 @@ impl PortConfigDialogState {
             ui.separator();
             ui.add_space(8.0);
 
-            ui.label(egui::RichText::new("Framing & Flow Control:").strong());
-            framing_controls(ui, "connect_dialog", &mut self.config);
+            egui::CollapsingHeader::new("Data bits, parity and flow control").show(ui, |ui| {
+                framing_controls(ui, "connect_dialog", &mut self.config);
+            });
         }
 
         if let Some(ref err) = self.error_message {
             ui.add_space(8.0);
-            ui.colored_label(egui::Color32::from_rgb(255, 90, 90), format!("⚠ {err}"));
+            ui.strong(connection_advice(err));
+            ui.collapsing("Technical details", |ui| {
+                ui.label(err);
+            });
         }
 
-        let has_port = !eff_port.is_empty() && !is_already_open;
+        let has_port = !eff_port.is_empty()
+            && !is_already_open
+            && self.listing.is_none()
+            && self.listed_label == self.remote_label()
+            && (demo || self.use_custom_port || self.scan_error.is_none());
         let (primary, tooltip) = if demo {
             (
                 "\u{25b6} Open Demo",
@@ -2651,7 +3081,7 @@ impl PortConfigDialogState {
             )
         } else {
             (
-                "🔌 Connect / Open Port",
+                "Open port",
                 "Open connection to serial port and start live monitoring",
             )
         };
@@ -2715,6 +3145,7 @@ pub struct PortMonitorState {
     history_idx: Option<usize>,
     history_draft: String,
     connected: bool,
+    interruption: Interruption,
     pub writer: Option<Arc<std::sync::Mutex<Box<dyn std::io::Write + Send>>>>,
     pub reconfigure: Option<ReconfigureFn>,
     /// Carries out Break, DTR, RTS and macros through the session.
@@ -2836,6 +3267,39 @@ pub struct PortMonitorState {
 }
 
 impl PortMonitorState {
+    /// What the daemon last reported about the port's connection.
+    #[must_use]
+    pub fn connection_state(&self) -> Option<crate::reader::ConnectionState> {
+        self.keepalive
+            .as_ref()
+            .and_then(|keepalive| keepalive.connection_state())
+    }
+
+    /// What has arrived since the most recent line delimiter, if anything.
+    #[must_use]
+    pub fn open_prompt(&self) -> Option<String> {
+        self.open_line().map(|line| line.payload)
+    }
+
+    /// Whether the device's current prompt asks for a password or another
+    /// secret, using the same check as the monitor's send field.
+    #[must_use]
+    pub fn awaits_secret_prompt(&self) -> bool {
+        if let Some(prompt) = self.open_prompt() {
+            return crate::send_history::asks_for_secret(&prompt);
+        }
+        // Native clients page the database directly and do not populate the egui buffer.
+        let last = self
+            .storage
+            .last_id()
+            .and_then(|id| self.storage.read_lines(id, 1));
+        last.map_or(true, |lines| {
+            lines
+                .last()
+                .is_some_and(|line| crate::send_history::asks_for_secret(&line.payload))
+        })
+    }
+
     /// What tells this window apart from every other: the port, and the
     /// machine when it is not this one. Two machines can each have a
     /// `/dev/ttyUSB0`, and egui would otherwise give both windows one id.
@@ -2887,7 +3351,7 @@ impl PortMonitorState {
     }
 
     #[must_use]
-    #[allow(clippy::too_many_arguments)]
+    #[allow(clippy::too_many_arguments, clippy::too_many_lines)]
     pub fn new_with_reconfigure(
         port_name: String,
         port_info: String,
@@ -2929,6 +3393,7 @@ impl PortMonitorState {
             history_idx: None,
             history_draft: String::new(),
             connected: true,
+            interruption: Interruption::default(),
             writer,
             reconfigure,
             action,
@@ -3400,7 +3865,7 @@ impl PortMonitorState {
             return;
         }
         let config = self.current_config();
-        let connect = !self.connected;
+        let connect = !self.connected || self.status_error().is_some();
         // Opening or closing goes through the daemon, a round trip that is
         // noticeable over SSH; the window keeps drawing meanwhile.
         self.jobs.toggle = Some((connect, Background::spawn(move || toggle(connect, &config))));
@@ -3415,6 +3880,9 @@ impl PortMonitorState {
         }
 
         self.connected = connect;
+        if !connect {
+            self.interruption = Interruption::default();
+        }
         self.forget_signal_lines();
         let notice = if connect {
             format!(
@@ -3556,6 +4024,7 @@ impl PortMonitorState {
             .frame(inset_frame(bar, &ctx, true, false))
             .show(ui, |ui| {
                 self.render_toolbar(ui);
+                self.render_recovery(ui);
             });
 
         // Input bar (bottom), or the keyboard bar of the terminal view
@@ -4591,29 +5060,14 @@ impl MultiMonitorApp {
                                 );
                                 ui.add_space(6.0);
                             }
-                            ui.heading(egui::RichText::new("devserial").strong().size(22.0));
-                            ui.label(
-                                egui::RichText::new("Interactive serial hardware monitor")
-                                    .color(egui::Color32::from_rgb(170, 170, 180)),
-                            );
-                            ui.add_space(2.0);
-                            // Version, licence and copyright on one quiet line. Every
-                            // part but the year comes from the manifest, so none of it
-                            // can drift away from what was built.
-                            ui.label(
-                                egui::RichText::new(format!(
-                                    "v{}  \u{b7}  {}  \u{b7}  {}",
-                                    env!("CARGO_PKG_VERSION"),
-                                    env!("CARGO_PKG_LICENSE"),
-                                    crate::COPYRIGHT,
-                                ))
-                                .size(11.0)
-                                .color(egui::Color32::from_rgb(120, 120, 130)),
-                            );
-                            ui.add_space(16.0);
+                            ui.heading(egui::RichText::new("devserial").strong().size(26.0));
+                            ui.label("Open a serial port to follow your device’s output.");
+                            ui.add_space(8.0);
 
                             egui::Frame::group(ui.style())
-                                .inner_margin(16.0)
+                                .corner_radius(16.0)
+                                .fill(ui.visuals().faint_bg_color)
+                                .inner_margin(18.0)
                                 .show(ui, |ui| {
                                     // The widest row is the port selector, 260 for the
                                     // combo plus the rescan button. A panel wider than
@@ -4841,7 +5295,7 @@ impl PortMonitorState {
                 ui.separator();
                 ui.add_space(8.0);
 
-                ui.label(egui::RichText::new("Baud Rate:").strong());
+                ui.label(egui::RichText::new("Baud rate").strong());
                 let key = self.view_key();
                 baud_controls(
                     ui,
@@ -5941,6 +6395,69 @@ impl PortMonitorState {
         }
     }
 
+    pub(crate) fn status_error(&self) -> Option<String> {
+        self.keepalive.as_ref().and_then(|k| k.status_error())
+    }
+
+    fn port_closed(&self) -> bool {
+        self.status_error()
+            .is_some_and(|reason| reason.contains("is not open"))
+    }
+
+    fn ready_to_send(&self) -> bool {
+        self.connected
+            && self.jobs.toggle.is_none()
+            && self.status_error().is_none()
+            && !matches!(
+                self.keepalive.as_ref().and_then(|k| k.connection_state()),
+                Some(
+                    crate::reader::ConnectionState::Disconnected { .. }
+                        | crate::reader::ConnectionState::Reconnecting
+                )
+            )
+    }
+
+    fn render_recovery(&mut self, ui: &mut egui::Ui) {
+        if !self.connected || self.jobs.toggle.is_some() {
+            return;
+        }
+        let error = self.status_error();
+        let healthy = self.ready_to_send();
+        self.interruption.observe(healthy);
+        if !healthy {
+            ui.separator();
+            if let Some(reason) = error {
+                ui.strong(if self.port_closed() {
+                    "Port closed · use Connect to reopen it"
+                } else {
+                    "Port status unavailable · checking again automatically"
+                });
+                ui.label(connection_advice(&reason));
+                ui.collapsing("Technical details", |ui| {
+                    ui.label(reason);
+                });
+            } else {
+                ui.strong(format!("Check the cable and power for {}.", self.port_name));
+                ui.label(if self.config.auto_reconnect {"Waiting for the same port. If its name changed, open the new port manually."} else {"Automatic reconnection is off. Disconnect, then connect after plugging the device back in."});
+            }
+            ui.horizontal_wrapped(|ui| {
+                if ui.button("Choose another port…").clicked() {
+                    self.open_port_dialog_requested = true;
+                }
+                ui.label("Check the link before sending. Incoming data may be missing.");
+            });
+        } else if let Some(seconds) = self.interruption.gap {
+            ui.horizontal_wrapped(|ui| {
+                ui.label(format!(
+                    "Connection restored after {seconds} s · data may be missing."
+                ));
+                if ui.button("Dismiss").clicked() {
+                    self.interruption.gap = None;
+                }
+            });
+        }
+    }
+
     /// Colour and wording for the connection indicator.
     ///
     /// `self.connected` records what the user asked for. It says nothing about
@@ -5956,7 +6473,15 @@ impl PortMonitorState {
         if !self.connected {
             return (RED, "Disconnected".to_string());
         }
+        if self.status_error().is_some() {
+            return (AMBER, "Status unknown".to_owned());
+        }
         match self.keepalive.as_ref().and_then(|k| k.connection_state()) {
+            Some(crate::reader::ConnectionState::Disconnected { .. })
+                if !self.config.auto_reconnect =>
+            {
+                (RED, "Device offline".to_owned())
+            }
             Some(crate::reader::ConnectionState::Disconnected { attempts, .. }) => {
                 (RED, format!("Link lost, retrying ({attempts})"))
             }
@@ -5984,13 +6509,13 @@ impl PortMonitorState {
         }
         ui.horizontal(|ui| {
             let (status_color, status_label) = self.link_status();
-            ui.colored_label(status_color, format!("\u{25cf} {status_label}"));
+            let detail = self.status_error().map_or_else(
+                || format!("{status_label} · {}", self.port_name),
+                |reason| format!("{status_label}\n{reason}"),
+            );
+            connection_indicator(ui, status_color, &status_label).on_hover_text(detail);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui
-                    .button("Menu \u{25be}")
-                    .on_hover_text("Show the toolbar")
-                    .clicked()
-                {
+                if toolbar_icon_button(ui, ToolbarIcon::More, "Show the toolbar", true).clicked() {
                     self.toolbar_open = true;
                 }
             });
@@ -6004,29 +6529,32 @@ impl PortMonitorState {
             // First in the bar, where the Menu button that opened it was
             // last, so the way back is where the eye already is.
             if foldable
-                && ui
-                    .button("\u{25b2}")
-                    .on_hover_text("Hide the toolbar")
+                && toolbar_icon_button(ui, ToolbarIcon::Collapse, "Hide the toolbar", true)
                     .clicked()
             {
                 self.toolbar_open = false;
             }
             // Group 1: Connection status indicator & Disconnect/Connect toggle
             let (status_color, status_label) = self.link_status();
-            ui.colored_label(status_color, format!("● {status_label}"));
+            let detail = self.status_error().map_or_else(
+                || format!("{status_label} · {}", self.port_name),
+                |reason| format!("{status_label}\n{reason}"),
+            );
+            connection_indicator(ui, status_color, &status_label).on_hover_text(detail);
 
-            if self.connected {
-                if ui
-                    .button("⏏ Disconnect")
-                    .on_hover_text("Release serial port hardware handle (Cmd+K)")
-                    .clicked()
-                {
-                    self.toggle_connection();
-                }
-            } else if ui
-                .button("🔌 Connect")
-                .on_hover_text("Reconnect to serial port (Cmd+K)")
-                .clicked()
+            let can_disconnect = self.connected && self.status_error().is_none();
+            let connection_action = if can_disconnect {
+                "Disconnect from serial port (Cmd+K)"
+            } else {
+                "Reconnect to serial port (Cmd+K)"
+            };
+            if toolbar_icon_button(
+                ui,
+                ToolbarIcon::Connection,
+                connection_action,
+                self.jobs.toggle.is_none(),
+            )
+            .clicked()
             {
                 self.toggle_connection();
             }
@@ -6034,17 +6562,20 @@ impl PortMonitorState {
 
             // Group 2: Open Port & Port Settings
             if ui
-                .button("➕ Open Port...")
+                .button("Open port…")
                 .on_hover_text("Open another serial port in a window (Cmd+O or Cmd+N)")
                 .clicked()
             {
                 self.open_port_dialog_requested = true;
             }
 
-            if ui
-                .button("⚙ Settings ▾")
-                .on_hover_text("Configure baud rate and serial parameters (Cmd+Shift+P)")
-                .clicked()
+            if toolbar_icon_button(
+                ui,
+                ToolbarIcon::Settings,
+                "Serial settings (Cmd+Shift+P)",
+                true,
+            )
+            .clicked()
             {
                 self.show_settings_dialog = !self.show_settings_dialog;
             }
@@ -6053,68 +6584,75 @@ impl PortMonitorState {
             // The simulated board has no control lines: these would only
             // answer with an error, so the demo does not offer them.
             if !crate::demo::is_demo(&self.port_name) {
-                // Group 3: Hardware Macros
-                if ui
-                    .button("Reset")
-                    .on_hover_text("DTR toggle reset")
-                    .clicked()
-                {
-                    self.run_macro("reset");
-                }
-                if ui
-                    .button("Bootloader")
-                    .on_hover_text("Enter bootloader mode through a UART bridge")
-                    .clicked()
-                {
-                    self.run_macro("enter_bootloader");
-                }
-                if ui
-                    .button("USB Bootloader")
-                    .on_hover_text("Enter the ESP native USB Serial/JTAG ROM loader")
-                    .clicked()
-                {
-                    self.run_macro("enter_usb_bootloader");
-                }
-                if ui
-                    .button("Break")
-                    .on_hover_text("Send an RS-232 BREAK pulse")
-                    .clicked()
-                {
-                    self.request(&MonitorEvent::Break { duration_ms: None });
-                }
-                ui.separator();
+                ui.menu_button("Device", |ui| {
+                    if !self.ready_to_send() {
+                        ui.label("Reconnect to use device controls.");
+                        return;
+                    }
+                    // Group 3: Hardware Macros
+                    if ui
+                        .button("Reset")
+                        .on_hover_text("DTR toggle reset")
+                        .clicked()
+                    {
+                        self.run_macro("reset");
+                    }
+                    if ui
+                        .button("Bootloader")
+                        .on_hover_text("Enter bootloader mode through a UART bridge")
+                        .clicked()
+                    {
+                        self.run_macro("enter_bootloader");
+                    }
+                    if ui
+                        .button("USB Bootloader")
+                        .on_hover_text("Enter the ESP native USB Serial/JTAG ROM loader")
+                        .clicked()
+                    {
+                        self.run_macro("enter_usb_bootloader");
+                    }
+                    if ui
+                        .button("Break")
+                        .on_hover_text("Send an RS-232 BREAK pulse")
+                        .clicked()
+                    {
+                        self.request(&MonitorEvent::Break { duration_ms: None });
+                    }
+                    ui.separator();
 
-                // Group 4: DTR / RTS live toggles
-                if signal_control(ui, "DTR", self.dtr_state) {
-                    self.dtr_state = self.dtr_state.after_click();
-                    self.request(&MonitorEvent::Signal {
-                        dtr: Some(self.dtr_state == SignalLine::High),
-                        rts: None,
-                    });
-                }
-                if signal_control(ui, "RTS", self.rts_state) {
-                    self.rts_state = self.rts_state.after_click();
-                    self.request(&MonitorEvent::Signal {
-                        dtr: None,
-                        rts: Some(self.rts_state == SignalLine::High),
-                    });
-                }
+                    // Group 4: DTR / RTS live toggles
+                    if signal_control(ui, "DTR", self.dtr_state) {
+                        self.dtr_state = self.dtr_state.after_click();
+                        self.request(&MonitorEvent::Signal {
+                            dtr: Some(self.dtr_state == SignalLine::High),
+                            rts: None,
+                        });
+                    }
+                    if signal_control(ui, "RTS", self.rts_state) {
+                        self.rts_state = self.rts_state.after_click();
+                        self.request(&MonitorEvent::Signal {
+                            dtr: None,
+                            rts: Some(self.rts_state == SignalLine::High),
+                        });
+                    }
+                });
                 ui.separator();
             }
 
-            // Group 5: View toggles & Clear/Pause
-            // The zone is named here, once, rather than on every line. A
-            // displayed time is local while an export carries UTC, and a
-            // reader comparing the two would otherwise find an offset and no
-            // explanation.
-            ui.checkbox(&mut self.show_timestamps, "Time")
-                .on_hover_text(format!(
-                    "Show the capture time of each line ({}; an export carries UTC)",
-                    crate::export::DISPLAY_ZONE_NOTE
-                ));
-            ui.checkbox(&mut self.hex_view, "Hex");
-            let terminal = self.terminal_link();
-            let toggle = ui
+            ui.menu_button("View", |ui| {
+                // Group 5: View toggles & Clear/Pause
+                // The zone is named here, once, rather than on every line. A
+                // displayed time is local while an export carries UTC, and a
+                // reader comparing the two would otherwise find an offset and no
+                // explanation.
+                ui.checkbox(&mut self.show_timestamps, "Time")
+                    .on_hover_text(format!(
+                        "Show the capture time of each line ({}; an export carries UTC)",
+                        crate::export::DISPLAY_ZONE_NOTE
+                    ));
+                ui.checkbox(&mut self.hex_view, "Hex");
+                let terminal = self.terminal_link();
+                let toggle = ui
                 .add_enabled(
                     terminal.is_some(),
                     egui::Checkbox::new(&mut self.terminal_view, "Terminal"),
@@ -6123,33 +6661,34 @@ impl PortMonitorState {
                     "Show the screen the daemon keeps for this port and type into it key by key, \
                      as in a terminal program. Off shows the lines again.",
                 );
-            if toggle.changed()
-                && let Some(link) = terminal
-            {
-                link.set_active(self.terminal_view);
-            }
-            ui.checkbox(&mut self.control_codes, "Codes").on_hover_text(
-                "Interpret terminal control codes: remove cursor moves, screen clears and \
+                if toggle.changed()
+                    && let Some(link) = terminal
+                {
+                    link.set_active(self.terminal_view);
+                }
+                ui.checkbox(&mut self.control_codes, "Codes").on_hover_text(
+                    "Interpret terminal control codes: remove cursor moves, screen clears and \
                  colours, apply backspace. Off shows them as received, spelled out as \\x1b.",
-            );
-            let mut color_enabled = color::ui_enabled();
-            let color_toggle = ui.add_enabled(
-                !color::ui_is_locked(),
-                egui::Checkbox::new(&mut color_enabled, "Color"),
-            );
-            let color_changed = color_toggle.changed();
-            if color_changed && let Err(error) = color::save_preference(color_enabled) {
-                tracing::warn!(%error, "could not save display colour preference");
-            }
-            if color_changed {
-                platform::update_color_state(color::ui_enabled(), color::ui_is_locked());
-            }
-            color_toggle
-                .on_hover_text("Color only changes capture text, not stored data or exports");
+                );
+                let mut color_enabled = color::ui_enabled();
+                let color_toggle = ui.add_enabled(
+                    !color::ui_is_locked(),
+                    egui::Checkbox::new(&mut color_enabled, "Color"),
+                );
+                let color_changed = color_toggle.changed();
+                if color_changed && let Err(error) = color::save_preference(color_enabled) {
+                    tracing::warn!(%error, "could not save display colour preference");
+                }
+                if color_changed {
+                    platform::update_color_state(color::ui_enabled(), color::ui_is_locked());
+                }
+                color_toggle
+                    .on_hover_text("Color only changes capture text, not stored data or exports");
+            });
             ui.separator();
 
             let mut clear_capture_asked = false;
-            ui.menu_button("Clear ▾", |ui| {
+            ui.menu_button("Clear", |ui| {
                 if ui
                     .button("Clear display")
                     .on_hover_text("Empty the view. The capture on disk is untouched.")
@@ -6172,38 +6711,34 @@ impl PortMonitorState {
                 self.open_clear_capture();
             }
 
-            let pause_label = if self.paused { "Resume" } else { "Pause" };
-            if ui.button(pause_label).clicked() {
+            let pause_label = if self.paused {
+                "Resume live display"
+            } else {
+                "Pause live display"
+            };
+            if toolbar_icon_button(
+                ui,
+                if self.paused {
+                    ToolbarIcon::Resume
+                } else {
+                    ToolbarIcon::Pause
+                },
+                pause_label,
+                true,
+            )
+            .clicked()
+            {
                 self.paused = !self.paused;
             }
-            ui.separator();
-
-            // Group 6: Transfer & Export Dialogs
-            if ui
-                .button("Transfer ▾")
-                .on_hover_text("File transfer (ZMODEM / YMODEM / XMODEM)")
-                .clicked()
+            if toolbar_icon_button(
+                ui,
+                ToolbarIcon::Export,
+                "Export lines to a file or clipboard…",
+                true,
+            )
+            .clicked()
             {
-                self.show_transfer_dialog = !self.show_transfer_dialog;
-            }
-
-            // An ESP chip is what a flash writes to; the demo has none.
-            #[cfg(feature = "esp")]
-            if !crate::demo::is_demo(&self.port_name)
-                && ui
-                    .button("Flash ▾")
-                    .on_hover_text("Write firmware to an ESP device with espflash")
-                    .clicked()
-            {
-                self.flash.open = !self.flash.open;
-            }
-
-            if ui
-                .button("Export ▾")
-                .on_hover_text("Export buffer to file (TXT / CSV / JSONL) or clipboard")
-                .clicked()
-            {
-                self.show_export_dialog = !self.show_export_dialog;
+                self.show_export_dialog = true;
                 if self.export_path.is_empty() {
                     let sanitized_port = crate::paths::sanitize_port_name(&self.port_name);
                     let now = crate::export::now_for_filename();
@@ -6212,28 +6747,66 @@ impl PortMonitorState {
             }
             ui.separator();
 
+            ui.menu_button("Tools", |ui| {
+                // Group 6: Transfer & Export Dialogs
+                if ui
+                    .button("Transfer…")
+                    .on_hover_text("File transfer (ZMODEM / YMODEM / XMODEM)")
+                    .clicked()
+                {
+                    self.show_transfer_dialog = !self.show_transfer_dialog;
+                }
+
+                // An ESP chip is what a flash writes to; the demo has none.
+                #[cfg(feature = "esp")]
+                if !crate::demo::is_demo(&self.port_name)
+                    && ui
+                        .button("Flash…")
+                        .on_hover_text("Write firmware to an ESP device with espflash")
+                        .clicked()
+                {
+                    self.flash.open = !self.flash.open;
+                }
+
+                if ui.button("About devserial").clicked() {
+                    self.show_about_dialog = true;
+                    ui.close();
+                }
+            });
+            ui.separator();
+
             // Group 7: Instant Filter. The label and its field go to the next
             // row together when both do not fit on this one. Laid out as two
             // items, the bar wrapped between them on a phone.
-            let filter_width = label_width(ui, "Filter:", egui::TextStyle::Body)
+            let filter_width = 34.0
                 + ui.spacing().item_spacing.x
                 + FILTER_FIELD_WIDTH
                 + ui.spacing().button_padding.x
                 + ui.spacing().button_padding.x;
             keep_together(ui, filter_width);
             let filter_id = egui::Id::unique(format!("filter_text_{}", self.view_key()));
-            if std::mem::take(&mut self.focus_filter) {
+            let focus_requested = std::mem::take(&mut self.focus_filter);
+            if focus_requested {
                 focus_text_field(ui.ctx(), filter_id, &self.filter);
             }
             let filter_response = ui
                 .horizontal(|ui| {
-                    ui.label("Filter:");
+                    if toolbar_icon_button(
+                        ui,
+                        ToolbarIcon::Filter,
+                        "Focus the line filter (Cmd+F)",
+                        true,
+                    )
+                    .clicked()
+                    {
+                        focus_text_field(ui.ctx(), filter_id, &self.filter);
+                    }
                     ui.add(
                         egui::TextEdit::singleline(&mut self.filter)
                             .id(filter_id)
                             .desired_width(FILTER_FIELD_WIDTH)
                             .font(egui::TextStyle::Monospace)
-                            .hint_text("grep..."),
+                            .hint_text("Filter lines"),
                     )
                 })
                 .inner;
@@ -6243,16 +6816,6 @@ impl PortMonitorState {
             if filter_response.changed() {
                 self.filter_active = !self.filter.is_empty();
                 self.rebuild_filter();
-            }
-
-            ui.separator();
-
-            if ui
-                .button("ℹ About")
-                .on_hover_text("About devserial (Author, Version, Repository)")
-                .clicked()
-            {
-                self.show_about_dialog = true;
             }
         });
     }
@@ -6364,7 +6927,7 @@ impl PortMonitorState {
                         if ui
                             .add_enabled(
                                 !line.payload.is_empty(),
-                                egui::Button::new("📋 Copy Line").shortcut_text("Cmd+C"),
+                                egui::Button::new("Copy Line").shortcut_text("Cmd+C"),
                             )
                             .clicked()
                         {
@@ -6375,7 +6938,7 @@ impl PortMonitorState {
                         if ui
                             .add_enabled(
                                 lines_not_empty,
-                                egui::Button::new("📄 Copy Entire Buffer").shortcut_text("Cmd+A"),
+                                egui::Button::new("Copy Entire Buffer").shortcut_text("Cmd+A"),
                             )
                             .clicked()
                         {
@@ -6386,7 +6949,7 @@ impl PortMonitorState {
                         ui.separator();
 
                         if ui
-                            .add_enabled(lines_not_empty, egui::Button::new("⌫ Clear Display"))
+                            .add_enabled(lines_not_empty, egui::Button::new("Clear Display"))
                             .clicked()
                         {
                             clear_requested = true;
@@ -6562,7 +7125,7 @@ impl PortMonitorState {
                     );
                 });
                 let input = ui.input(|i| terminal_input(&i.events));
-                if !input.is_empty() {
+                if !input.is_empty() && self.ready_to_send() {
                     link.send(input);
                 }
             }
@@ -7779,6 +8342,10 @@ impl PortMonitorState {
 
     /// Start a transfer without holding up the window for it.
     fn start_transfer(&mut self, send: bool, path: String) {
+        if !self.ready_to_send() {
+            self.transfer_status = Some("Reconnect before starting a transfer.".to_owned());
+            return;
+        }
         let protocol = self.transfer_proto;
         let Some(transfer) = self.transfer.clone() else {
             // A window another program opened reports the wish to it.
@@ -7855,6 +8422,9 @@ impl PortMonitorState {
     /// an action path, the first case simply returned an error, so Break, DTR,
     /// RTS and the macro buttons were dead in `devserial gui`.
     fn send_event(&self, event: &MonitorEvent) -> Result<(), String> {
+        if !self.ready_to_send() && !matches!(event, MonitorEvent::Reconfigure { .. }) {
+            return Err("Reconnect before sending a device command.".to_owned());
+        }
         if let Some(act) = self.action.as_ref()
             && let Some(action) = port_action_of(event)
         {
@@ -7893,6 +8463,13 @@ impl PortMonitorState {
     }
 
     fn send_input(&mut self) {
+        if !self.ready_to_send() {
+            self.settings_status = Some((
+                "Send cancelled. Check the connection, then send again.".into(),
+                true,
+            ));
+            return;
+        }
         // What was typed goes out as typed, leading and trailing spaces
         // included, as in the terminal UI. Only hex detection looks at the
         // trimmed text, so " 0x41" still reads as hex.
@@ -8226,7 +8803,7 @@ fn colorize_label(text: &str, enabled: bool, dark_mode: bool) -> egui::RichText 
     if enabled && tone != Tone::Plain {
         rich.color(tone_color(tone, dark_mode))
     } else {
-        rich
+        rich.strong()
     }
 }
 
@@ -8425,6 +9002,17 @@ const fn tone_color(tone: Tone, dark_mode: bool) -> egui::Color32 {
 /// A broken embedded asset would be a build error, so an unusable icon degrades
 /// to no icon instead of taking the window down.
 fn load_icon() -> egui::IconData {
+    // AppKit reads the layered icon from an .app bundle. eframe's icon setter
+    // would replace it with this raster fallback if it received image data.
+    #[cfg(target_os = "macos")]
+    if std::env::current_exe().is_ok_and(|executable| {
+        executable
+            .ancestors()
+            .any(|path| path.extension() == Some(std::ffi::OsStr::new("app")))
+    }) {
+        return egui::IconData::default();
+    }
+
     match image::load_from_memory(crate::assets::ICON_PNG) {
         Ok(image) => {
             let image = image.to_rgba8();
@@ -9108,6 +9696,7 @@ mod timestamp_tests {
             spoken_label("🔌 Connect / Open Port"),
             "Connect / Open Port"
         );
+        assert_eq!(spoken_label("Open port"), "Open port");
         assert_eq!(spoken_label("Cancel"), "Cancel");
     }
 
@@ -9954,6 +10543,23 @@ mod send_history_ui_tests {
     }
 
     #[test]
+    fn reconnect_does_not_send_an_offline_draft() {
+        let (mut monitor, port) = window();
+        monitor.connected = false;
+        monitor.input = "reset".into();
+        monitor.send_input();
+        assert_eq!(monitor.input, "reset");
+        assert!(
+            monitor
+                .send_event(&MonitorEvent::Break { duration_ms: None })
+                .is_err()
+        );
+        monitor.finish_toggle(true, Ok(()));
+        assert_eq!(*port.0.lock().unwrap(), Vec::<u8>::new());
+        assert_eq!(monitor.history.last().map(String::as_str), Some("df -h"));
+    }
+
+    #[test]
     fn cmd_enter_sends_the_chosen_command_at_once() {
         let (mut monitor, port) = window();
         let ctx = egui::Context::default();
@@ -10152,5 +10758,69 @@ mod audit_fix_tests {
         handle.child.wait().expect("wait");
         assert!(!handle.is_open());
         assert_ne!(handle.id(), 0);
+    }
+}
+
+#[derive(Default)]
+struct Interruption {
+    started: Option<std::time::Instant>,
+    gap: Option<u64>,
+}
+impl Interruption {
+    fn observe(&mut self, healthy: bool) {
+        if !healthy {
+            self.started.get_or_insert_with(std::time::Instant::now);
+        } else if let Some(start) = self.started.take() {
+            self.gap = Some(start.elapsed().as_secs().max(1));
+        }
+    }
+}
+
+pub(crate) fn connection_advice(reason: &str) -> &'static str {
+    let text = reason.to_ascii_lowercase();
+    if text.contains("host key") || text.contains("pairing") {
+        "Verify the host identity and pairing on the other computer."
+    } else if text.contains("busy") || text.contains("already open") {
+        "Close the other app using this port, then try again."
+    } else if text.contains("permission") || text.contains("access denied") {
+        "Check device access permissions and whether another app holds the port."
+    } else if text.contains("not open")
+        || text.contains("not found")
+        || text.contains("no such file")
+    {
+        "Check the device path and daemon. Refresh the list and reopen the port."
+    } else {
+        "Check that devserial is running on the selected computer and the connection is available."
+    }
+}
+
+#[cfg(test)]
+mod recovery_tests {
+    use super::*;
+    #[test]
+    fn hotplug_never_retargets_a_port() {
+        let mut picker = PortConfigDialogState::new();
+        picker.scan_at = Some(std::time::Instant::now());
+        picker.update_devices(vec!["Bluetooth".into()], &[]);
+        assert_eq!(picker.effective_port(), "");
+        assert_eq!(picker.arrivals, Vec::<String>::new());
+        picker.update_devices(vec!["Bluetooth".into(), "COM7".into()], &[]);
+        assert!(picker.arrivals.contains(&"COM7".to_owned()));
+        picker.selected_port = "COM7".into();
+        picker.custom_port = "COM1".into();
+        picker.update_devices(vec!["COM8".into()], &[]);
+        assert_eq!(picker.effective_port(), "");
+        assert_eq!(picker.removed.as_deref(), Some("COM7"));
+    }
+    #[test]
+    fn loss_and_recovery_keep_a_gap_until_acknowledged() {
+        let mut state = Interruption::default();
+        for healthy in [true, false, false, true, true] {
+            state.observe(healthy);
+        }
+        assert!(state.gap.is_some());
+        assert!(state.started.is_none());
+        assert!(connection_advice("Device busy").contains("other app"));
+        assert!(connection_advice("permission denied").contains("permissions"));
     }
 }

@@ -58,7 +58,10 @@ pub fn run_daemon(
             StateDb::open(&config.global.data_dir).map_err(|e| CliError::msg(e.to_string()))?,
         ));
 
+        // On iPad a fresh app launch requires a fresh adapter selection.
+        #[cfg(not(target_os = "ios"))]
         let restored = bootstrap::restore_ports(&port_manager, &state_db, &config).await;
+        #[cfg(not(target_os = "ios"))]
         if restored > 0 {
             tracing::info!(restored, "restored previously open ports");
         }
@@ -304,12 +307,13 @@ mod tests {
             let server =
                 IpcServer::new(engine.clone(), socket.clone(), dir.path().join("idle.pid"));
             let (tx, rx) = tokio::sync::broadcast::channel(1);
+            // The socket path may exist before the listener accepts connections.
+            let listener = crate::transport::Listener::bind(&socket)
+                .await
+                .expect("bind");
             let server = tokio::spawn(async move {
-                server.run(rx).await.expect("server");
+                server.run_on(listener, rx).await.expect("server");
             });
-            while !socket.exists() {
-                tokio::time::sleep(Duration::from_millis(5)).await;
-            }
             let signal = tx.clone();
             tokio::spawn(watch_idle(engine.clone(), Duration::from_millis(20), tx));
             Self {
